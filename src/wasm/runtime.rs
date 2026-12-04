@@ -1,0 +1,581 @@
+//! Component discovery and execution.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use wasmtime::component::{Component, Linker};
+use wasmtime::{Config, Engine, Store};
+
+use crate::tools::Tool;
+use crate::wasm::RiskLevel;
+use crate::wasm::Scope;
+use crate::wasm::bindings::wt::Plugin;
+use crate::wasm::bindings::wt::windtoolkit::wt::types::{
+    DetailBody, ToolError, ToolRequest,
+};
+use crate::wasm::state::HostState;
+use crate::wasm::tool::{WasmTool, provider_name};
+
+const FUEL: u64 = 10_000_000_000;
+const TIMEOUT_MS: u64 = 30_000;
+
+pub struct CallReply {
+    pub ok: bool,
+    pub summary: String,
+    pub detail: Option<Value>,
+    pub duration_ms: u64,
+}
+
+struct Inner {
+    store: Store<HostState>,
+    instance: Plugin,
+    poisoned: bool,
+}
+
+struct PoolState {
+    instances: Vec<Inner>,
+    created: usize,
+}
+
+struct Pool {
+    state: Mutex<PoolState>,
+    ready: Condvar,
+    max: usize,
+}
+
+impl Pool {
+    fn new(inner: Inner, max: usize) -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                instances: vec![inner],
+                created: 1,
+            }),
+            ready: Condvar::new(),
+            max: max.max(1),
+        }
+    }
+}
+
+pub struct WasmComponent {
+    engine: Engine,
+    linker: Linker<HostState>,
+    component: Component,
+    pool: Pool,
+    component_id: String,
+    data_dir: PathBuf,
+    scope: Scope,
+    capabilities: HashSet<String>,
+    tool_capabilities: HashMap<String, HashSet<String>>,
+    pub manifest_id: String,
+    pub tools: Vec<WitTool>,
+}
+
+/// A tool declaration read from `core.tools()`, before provider-name mapping.
+pub struct WitTool {
+    pub id: String,
+    pub brief: String,
+    pub description: String,
+    pub schema: String,
+    pub risk: RiskLevel,
+}
+
+impl WasmComponent {
+    fn load(
+        path: &Path,
+        engine: &Engine,
+        linker: &Linker<HostState>,
+        data_dir_base: &Path,
+        scope: &Scope,
+    ) -> Result<Self> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("could not read wasm component {}", path.display()))?;
+        assert_no_forbidden_imports(&bytes)?;
+        let component = Component::new(engine, &bytes).map_err(|error| {
+            anyhow::anyhow!("could not compile wasm component {}: {error}", path.display())
+        })?;
+
+        // First instantiate with a file-derived id to read the manifest. The
+        // real id can then become the component's data directory name.
+        let probe_id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("component");
+        let probe_dir = data_dir_base.join(sanitize_id(probe_id));
+        let probe = build_inner(
+            engine,
+            &component,
+            linker,
+            probe_id,
+            &probe_dir,
+            scope,
+            HashSet::new(),
+            HashMap::new(),
+        )?;
+        let mut store = probe.store;
+        let instance = probe.instance;
+        let manifest = instance
+            .windtoolkit_wt_core()
+            .call_describe(&mut store)
+            .map_err(|error| anyhow::anyhow!("{}: describe failed: {error}", path.display()))?;
+        if !manifest.abi.starts_with("wt@1.") {
+            bail!(
+                "{}: incompatible abi {} (expected wt@1.x)",
+                path.display(),
+                manifest.abi
+            );
+        }
+        let capabilities: HashSet<String> = manifest.capabilities.iter().cloned().collect();
+        let data_dir = data_dir_base.join(sanitize_id(&manifest.id));
+        // Probe with the component-level set first, then rebuild with per-tool
+        // sets once the tool list is known.
+        let probe = build_inner(
+            engine,
+            &component,
+            linker,
+            &manifest.id,
+            &data_dir,
+            scope,
+            capabilities.clone(),
+            HashMap::new(),
+        )?;
+        let mut store = probe.store;
+        let instance = probe.instance;
+        let tool_specs = instance
+            .windtoolkit_wt_core()
+            .call_tools(&mut store)
+            .map_err(|error| anyhow::anyhow!("{}: tools failed: {error}", path.display()))?;
+        let tool_capabilities: HashMap<String, HashSet<String>> = tool_specs
+            .iter()
+            .map(|tool| {
+                (
+                    tool.name.clone(),
+                    tool.capabilities.iter().cloned().collect(),
+                )
+            })
+            .collect();
+        let inner = build_inner(
+            engine,
+            &component,
+            linker,
+            &manifest.id,
+            &data_dir,
+            scope,
+            capabilities.clone(),
+            tool_capabilities.clone(),
+        )?;
+        let Inner {
+            store,
+            instance,
+            poisoned,
+        } = inner;
+
+        Ok(Self {
+            engine: engine.clone(),
+            linker: linker.clone(),
+            component,
+            pool: Pool::new(Inner {
+                store,
+                instance,
+                poisoned,
+            }, pool_size(&manifest.id, &capabilities)),
+            component_id: manifest.id.clone(),
+            data_dir,
+            scope: scope.clone(),
+            capabilities,
+            tool_capabilities,
+            manifest_id: manifest.id,
+            tools: tool_specs
+                .into_iter()
+                .map(|tool| WitTool {
+                    id: tool.name,
+                    brief: tool.brief,
+                    description: tool.description,
+                    schema: tool.input_schema,
+                    risk: RiskLevel::from_wit(tool.risk),
+                })
+                .collect(),
+        })
+    }
+
+    /// Calls one tool synchronously. The caller runs this on a blocking thread.
+    pub fn call(&self, tool_id: &str, args_json: &str) -> Result<CallReply> {
+        let mut inner = self.acquire()?;
+        let Inner {
+            store,
+            instance,
+            poisoned,
+        } = &mut inner;
+        store
+            .set_fuel(FUEL)
+            .map_err(|error| anyhow::anyhow!("could not reset wasm fuel: {error}"))?;
+        store.set_epoch_deadline((TIMEOUT_MS / 100).max(1));
+
+        let request = ToolRequest {
+            tool: tool_id.to_string(),
+            args: args_json.to_string(),
+        };
+        store.data_mut().current_tool = Some(tool_id.to_string());
+        let result = instance
+            .windtoolkit_wt_core()
+            .call_call(&mut *store, &request);
+        store.data_mut().current_tool = None;
+        if result.is_err() {
+            *poisoned = true;
+        }
+        self.release(inner);
+        match result {
+            Ok(Ok(reply)) => Ok(CallReply {
+                ok: reply.ok,
+                summary: reply.summary,
+                detail: reply.detail.map(detail_json),
+                duration_ms: reply.duration_ms,
+            }),
+            Ok(Err(error)) => Err(anyhow::anyhow!(tool_error_text(error))),
+            Err(trap) => Err(anyhow::anyhow!("wasm trap: {trap}")),
+        }
+    }
+
+    fn new_inner(&self) -> Result<Inner> {
+        build_inner(
+            &self.engine,
+            &self.component,
+            &self.linker,
+            &self.component_id,
+            &self.data_dir,
+            &self.scope,
+            self.capabilities.clone(),
+            self.tool_capabilities.clone(),
+        )
+    }
+
+    fn acquire(&self) -> Result<Inner> {
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("wasm pool mutex poisoned"))?;
+        loop {
+            if let Some(inner) = state.instances.pop() {
+                if inner.poisoned {
+                    state.created = state.created.saturating_sub(1);
+                    drop(inner);
+                    continue;
+                }
+                return Ok(inner);
+            }
+            if state.created < self.pool.max {
+                state.created += 1;
+                drop(state);
+                return match self.new_inner() {
+                    Ok(inner) => Ok(inner),
+                    Err(error) => {
+                        if let Ok(mut state) = self.pool.state.lock() {
+                            state.created = state.created.saturating_sub(1);
+                        }
+                        self.pool.ready.notify_one();
+                        Err(error)
+                    }
+                };
+            }
+            state = self
+                .pool
+                .ready
+                .wait(state)
+                .map_err(|_| anyhow::anyhow!("wasm pool mutex poisoned"))?;
+        }
+    }
+
+    fn release(&self, inner: Inner) {
+        if let Ok(mut state) = self.pool.state.lock() {
+            state.instances.push(inner);
+            self.pool.ready.notify_one();
+        }
+    }
+}
+
+fn pool_size(component_id: &str, capabilities: &HashSet<String>) -> usize {
+    if component_id == "wt.cve"
+        || capabilities.contains("session")
+        || capabilities.contains("store")
+        || capabilities.contains("kv")
+    {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|count| count.get().min(4))
+        .unwrap_or(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inner(
+    engine: &Engine,
+    component: &Component,
+    linker: &Linker<HostState>,
+    component_id: &str,
+    data_dir: &Path,
+    scope: &Scope,
+    capabilities: HashSet<String>,
+    tool_capabilities: HashMap<String, HashSet<String>>,
+) -> Result<Inner> {
+    let state = HostState::new(
+        component_id.to_string(),
+        data_dir.to_path_buf(),
+        scope.clone(),
+        capabilities,
+        tool_capabilities,
+    );
+    let mut store = Store::new(engine, state);
+    store.limiter(|state| &mut state.limits);
+    store
+        .set_fuel(FUEL)
+        .map_err(|error| anyhow::anyhow!("could not set wasm fuel: {error}"))?;
+    store.set_epoch_deadline((TIMEOUT_MS / 100).max(1));
+    let instance = Plugin::instantiate(&mut store, component, linker)
+        .map_err(|error| anyhow::anyhow!("could not instantiate wasm component: {error}"))?;
+    Ok(Inner {
+        store,
+        instance,
+        poisoned: false,
+    })
+}
+
+fn detail_json(body: DetailBody) -> Value {
+    match body {
+        DetailBody::Text(text) => json!({ "kind": "text", "value": text }),
+        DetailBody::Json(text) => {
+            let parsed = serde_json::from_str(&text).unwrap_or(Value::String(text));
+            json!({ "kind": "json", "value": parsed })
+        }
+        DetailBody::FileRef(file) => json!({
+            "kind": "file_ref",
+            "value": { "path": file.path, "mime": file.mime, "bytes": file.bytes },
+        }),
+    }
+}
+
+fn tool_error_text(error: ToolError) -> String {
+    match error {
+        ToolError::InvalidArgs(message) => format!("invalid arguments: {message}"),
+        ToolError::PermissionDenied(message) => format!("permission denied: {message}"),
+        ToolError::Timeout => "wasm tool timed out".to_string(),
+        ToolError::Runtime(message) => format!("runtime error: {message}"),
+    }
+}
+
+fn assert_no_forbidden_imports(bytes: &[u8]) -> Result<()> {
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        let payload = payload.context("could not parse wasm component")?;
+        if let wasmparser::Payload::ComponentImportSection(section) = payload {
+            for item in section {
+                let item = item.context("could not parse wasm import")?;
+                let name = item.name.0;
+                if name.starts_with("wasi:sockets") || name.starts_with("wasi:filesystem") {
+                    bail!("component imports {name}; file and socket capabilities are not allowed");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Loads components from one directory.
+pub fn load_components(
+    dir: &Path,
+    data_dir: PathBuf,
+    scope: &Scope,
+    allow_risk: RiskLevel,
+) -> Vec<Box<dyn Tool>> {
+    load_components_many(&[dir.to_path_buf()], data_dir, scope, allow_risk)
+}
+
+/// One loaded component, as reported to `/components`.
+#[derive(Debug, Clone)]
+pub struct ComponentReport {
+    pub id: String,
+    pub path: String,
+    pub tools: Vec<ComponentToolReport>,
+}
+
+/// One tool a component exports.
+#[derive(Debug, Clone)]
+pub struct ComponentToolReport {
+    pub name: String,
+    pub risk: RiskLevel,
+}
+
+/// Loads components from several directories, deduplicating by tool name.
+///
+/// Directories are searched in order; an unreadable directory is skipped with a
+/// warning. One broken plugin must not prevent wind-pi from starting.
+pub fn load_components_many(
+    dirs: &[PathBuf],
+    data_dir: PathBuf,
+    scope: &Scope,
+    allow_risk: RiskLevel,
+) -> Vec<Box<dyn Tool>> {
+    load_components_many_with_report(dirs, data_dir, scope, allow_risk).0
+}
+
+/// Like `load_components_many`, and also returns what each component provides.
+pub fn load_components_many_with_report(
+    dirs: &[PathBuf],
+    data_dir: PathBuf,
+    scope: &Scope,
+    allow_risk: RiskLevel,
+) -> (Vec<Box<dyn Tool>>, Vec<ComponentReport>) {
+    let dirs: Vec<&PathBuf> = dirs.iter().filter(|dir| dir.is_dir()).collect();
+    if dirs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let engine = match build_engine() {
+        Ok(engine) => engine,
+        Err(error) => {
+            eprintln!("wind-pi: warning: could not create wasm engine: {error:#}");
+            return (Vec::new(), Vec::new());
+        }
+    };
+    let engine = Arc::new(engine);
+    start_epoch_ticker(engine.clone());
+    let linker = match build_linker(&engine) {
+        Ok(linker) => linker,
+        Err(error) => {
+            eprintln!("wind-pi: warning: could not create wasm linker: {error:#}");
+            return (Vec::new(), Vec::new());
+        }
+    };
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for dir in &dirs {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => paths.extend(
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension().and_then(|ext| ext.to_str()) == Some("wasm")
+                    }),
+            ),
+            Err(error) => eprintln!(
+                "wind-pi: warning: could not read component directory {}: {error}",
+                dir.display()
+            ),
+        }
+    }
+    paths.sort();
+    paths.dedup();
+
+    let mut names = HashSet::new();
+    let mut tools: Vec<Box<dyn Tool>> = Vec::new();
+    let mut reports: Vec<ComponentReport> = Vec::new();
+    for path in paths {
+        let component = match WasmComponent::load(&path, &engine, &linker, &data_dir, scope) {
+            Ok(component) => Arc::new(component),
+            Err(error) => {
+                eprintln!("wind-pi: warning: skipping {}: {error:#}", path.display());
+                continue;
+            }
+        };
+        let mut reported = Vec::new();
+        for tool in &component.tools {
+            let name = provider_name(&tool.id);
+            if !names.insert(name.clone()) {
+                eprintln!(
+                    "wind-pi: warning: skipping {}.{}: duplicate tool name {}",
+                    component.manifest_id, tool.id, name
+                );
+                continue;
+            }
+            reported.push(ComponentToolReport {
+                name: name.clone(),
+                risk: tool.risk,
+            });
+            tools.push(Box::new(WasmTool::new(
+                name,
+                tool.id.clone(),
+                tool.brief.clone(),
+                tool.description.clone(),
+                tool.schema.clone(),
+                tool.risk,
+                allow_risk,
+                component.clone(),
+            )));
+        }
+        reports.push(ComponentReport {
+            id: component.manifest_id.clone(),
+            path: path.display().to_string(),
+            tools: reported,
+        });
+    }
+    (tools, reports)
+}
+
+fn build_engine() -> Result<Engine> {
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.consume_fuel(true);
+    config.epoch_interruption(true);
+    Engine::new(&config)
+        .map_err(|error| anyhow::anyhow!("could not create wasm engine: {error}"))
+}
+
+fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
+    use wasmtime::component::HasSelf;
+
+    let mut linker: Linker<HostState> = Linker::new(engine);
+    crate::wasm::bindings::wt::windtoolkit::wt::host::add_to_linker::<HostState, HasSelf<HostState>>(
+        &mut linker,
+        |state| state,
+    )
+    .map_err(|error| anyhow::anyhow!("could not register host interface: {error}"))?;
+
+    use crate::wasm::bindings::wasi_bindings::wasi;
+    macro_rules! add {
+        ($($module:ident)::+) => {
+            wasi::$($module)::+::add_to_linker::<HostState, HasSelf<HostState>>(
+                &mut linker,
+                |state| state,
+            )
+            .map_err(|error| anyhow::anyhow!("could not register {}: {error}", stringify!($($module)::+)))?;
+        };
+    }
+    add!(clocks::monotonic_clock);
+    add!(clocks::wall_clock);
+    add!(io::error);
+    add!(io::poll);
+    add!(io::streams);
+    add!(random::insecure_seed);
+    add!(cli::environment);
+    add!(cli::exit);
+    add!(cli::stdin);
+    add!(cli::stdout);
+    add!(cli::stderr);
+    add!(cli::terminal_input);
+    add!(cli::terminal_output);
+    add!(cli::terminal_stdin);
+    add!(cli::terminal_stdout);
+    add!(cli::terminal_stderr);
+    Ok(linker)
+}
+
+fn start_epoch_ticker(engine: Arc<Engine>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        engine.increment_epoch();
+    });
+}

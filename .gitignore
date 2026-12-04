@@ -1,0 +1,4 @@
+/target
+/dist
+.wind-pi/
+/config.json

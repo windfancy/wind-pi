@@ -1,0 +1,264 @@
+//! End-to-end host.call tests against a local HTTP server.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+
+use serde_json::json;
+use wind_pi::tools::{ApprovalHandle, ToolContext, ToolRegistry};
+use wind_pi::wasm::{RiskLevel, Scope, load_components};
+
+fn component_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
+}
+
+fn data_dir(name: &str) -> std::path::PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-tmp")
+        .join(format!("wasm-net-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn spawn_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 8192];
+            let Ok(read) = stream.read(&mut buffer) else {
+                continue;
+            };
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let mut lines = request.lines();
+            let request_line = lines.next().unwrap_or_default();
+            let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+            let cookie = request
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("cookie:"))
+                .unwrap_or("");
+            let (status, extra, body) = match path {
+                "/login" => (
+                    "302 Found",
+                    "Location: /welcome\r\nSet-Cookie: sid=ok; Path=/\r\n",
+                    String::new(),
+                ),
+                "/welcome" => (
+                    "200 OK",
+                    "",
+                    format!("<html><head><title>welcome</title></head><body>{cookie}</body></html>"),
+                ),
+                _ => (
+                    "200 OK",
+                    "X-Powered-By: wasm-smoke/1.0\r\n",
+                    "<html><head><title>wasm smoke</title></head><body>\
+                     <a href=\"/next\">next</a>\
+                     <form action=\"/login\" method=\"post\"><input name=\"user\"></form>\
+                     </body></html>"
+                        .to_string(),
+                ),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    port
+}
+
+fn registry(allow_risk: RiskLevel, scope: Scope) -> ToolRegistry {
+    ToolRegistry::new(load_components(
+        &component_dir(),
+        data_dir("data"),
+        &scope,
+        allow_risk,
+    ))
+}
+
+#[tokio::test]
+async fn loads_network_components_and_calls_web_get() {
+    let port = spawn_server();
+    let registry = registry(RiskLevel::High, Scope::default());
+    let context = ToolContext::new(".");
+    let output = registry
+        .execute(
+            "web_get",
+            &json!({ "url": format!("http://127.0.0.1:{port}/") }),
+            &context,
+        )
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert!(output.text.contains("wasm smoke"), "{}", output.text);
+
+    let output = registry
+        .execute(
+            "scan_web_headers",
+            &json!({ "target": format!("http://127.0.0.1:{port}/") }),
+            &context,
+        )
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert!(output.text.contains("发现"), "{}", output.text);
+}
+
+#[tokio::test]
+async fn session_redirects_keep_cookies() {
+    let port = spawn_server();
+    let registry = registry(RiskLevel::High, Scope::default());
+    let context = ToolContext::new(".");
+    let base = format!("http://127.0.0.1:{port}/");
+
+    let output = registry
+        .execute("web_open", &json!({ "session": "s1", "url": base }), &context)
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+
+    let output = registry
+        .execute(
+            "web_form",
+            &json!({
+                "session": "s1",
+                "action": format!("http://127.0.0.1:{port}/login"),
+                "fields": { "user": "a", "pass": "b" }
+            }),
+            &context,
+        )
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert!(output.text.contains("welcome"), "{}", output.text);
+
+    let output = registry
+        .execute("web_cookies", &json!({ "session": "s1" }), &context)
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    let details = output.details.as_ref().expect("cookie details").to_string();
+    assert!(details.contains("sid"), "{details}");
+}
+
+#[tokio::test]
+async fn scope_blocks_unlisted_targets() {
+    let registry = registry(RiskLevel::High, Scope::default());
+    let context = ToolContext::new(".");
+    let output = registry
+        .execute(
+            "web_get",
+            &json!({ "url": "http://10.0.0.1/" }),
+            &context,
+        )
+        .await;
+    let text = format!("{} {:?}", output.text, output.details);
+    assert!(
+        output.is_error || text.contains("scope") || text.contains("拒绝"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn risk_gate_blocks_medium_tools_by_default() {
+    let registry = registry(RiskLevel::Low, Scope::default());
+    let context = ToolContext::new(".");
+    let output = registry
+        .execute(
+            "scan_web_headers",
+            &json!({ "target": "http://127.0.0.1:1/" }),
+            &context,
+        )
+        .await;
+    assert!(output.is_error);
+    assert!(output.text.contains("--allow-risk"), "{}", output.text);
+}
+
+/// Manual integration check against the sibling windtoolkit-wit build. Skips
+/// when that checkout is not present (CI does not have it).
+#[test]
+#[ignore = "manual integration against ../windtoolkit-wit/dist"]
+fn full_windtoolkit_dist_loads_41_tools() {
+    let dir = Path::new("D:/github/windtoolkit-wit/dist/components");
+    if !dir.is_dir() {
+        return;
+    }
+    let tools = load_components(
+        dir,
+        data_dir("full"),
+        &Scope {
+            allow_any: true,
+            ..Scope::default()
+        },
+        RiskLevel::Critical,
+    );
+    assert_eq!(tools.len(), 41, "tools: {:?}", tools.iter().map(|t| t.name()).collect::<Vec<_>>());
+}
+
+/// Manual CVE check against the sibling windtoolkit-wit build.
+#[tokio::test]
+#[ignore = "manual integration against ../windtoolkit-wit/dist"]
+async fn full_dist_runs_offline_cve_scan() {
+    let dir = Path::new("D:/github/windtoolkit-wit/dist/components");
+    if !dir.is_dir() {
+        return;
+    }
+    let registry = ToolRegistry::new(load_components(
+        dir,
+        data_dir("cve"),
+        &Scope::default(),
+        RiskLevel::Medium,
+    ));
+    let output = registry
+        .execute(
+            "cve_scan",
+            &json!({ "product": "apache", "version": "2.4.49", "max_results": 3 }),
+            &ToolContext::new("."),
+        )
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert!(output.text.contains("CVE") || output.details.is_some());
+}
+
+#[tokio::test]
+async fn approval_handle_can_allow_a_medium_tool() {
+    let port = spawn_server();
+    let registry = registry(RiskLevel::Low, Scope::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = ApprovalHandle::new(tx);
+    let prompt = tokio::spawn(async move {
+        let request = rx.recv().await.expect("approval request");
+        assert_eq!(request.tool, "scan_web_headers");
+        assert_eq!(request.risk, "medium");
+        let _ = request.responder.send(true);
+    });
+    let context = ToolContext::new(".").with_approval(Some(handle));
+    let output = registry
+        .execute(
+            "scan_web_headers",
+            &json!({ "target": format!("http://127.0.0.1:{port}/") }),
+            &context,
+        )
+        .await;
+    prompt.await.unwrap();
+    assert!(!output.is_error, "{}", output.text);
+}
+
+#[tokio::test]
+async fn approval_handle_can_deny_a_medium_tool() {
+    let registry = registry(RiskLevel::Low, Scope::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = ApprovalHandle::new(tx);
+    let prompt = tokio::spawn(async move {
+        let request = rx.recv().await.expect("approval request");
+        let _ = request.responder.send(false);
+    });
+    let context = ToolContext::new(".").with_approval(Some(handle));
+    let output = registry
+        .execute(
+            "scan_web_headers",
+            &json!({ "target": "http://127.0.0.1:1/" }),
+            &context,
+        )
+        .await;
+    prompt.await.unwrap();
+    assert!(output.is_error);
+    assert!(output.text.contains("--allow-risk"), "{}", output.text);
+}

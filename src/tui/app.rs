@@ -1,0 +1,3334 @@
+//! TUI application state: transcript items, input editing, and key handling.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::MessageQueue;
+use crate::agent::summary::summarize_call;
+use crate::ai::types::{Message, Usage, now_millis};
+use crate::session::SessionSummary;
+use crate::keybindings::{Action as KeyAction, KeyBindings};
+use crate::resources::Resources;
+use crate::settings::{SETTINGS_FIELDS, Settings, SettingsDraft};
+use crate::tools::{ApprovalRequest, QuestionRequest};
+
+use super::markdown;
+use super::theme::Theme;
+
+const COMMANDS: &[&str] = &[
+    "/help", "/settings", "/config", "/model", "/models", "/thinking", "/theme",
+    "/hotkeys", "/copy", "/resume", "/reload", "/fork", "/scoped-models",
+    "/compact", "/session", "/name", "/new", "/clone", "/export", "/import",
+    "/tree", "/tree-summary", "/share", "/clear", "/quit", "/exit", "/skills", "/mcp",
+    "/tools", "/components", "/cd", "/trust",
+];
+
+const THINKING_LEVELS: [&str; 7] = [
+    "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+const HELP: &str = "\
+Commands:
+  /help    show this help
+  /hotkeys show the active keys
+  /copy    copy the last assistant message
+  /reload  reload settings, resources, and theme from disk
+  /trust   trust this folder and load its settings, skills, and templates
+  /fork    fork from the latest user message
+  /scoped-models [patterns]  limit Ctrl+P model cycling
+  /settings open the settings panel (same as /config)
+  /config  edit model, base URL, and API key (/settings is an alias)
+  /model   open the searchable model picker (/model <id> switches directly)
+  /models  same picker, optionally prefiltered (/models <text>)
+  /thinking set the thinking level (/thinking <level>)
+  /theme   set the theme (/theme <dark|light|none>)
+  /compact summarize older context
+  /session show session path and name
+  /name    name the session (/name <name>)
+  /new     start a new session
+  /clone   copy the current session into a new one
+  /export  export as JSONL or HTML (/export <path.html>)
+  /import  import a session file (/import <path>)
+  /tree    open the session tree (Enter checkout); /tree <id> checks out directly
+  /fork [id]  branch from the latest user message or from an entry id
+  /tools [on|off names]  list or enable/disable tools
+  /components  list WASM components, their tools, and risk levels
+  /mcp reload  reconnect MCP servers
+  /trust [on|off]  show, grant, or revoke project trust
+  /cd <dir>  change the working directory
+  /share   upload the session as a secret GitHub gist
+  /skills  list loaded skills and prompt templates
+  /mcp     list MCP servers, their tool counts, and errors
+  /skill:<name>  load a skill from ~/.wind-pi/skills or .wind-pi/skills
+  /<template> [args]  expand a prompt template (prompt-templates/*.md)
+  !command run a shell command and add its output to the context
+  /clear   clear the transcript (Ctrl+L)
+  /exit    quit (Ctrl+C; /quit is an alias)
+
+Keys:
+  Enter send or steer the running turn, Esc abort a running turn
+  Alt+Enter queue a follow-up, Alt+Up take the newest queued message back
+  PageUp/PageDown or the mouse wheel scroll the transcript
+  Ctrl+Home jumps to the top, Ctrl+End back to the bottom
+  Ctrl+T toggles mouse capture: off keeps native selection, on adds the wheel
+    (while on, Shift+drag still selects in most terminals, not in conhost)
+  Pasting multi-line text joins it with spaces
+  Ctrl+Up / Ctrl+Down scroll the transcript
+  Ctrl+O toggles full tool output, Tab expands the transcript tools
+  Enter applies the highlighted completion when the menu is open";
+
+const HOTKEYS: &str = "Keys:
+  Enter send / apply completion
+  Esc abort or close completion
+  Tab apply completion / expand tools
+  Ctrl+O expand tools
+  Ctrl+P next model
+  Ctrl+Shift+P previous model
+  Shift+Tab next thinking level
+  Ctrl+Up / Ctrl+Down scroll
+  PageUp/PageDown or wheel scroll
+  Ctrl+Home / Ctrl+End top / bottom
+  Ctrl+T toggle mouse wheel scrolling (off: native drag-select)
+  Ctrl+L clear transcript
+  Ctrl+C abort / clear / quit";
+
+/// One visible transcript entry.
+#[derive(Debug, Clone)]
+pub enum Item {
+    User(String),
+    Assistant { text: String, done: bool },
+    Tool {
+        id: String,
+        name: String,
+        summary: String,
+        args: String,
+        result: Option<ToolOutcome>,
+        detail: String,
+    },
+    Notice(String),
+    Error(String),
+}
+
+/// The session tree: every entry with its depth, filter, and highlight.
+#[derive(Debug, Default)]
+pub struct TreeState {
+    pub rows: Vec<crate::session::TreeRow>,
+    pub index: usize,
+    pub filter: String,
+}
+
+impl TreeState {
+    /// Rows whose id, kind, or summary contains the filter.
+    pub fn filtered(&self) -> Vec<&crate::session::TreeRow> {
+        let needle = self.filter.to_ascii_lowercase();
+        self.rows
+            .iter()
+            .filter(|row| {
+                needle.is_empty()
+                    || row.id.to_ascii_lowercase().contains(&needle)
+                    || row.kind.contains(&needle)
+                    || row.summary.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// The highlighted row.
+    pub fn current(&self) -> Option<&crate::session::TreeRow> {
+        self.filtered().get(self.index).copied()
+    }
+}
+
+/// A searchable list of models; `filter` narrows it and `index` selects.
+#[derive(Debug, Default)]
+pub struct ModelPicker {
+    pub filter: String,
+    pub index: usize,
+}
+
+impl ModelPicker {
+    /// Models whose id or provider contains the filter, case-insensitively.
+    pub fn filtered(&self) -> Vec<&'static crate::models::ModelInfo> {
+        let needle = self.filter.to_ascii_lowercase();
+        crate::models::ModelCatalog::global()
+            .models()
+            .iter()
+            .filter(|model| {
+                needle.is_empty()
+                    || model.id.to_ascii_lowercase().contains(&needle)
+                    || model.provider.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// The highlighted model.
+    pub fn current(&self) -> Option<&'static crate::models::ModelInfo> {
+        self.filtered().get(self.index).copied()
+    }
+}
+
+/// A question from the model waiting for the user's answer.
+pub struct PendingQuestion {
+    pub request: QuestionRequest,
+    pub input: String,
+}
+
+/// How a tool call ended.
+#[derive(Debug, Clone)]
+pub struct ToolOutcome {
+    pub ok: bool,
+    pub elapsed: f64,
+    pub summary: String,
+}
+
+/// What the agent task reports to the interface.
+#[derive(Debug)]
+pub enum UiEvent {
+    TextDelta(String),
+    ToolStart {
+        id: String,
+        name: String,
+        summary: String,
+        args: String,
+    },
+    ToolEnd {
+        id: String,
+        ok: bool,
+        elapsed: f64,
+        summary: String,
+        detail: String,
+    },
+    AssistantMessage {
+        usage: Usage,
+        has_tool_calls: bool,
+    },
+    Notice(String),
+    CompactionDone(Result<String, String>),
+    ShellDone(Result<String, String>),
+    SessionRestored(Result<RestoredSession, String>),
+    ShareDone(Result<String, String>),
+    ApprovalRequest(ApprovalRequest),
+    QuestionRequest(QuestionRequest),
+    PromptDone(Result<(), String>),
+}
+
+/// What the interface asks the event loop to do next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Submit {
+        text: String,
+        images: Vec<crate::ai::types::Image>,
+    },
+    Abort,
+    Quit,
+    SetName(String),
+    NewSession,
+    Compact,
+    Shell(String),
+    Export(Option<String>),
+    Clone,
+    Share,
+    ResumeSession(PathBuf),
+    Import(String),
+    Checkout(String),
+    DeleteSession(PathBuf),
+    RenameSession { path: PathBuf, name: String },
+    CheckoutWithSummary(String),
+    Resume,
+    Reload,
+    Fork,
+    ForkAt(String),
+    ToggleMouse,
+    TrustState,
+    SetTrust(bool),
+    ListTools,
+    SetTools { enabled: bool, names: Vec<String> },
+    ListComponents,
+    McpReload,
+    ChangeDir(String),
+    OpenTree,
+}
+
+/// What kind of completion is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Command,
+    Argument,
+    File,
+}
+
+/// Slash-command, command-argument, or file-path completion.
+#[derive(Debug, Clone)]
+pub struct Completion {
+    pub items: Vec<String>,
+    pub index: usize,
+    pub kind: CompletionKind,
+    pub command: Option<String>,
+}
+
+/// A session reloaded after a branch checkout.
+#[derive(Debug, Clone)]
+pub struct RestoredSession {
+    pub messages: Vec<Message>,
+    pub name: Option<String>,
+    pub notice: String,
+}
+
+/// Session picker state for `--resume`.
+#[derive(Debug, Clone)]
+pub struct ResumeState {
+    pub sessions: Vec<SessionSummary>,
+    pub index: usize,
+    pub filter: String,
+    pub renaming: Option<String>,
+}
+
+impl ResumeState {
+    /// Sessions matching the current filter, in list order.
+    pub fn filtered(&self) -> Vec<&SessionSummary> {
+        let filter = self.filter.to_ascii_lowercase();
+        self.sessions
+            .iter()
+            .filter(|session| {
+                if filter.is_empty() {
+                    return true;
+                }
+                let label = session.name.as_deref().unwrap_or(&session.id);
+                label.to_ascii_lowercase().contains(&filter)
+                    || session.id.to_ascii_lowercase().contains(&filter)
+                    || session
+                        .path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&filter)
+            })
+            .collect()
+    }
+
+    fn current(&self) -> Option<&SessionSummary> {
+        self.filtered().get(self.index).copied()
+    }
+}
+
+/// The TUI state.
+pub struct App {
+    pub settings: Settings,
+    pub theme: Theme,
+    pub settings_path: PathBuf,
+    pub settings_open: bool,
+    pub settings_field: usize,
+    pub settings_draft: SettingsDraft,
+    pub settings_error: Option<String>,
+    pub cwd: PathBuf,
+    pub input: Input,
+    pub items: Vec<Item>,
+    pub running: bool,
+    pub follow: bool,
+    pub scroll: u16,
+    /// Whether the terminal should report mouse events (needed for wheel
+    /// scrolling). This is the single source of truth: the main loop applies it
+    /// to the terminal once per iteration and nothing else writes that state.
+    pub mouse: bool,
+    pub usage: Usage,
+    pub run_started: Option<Instant>,
+    pub should_quit: bool,
+    pub cancel: Option<CancellationToken>,
+    pub expand_tools: bool,
+    pub session_path: Option<PathBuf>,
+    pub session_name: Option<String>,
+    pub resume: Option<ResumeState>,
+    pub completion: Option<Completion>,
+    pub approval: Option<ApprovalRequest>,
+    /// A pending `ask_question` from the model.
+    pub question: Option<PendingQuestion>,
+    /// Steering and follow-up messages queued for the running turn.
+    pub queue: MessageQueue,
+    /// Skills and prompt templates loaded from disk.
+    pub resources: Resources,
+    /// A searchable model list opened by `/model` and `/models`.
+    pub model_picker: Option<ModelPicker>,
+    /// MCP servers as loaded at startup, for `/mcp`.
+    pub mcp: Vec<crate::mcp::ServerReport>,
+    /// The interactive session tree, when open.
+    pub tree: Option<TreeState>,
+    /// WASM components as loaded at startup, for `/components`.
+    pub components: Vec<crate::wasm::ComponentReport>,
+    /// Configurable shortcut keys (defaults plus keybindings.json).
+    keys: KeyBindings,
+    pub tokens_per_second: Option<f64>,
+    response_started: Option<Instant>,
+    dirty: bool,
+    cached_lines: Vec<Line<'static>>,
+}
+
+impl App {
+    pub fn new(settings: Settings, cwd: PathBuf, settings_path: PathBuf) -> Self {
+        let theme = Theme::from_settings(&settings);
+        Self {
+            settings_draft: SettingsDraft::from(&settings),
+            settings,
+            theme,
+            settings_path,
+            settings_open: false,
+            settings_field: 0,
+            settings_error: None,
+            cwd,
+            input: Input::default(),
+            items: Vec::new(),
+            running: false,
+            follow: true,
+            scroll: 0,
+            // Capture stays off until asked for: with it on, the terminal gives
+            // up its own drag-select, so the default has to be "native".
+            mouse: false,
+            usage: Usage::default(),
+            run_started: None,
+            should_quit: false,
+            cancel: None,
+            expand_tools: false,
+            session_path: None,
+            session_name: None,
+            resume: None,
+            completion: None,
+            approval: None,
+            question: None,
+            queue: MessageQueue::new(),
+            resources: Resources::default(),
+            model_picker: None,
+            mcp: Vec::new(),
+            tree: None,
+            components: Vec::new(),
+            keys: KeyBindings::defaults(),
+            tokens_per_second: None,
+            response_started: None,
+            dirty: true,
+            cached_lines: Vec::new(),
+        }
+    }
+
+    /// Handles one key press.
+    pub fn handle_key(&mut self, key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Release {
+            return Action::None;
+        }
+        if let Some(approval) = self.approval.take() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    let _ = approval.responder.send(true);
+                    return Action::None;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    let _ = approval.responder.send(false);
+                    return Action::None;
+                }
+                _ => {
+                    self.approval = Some(approval);
+                    return Action::None;
+                }
+            }
+        }
+        if self.question.is_some() {
+            return self.handle_question_key(key);
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.settings_open {
+            return self.handle_settings_key(key);
+        }
+        if self.resume.is_some() {
+            return self.handle_resume_key(key);
+        }
+        if self.model_picker.is_some() {
+            return self.handle_model_picker_key(key);
+        }
+        if self.tree.is_some() {
+            return self.handle_tree_key(key);
+        }
+        if self.completion.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.completion = None;
+                    return Action::None;
+                }
+                KeyCode::Up => {
+                    if let Some(completion) = &mut self.completion {
+                        completion.index = completion.index.saturating_sub(1);
+                    }
+                    return Action::None;
+                }
+                KeyCode::Down => {
+                    if let Some(completion) = &mut self.completion {
+                        completion.index =
+                            (completion.index + 1).min(completion.items.len().saturating_sub(1));
+                    }
+                    return Action::None;
+                }
+                KeyCode::Enter => {
+                    self.apply_completion();
+                    return Action::None;
+                }
+                KeyCode::PageUp => {
+                    if let Some(completion) = &mut self.completion {
+                        completion.index = completion.index.saturating_sub(5);
+                    }
+                    return Action::None;
+                }
+                KeyCode::PageDown => {
+                    if let Some(completion) = &mut self.completion {
+                        completion.index =
+                            (completion.index + 5).min(completion.items.len().saturating_sub(1));
+                    }
+                    return Action::None;
+                }
+                KeyCode::Tab => {
+                    self.apply_completion();
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
+        match key.code {
+            _ if self.keys.matches(KeyAction::ModelBackward, &key) => {
+                self.cycle_model(false);
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::ModelForward, &key) => {
+                self.cycle_model(true);
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::ThinkingCycle, &key) => {
+                self.cycle_thinking();
+                Action::None
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') if control => {
+                if self.running {
+                    Action::Abort
+                } else if !self.input.is_empty() {
+                    self.input.clear();
+                    Action::None
+                } else {
+                    self.should_quit = true;
+                    Action::Quit
+                }
+            }
+            _ if self.keys.matches(KeyAction::Quit, &key) => {
+                if self.input.is_empty() {
+                    self.should_quit = true;
+                    Action::Quit
+                } else {
+                    Action::None
+                }
+            }
+            _ if self.keys.matches(KeyAction::TranscriptClear, &key) => {
+                self.items.clear();
+                self.mark_dirty();
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::ToolsExpand, &key) => {
+                self.expand_tools = !self.expand_tools;
+                self.mark_dirty();
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::MouseToggle, &key) => self.toggle_mouse(),
+            KeyCode::Tab => {
+                self.expand_tools = !self.expand_tools;
+                self.mark_dirty();
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::Interrupt, &key) => {
+                if self.running {
+                    Action::Abort
+                } else {
+                    self.input.clear();
+                    Action::None
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Char('J') if control => {
+                self.input.insert_newline();
+                Action::None
+            }
+            KeyCode::Enter
+                if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
+            {
+                self.input.insert_newline();
+                Action::None
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) && self.running => {
+                self.enqueue_message(true);
+                Action::None
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.input.insert_newline();
+                Action::None
+            }
+            KeyCode::Enter => {
+                if self.running {
+                    self.enqueue_message(false);
+                    return Action::None;
+                }
+                if self.input.is_empty() {
+                    return Action::None;
+                }
+                let preview = self.input.text();
+                if self.settings.api_key.trim().is_empty()
+                    && !preview.starts_with('/')
+                    && !preview.starts_with('!')
+                {
+                    self.open_settings();
+                    self.settings_field = 2;
+                    self.settings_error =
+                        Some("Set an API key in this panel, then press Enter.".to_string());
+                    return Action::None;
+                }
+                let text = self.input.take();
+                self.submit(text)
+            }
+            KeyCode::Char(character) if !control => {
+                self.input.insert_char(character);
+                self.update_completion();
+                Action::None
+            }
+            KeyCode::Backspace => {
+                self.input.backspace();
+                self.update_completion();
+                Action::None
+            }
+            KeyCode::Delete => {
+                self.input.delete();
+                self.update_completion();
+                Action::None
+            }
+            KeyCode::Left => {
+                self.input.move_left();
+                Action::None
+            }
+            KeyCode::Right => {
+                self.input.move_right();
+                Action::None
+            }
+            KeyCode::Home if control => {
+                self.scroll_to_top();
+                Action::None
+            }
+            KeyCode::End if control => {
+                self.scroll_to_bottom();
+                Action::None
+            }
+            KeyCode::Home => {
+                self.input.home();
+                Action::None
+            }
+            KeyCode::End => {
+                self.input.end();
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::QueueTakeBack, &key) => {
+                self.take_back_queued();
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::ScrollLineUp, &key) => {
+                self.scroll_up(3);
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::ScrollLineDown, &key) => {
+                self.scroll_down(3);
+                Action::None
+            }
+            KeyCode::Up => {
+                self.input.move_up();
+                Action::None
+            }
+            KeyCode::Down => {
+                self.input.move_down();
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::ScrollPageUp, &key) => {
+                self.scroll_up(10);
+                Action::None
+            }
+            _ if self.keys.matches(KeyAction::ScrollPageDown, &key) => {
+                self.scroll_down(10);
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Inserts pasted text into the active editor: the settings field while the
+    /// panel is open, otherwise the prompt. Newlines become spaces.
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.settings_open {
+            let single_line = text.replace(['\r', '\n'], " ");
+            self.settings_draft
+                .field_mut(self.settings_field)
+                .push_str(single_line.trim_end());
+        } else {
+            self.input.insert_str(&text.replace("\r\n", "\n"));
+        }
+    }
+
+    /// Handles a slash command or starts a run.
+    fn submit(&mut self, text: String) -> Action {
+        self.completion = None;
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Action::None;
+        }
+        match text.as_str() {
+            "/exit" | "/quit" => {
+                self.should_quit = true;
+                return Action::Quit;
+            }
+            "/clear" => {
+                self.items.clear();
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/help" => {
+                self.items.push(Item::Notice(HELP.to_string()));
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/config" | "/settings" => {
+                self.open_settings();
+                return Action::None;
+            }
+            "/model" => {
+                self.model_picker = Some(ModelPicker::default());
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/theme" => {
+                let name = self.settings.theme.as_deref().unwrap_or("dark");
+                let names = Theme::names().join(", ");
+                self.items
+                    .push(Item::Notice(format!("theme: {name} ({names})")));
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/thinking" => {
+                let level = self
+                    .settings
+                    .thinking
+                    .as_deref()
+                    .unwrap_or("off");
+                self.items
+                    .push(Item::Notice(format!("thinking level: {level}")));
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/session" => {
+                let summary = self.session_summary();
+                self.items.push(Item::Notice(summary));
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/name" => {
+                self.items.push(Item::Notice(match &self.session_name {
+                    Some(name) => format!("session name: {name}"),
+                    None => "this session has no name (use /name <name>)".to_string(),
+                }));
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/new" => return Action::NewSession,
+            "/compact" => return Action::Compact,
+            "/clone" => return Action::Clone,
+            "/export" => return Action::Export(None),
+            "/models" => {
+                self.model_picker = Some(ModelPicker::default());
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/skills" => {
+                let mut lines = vec!["Skills:".to_string()];
+                if self.resources.skills().next().is_none() {
+                    lines.push(
+                        "  none found; add <config>/skills/<name>/SKILL.md or .wind-pi/skills/"
+                            .to_string(),
+                    );
+                }
+                for skill in self.resources.skills() {
+                    let description = if skill.description.is_empty() {
+                        "(no description)"
+                    } else {
+                        skill.description.as_str()
+                    };
+                    lines.push(format!("  /skill:{}  {description}", skill.name));
+                }
+                let templates = self
+                    .resources
+                    .templates()
+                    .map(|template| format!("/{}", template.name))
+                    .collect::<Vec<_>>();
+                lines.push(String::new());
+                lines.push(format!(
+                    "Prompt templates: {}",
+                    if templates.is_empty() {
+                        "none found".to_string()
+                    } else {
+                        templates.join(", ")
+                    }
+                ));
+                self.items.push(Item::Notice(lines.join("
+")));
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/mcp reload" => return Action::McpReload,
+            "/mcp" => {
+                let mut lines = vec!["MCP servers:".to_string()];
+                if self.mcp.is_empty() {
+                    lines.push(
+                        "  none configured; add mcpServers to <config>/mcp.json or .wind-pi/mcp.json"
+                            .to_string(),
+                    );
+                }
+                for server in &self.mcp {
+                    let state = if !server.enabled {
+                        "disabled".to_string()
+                    } else if let Some(error) = &server.error {
+                        format!("error: {error}")
+                    } else {
+                        format!("{} tool(s)", server.tools)
+                    };
+                    lines.push(format!("  {:<20} {state}", server.name));
+                }
+                lines.push(
+                    "  disable a server with \"enabled\": false and restart".to_string(),
+                );
+                self.items.push(Item::Notice(lines.join("
+")));
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/tree" => return Action::OpenTree,
+            "/cd" => {
+                self.push_notice("usage: /cd <dir>".to_string());
+                return Action::None;
+            }
+            "/tools" => return Action::ListTools,
+            "/components" => return Action::ListComponents,
+            "/trust" => return Action::TrustState,
+            "/share" => return Action::Share,
+            "/resume" => return Action::Resume,
+            "/copy" => {
+                match self.last_assistant_text() {
+                    Some(text) => match copy_to_clipboard(&text) {
+                        Ok(()) => self.push_notice(format!("copied {} chars", text.chars().count())),
+                        Err(error) => self.push_error(error),
+                    },
+                    None => self.push_notice("no assistant message to copy"),
+                }
+                return Action::None;
+            }
+            "/reload" => return Action::Reload,
+            "/fork" => return Action::Fork,
+            "/scoped-models" => {
+                let current = match &self.settings.scoped_models {
+                    Some(models) if !models.is_empty() => models.join(", "),
+                    _ => "all known models".to_string(),
+                };
+                self.push_notice(format!("scoped models: {current}"));
+                return Action::None;
+            }
+            "/hotkeys" => {
+                let mut text = String::from("Active keys (from keybindings.json):
+");
+                text.push_str(&self.keys.describe().join("
+"));
+                text.push_str("
+
+");
+                text.push_str(HOTKEYS);
+                self.items.push(Item::Notice(text));
+                self.mark_dirty();
+                return Action::None;
+            }
+            _ => {}
+        }
+        if let Some(filter) = text.strip_prefix("/models ") {
+            self.model_picker = Some(ModelPicker {
+                filter: filter.trim().to_string(),
+                index: 0,
+            });
+            self.mark_dirty();
+            return Action::None;
+        }
+        if let Some(patterns) = text.strip_prefix("/scoped-models ") {
+            let patterns: Vec<String> = patterns
+                .split(',')
+                .map(str::trim)
+                .filter(|pattern| !pattern.is_empty())
+                .map(str::to_string)
+                .collect();
+            self.settings.scoped_models = if patterns.is_empty()
+                || patterns.iter().any(|pattern| pattern.eq_ignore_ascii_case("all"))
+            {
+                None
+            } else {
+                Some(patterns.clone())
+            };
+            self.settings_draft = SettingsDraft::from(&self.settings);
+            self.save_settings();
+            self.push_notice(if patterns.is_empty() {
+                "scoped models: all".to_string()
+            } else {
+                format!("scoped models: {}", patterns.join(", "))
+            });
+            return Action::None;
+        }
+        if let Some(name) = text.strip_prefix("/name ") {
+            return Action::SetName(name.trim().to_string());
+        }
+        if let Some(path) = text.strip_prefix("/export ") {
+            return Action::Export(Some(path.trim().to_string()));
+        }
+        if let Some(path) = text.strip_prefix("/import ") {
+            return Action::Import(path.trim().to_string());
+        }
+        if let Some(rest) = text.strip_prefix("/tools ") {
+            let (enabled, rest) = if let Some(names) = rest.strip_prefix("off ") {
+                (false, names)
+            } else if let Some(names) = rest.strip_prefix("on ") {
+                (true, names)
+            } else {
+                self.push_notice("usage: /tools [on|off <names>]".to_string());
+                return Action::None;
+            };
+            let names: Vec<String> = rest
+                .split(|character: char| character == ',' || character.is_whitespace())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect();
+            if names.is_empty() {
+                self.push_notice("usage: /tools [on|off <names>]".to_string());
+                return Action::None;
+            }
+            return Action::SetTools { enabled, names };
+        }
+        if let Some(state) = text.strip_prefix("/trust ") {
+            return match state.trim() {
+                "on" | "approve" | "yes" => Action::SetTrust(true),
+                "off" | "revoke" | "no" => Action::SetTrust(false),
+                _ => {
+                    self.push_notice("usage: /trust [on|off]".to_string());
+                    Action::None
+                }
+            };
+        }
+        if let Some(dir) = text.strip_prefix("/cd ") {
+            return Action::ChangeDir(dir.trim().to_string());
+        }
+        if let Some(id) = text.strip_prefix("/fork ") {
+            return Action::ForkAt(id.trim().to_string());
+        }
+        if let Some(id) = text.strip_prefix("/tree-summary ") {
+            return Action::CheckoutWithSummary(id.trim().to_string());
+        }
+        if let Some(id) = text.strip_prefix("/tree ") {
+            return Action::Checkout(id.trim().to_string());
+        }
+        if let Some(command) = text.strip_prefix('!') {
+            return Action::Shell(command.trim().to_string());
+        }
+        if let Some(model) = text.strip_prefix("/model ") {
+            self.switch_model(model.trim());
+            return Action::None;
+        }
+        if let Some(level) = text.strip_prefix("/thinking ") {
+            self.switch_thinking(level.trim());
+            return Action::None;
+        }
+        if let Some(name) = text.strip_prefix("/theme ") {
+            self.switch_theme(name.trim());
+            return Action::None;
+        }
+        if let Some(name) = text.strip_prefix("/skill:") {
+            let name = name.trim();
+            let Some(skill) = self.resources.skill(name) else {
+                self.push_error(format!("unknown skill: {name}"));
+                return Action::None;
+            };
+            let body = skill.body.clone();
+            let label = skill.name.clone();
+            self.push_notice(format!("skill loaded: {label}"));
+            return self.start_prompt(body);
+        }
+        if let Some(rest) = text.strip_prefix('/') {
+            let (name, args) = match rest.split_once(char::is_whitespace) {
+                Some((name, args)) => (name, args.trim()),
+                None => (rest, ""),
+            };
+            if let Some(template) = self.resources.template(name) {
+                let cwd = self.cwd.to_string_lossy().into_owned();
+                let body = template.expand(&cwd, args, "");
+                self.push_notice(format!("template: {name}"));
+                return self.start_prompt(body);
+            }
+        }
+        if text.starts_with('/') && !text.contains(char::is_whitespace) {
+            self.items.push(Item::Notice(format!(
+                "unknown command: {text}. Try /help."
+            )));
+            return Action::None;
+        }
+
+        self.start_prompt(text)
+    }
+
+    /// Expands `@path` references and starts a run from `text`.
+    fn start_prompt(&mut self, text: String) -> Action {
+        let input = crate::input::expand(&self.cwd, &text);
+        self.items.push(Item::User(text));
+        self.mark_dirty();
+        self.running = true;
+        self.run_started = Some(Instant::now());
+        self.response_started = Some(Instant::now());
+        self.tokens_per_second = None;
+        self.follow = true;
+        Action::Submit {
+            text: input.text,
+            images: input.images,
+        }
+    }
+
+    /// Built-in commands plus the loaded skills and prompt templates.
+    fn command_candidates(&self) -> Vec<String> {
+        let mut names: Vec<String> = COMMANDS.iter().map(|command| command.to_string()).collect();
+        names.extend(self.resources.command_names());
+        names
+    }
+
+    /// Applies an event from the agent task.
+    pub fn handle_ui_event(&mut self, event: UiEvent) {
+        match event {
+            UiEvent::TextDelta(delta) => self.push_text(&delta),
+            UiEvent::ToolStart { id, name, summary, args } => {
+                self.items.push(Item::Tool {
+                    id,
+                    name,
+                    summary,
+                    args,
+                    result: None,
+                    detail: String::new(),
+                });
+                self.mark_dirty();
+            }
+            UiEvent::ToolEnd {
+                id,
+                ok,
+                elapsed,
+                summary,
+                detail,
+            } => {
+                self.finish_tool(
+                    &id,
+                    ToolOutcome { ok, elapsed, summary },
+                    detail,
+                );
+            }
+            UiEvent::AssistantMessage {
+                usage,
+                has_tool_calls,
+            } => {
+                if usage.total() > 0 {
+                    self.usage = usage;
+                }
+                if let Some(started) = self.response_started.take() {
+                    let seconds = started.elapsed().as_secs_f64();
+                    if usage.output > 0 && seconds > 0.05 {
+                        self.tokens_per_second = Some(usage.output as f64 / seconds);
+                    }
+                }
+                if !has_tool_calls {
+                    self.finish_assistant();
+                }
+            }
+            UiEvent::Notice(message) => {
+                self.items.push(Item::Notice(message));
+                self.mark_dirty();
+            }
+            UiEvent::CompactionDone(result) => {
+                self.running = false;
+                self.run_started = None;
+                match result {
+                    Ok(message) => self.items.push(Item::Notice(message)),
+                    Err(message) => self.items.push(Item::Error(message)),
+                }
+                self.mark_dirty();
+            }
+            UiEvent::ShellDone(result) => {
+                self.running = false;
+                self.run_started = None;
+                match result {
+                    Ok(output) => {
+                        if !output.trim().is_empty() {
+                            self.items.push(Item::Notice(output));
+                        }
+                    }
+                    Err(error) => self.items.push(Item::Error(error)),
+                }
+                self.mark_dirty();
+            }
+            UiEvent::SessionRestored(result) => {
+                self.running = false;
+                self.run_started = None;
+                match result {
+                    Ok(restored) => {
+                        self.restore_transcript(&restored.messages);
+                        self.session_name = restored.name;
+                        self.items.push(Item::Notice(restored.notice));
+                    }
+                    Err(message) => self.items.push(Item::Error(message)),
+                }
+                self.mark_dirty();
+            }
+            UiEvent::ShareDone(result) => {
+                self.running = false;
+                self.run_started = None;
+                match result {
+                    Ok(url) => self.items.push(Item::Notice(format!("shared: {url}"))),
+                    Err(message) => self.items.push(Item::Error(message)),
+                }
+                self.mark_dirty();
+            }
+            UiEvent::ApprovalRequest(request) => {
+                self.approval = Some(request);
+                self.mark_dirty();
+            }
+            UiEvent::QuestionRequest(request) => {
+                self.question = Some(PendingQuestion {
+                    request,
+                    input: String::new(),
+                });
+                self.mark_dirty();
+            }
+            UiEvent::PromptDone(result) => {
+                if let Some(approval) = self.approval.take() {
+                    let _ = approval.responder.send(false);
+                }
+                self.answer_question(None);
+                self.running = false;
+                self.cancel = None;
+                self.run_started = None;
+                self.finish_assistant();
+                match result {
+                    Ok(()) => {}
+                    Err(message) if message == "aborted" => {
+                        self.items.push(Item::Notice("aborted".to_string()));
+                    }
+                    Err(message) => self.items.push(Item::Error(message)),
+                }
+                self.mark_dirty();
+                self.follow = true;
+            }
+        }
+    }
+
+    /// Replaces the transcript and session display after `/new`.
+    pub fn reset_transcript(&mut self, session_path: Option<PathBuf>, name: Option<String>) {
+        self.items.clear();
+        self.usage = Usage::default();
+        self.tokens_per_second = None;
+        self.response_started = None;
+        self.session_path = session_path;
+        self.session_name = name;
+        self.mark_dirty();
+    }
+
+    /// Replaces the shortcut table from keybindings.json.
+    pub fn set_keybindings(&mut self, keys: KeyBindings) {
+        self.keys = keys;
+    }
+
+    /// Replaces the loaded skills and prompt templates (`/reload`).
+    pub fn set_resources(&mut self, resources: Resources) {
+        self.resources = resources;
+        self.mark_dirty();
+    }
+
+    /// Rebuilds the visible transcript from restored session messages.
+    pub fn restore_transcript(&mut self, messages: &[Message]) {
+        self.items.clear();
+        for message in messages {
+            match message {
+                Message::System { .. } => {}
+                Message::User { content, .. } => self.items.push(Item::User(content.clone())),
+                Message::Assistant(assistant) => {
+                    let text = assistant.text();
+                    if !text.is_empty() {
+                        self.items.push(Item::Assistant { text, done: true });
+                    }
+                    for call in assistant.tool_calls() {
+                        self.items.push(Item::Tool {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            summary: summarize_call(&call),
+                            args: call.arguments.to_string(),
+                            result: None,
+                            detail: String::new(),
+                        });
+                    }
+                }
+                Message::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    let found = self.items.iter_mut().rev().find(|item| {
+                        matches!(item, Item::Tool { id, result, .. } if id == tool_call_id && result.is_none())
+                    });
+                    if let Some(Item::Tool { result, detail, .. }) = found {
+                        *result = Some(ToolOutcome {
+                            ok: !is_error,
+                            elapsed: 0.0,
+                            summary: if *is_error { "error" } else { "ok" }.to_string(),
+                        });
+                        *detail = content.clone();
+                    }
+                }
+            }
+        }
+        self.mark_dirty();
+    }
+
+    pub fn push_error(&mut self, message: impl Into<String>) {
+        self.items.push(Item::Error(message.into()));
+        self.mark_dirty();
+    }
+
+    pub fn push_notice(&mut self, message: impl Into<String>) {
+        self.items.push(Item::Notice(message.into()));
+        self.mark_dirty();
+    }
+
+    fn session_summary(&self) -> String {
+        let mut lines = Vec::new();
+        match &self.session_path {
+            Some(path) => lines.push(format!("session: {}", path.display())),
+            None => lines.push("session: not persisted (--no-session)".to_string()),
+        }
+        if let Some(name) = &self.session_name {
+            lines.push(format!("name: {name}"));
+        }
+        lines.push(format!(
+            "usage: in {} / out {} tokens",
+            self.usage.input, self.usage.output
+        ));
+        match self.settings.usage_cost(&self.usage) {
+            Some(cost) => lines.push(format!("cost: ${:.4}", cost)),
+            None => lines.push("cost: unknown (no catalog pricing for this model)".to_string()),
+        }
+        let messages = self
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::User(_)))
+            .count();
+        lines.push(format!("user messages: {messages}"));
+        lines.join("\n")
+    }
+
+    /// Opens the session picker on a list of sessions.
+    pub fn open_resume_panel(&mut self, sessions: Vec<SessionSummary>) {
+        if sessions.is_empty() {
+            return;
+        }
+        self.resume = Some(ResumeState {
+            sessions,
+            index: 0,
+            filter: String::new(),
+            renaming: None,
+        });
+    }
+
+    /// Replaces the picker list after a delete or rename, keeping the filter.
+    pub fn refresh_resume(&mut self, sessions: Vec<SessionSummary>) {
+        if sessions.is_empty() {
+            self.resume = None;
+            return;
+        }
+        if let Some(state) = &mut self.resume {
+            state.sessions = sessions;
+            let visible = state.filtered().len();
+            state.index = state.index.min(visible.saturating_sub(1));
+        } else {
+            self.open_resume_panel(sessions);
+        }
+    }
+
+    fn handle_resume_key(&mut self, key: KeyEvent) -> Action {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        // Rename mode: characters go to the new name.
+        if let Some(renaming) = self.resume.as_mut().and_then(|state| state.renaming.as_mut()) {
+            match key.code {
+                KeyCode::Esc => {
+                    if let Some(state) = &mut self.resume {
+                        state.renaming = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    let name = renaming.clone();
+                    let path = self.resume.as_ref().and_then(ResumeState::current).map(|summary| summary.path.clone());
+                    if let Some(state) = &mut self.resume {
+                        state.renaming = None;
+                    }
+                    return path
+                        .map(|path| Action::RenameSession { path, name })
+                        .unwrap_or(Action::None);
+                }
+                KeyCode::Backspace => {
+                    renaming.pop();
+                }
+                KeyCode::Char(character) if !control => renaming.push(character),
+                _ => {}
+            }
+            return Action::None;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                let has_filter = self
+                    .resume
+                    .as_ref()
+                    .is_some_and(|state| !state.filter.is_empty());
+                if has_filter {
+                    if let Some(state) = &mut self.resume {
+                        state.filter.clear();
+                        state.index = 0;
+                    }
+                } else {
+                    self.resume = None;
+                }
+                Action::None
+            }
+            KeyCode::Up => {
+                if let Some(state) = &mut self.resume {
+                    state.index = state.index.saturating_sub(1);
+                }
+                Action::None
+            }
+            KeyCode::Down => {
+                let visible = self
+                    .resume
+                    .as_ref()
+                    .map_or(0, |state| state.filtered().len());
+                if let Some(state) = &mut self.resume {
+                    state.index = (state.index + 1).min(visible.saturating_sub(1));
+                }
+                Action::None
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') if control => {
+                let path = self
+                    .resume
+                    .as_ref()
+                    .and_then(ResumeState::current)
+                    .map(|summary| summary.path.clone());
+                path.map(Action::DeleteSession).unwrap_or(Action::None)
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') if control => {
+                let current = self.resume.as_ref().and_then(ResumeState::current);
+                if let Some(summary) = current {
+                    let name = summary.name.clone().unwrap_or_default();
+                    if let Some(state) = &mut self.resume {
+                        state.renaming = Some(name);
+                    }
+                }
+                Action::None
+            }
+            KeyCode::Backspace => {
+                if let Some(state) = &mut self.resume {
+                    state.filter.pop();
+                    state.index = 0;
+                }
+                Action::None
+            }
+            KeyCode::Char(character) if !control => {
+                if let Some(state) = &mut self.resume {
+                    state.filter.push(character);
+                    state.index = 0;
+                }
+                Action::None
+            }
+            KeyCode::Enter => {
+                let path = self
+                    .resume
+                    .as_ref()
+                    .and_then(ResumeState::current)
+                    .map(|summary| summary.path.clone());
+                self.resume = None;
+                path.map(Action::ResumeSession).unwrap_or(Action::None)
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Opens the settings panel on a copy of the current settings.
+    pub fn open_settings(&mut self) {
+        self.settings_draft = SettingsDraft::from(&self.settings);
+        self.settings_field = 0;
+        self.settings_error = None;
+        self.settings_open = true;
+    }
+
+    fn cancel_settings(&mut self) {
+        self.settings_open = false;
+        self.settings_error = None;
+    }
+
+    /// Switches models and persists the change, keeping the panel open on error.
+    fn switch_model(&mut self, model: &str) {
+        if model.is_empty() {
+            self.open_settings();
+            self.settings_field = 0;
+            return;
+        }
+        self.settings_draft = SettingsDraft::from(&self.settings);
+        *self.settings_draft.field_mut(0) = model.to_string();
+        self.save_settings();
+        if self.settings_error.is_some() {
+            self.settings_open = true;
+            self.settings_field = 0;
+        }
+    }
+
+    /// Recomputes the completion popup from the current input.
+    fn update_completion(&mut self) {
+        self.completion = None;
+        let text = self.input.text();
+
+        // Command arguments: /thinking <level>, /theme <name>, /model <id>.
+        if let Some((command, argument)) = split_command_argument(&text) {
+            let candidates = self.argument_candidates(command);
+            if !candidates.is_empty() {
+                let items: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|candidate| candidate.starts_with(argument))
+                    .collect();
+                if !items.is_empty() {
+                    self.completion = Some(Completion {
+                        items,
+                        index: 0,
+                        kind: CompletionKind::Argument,
+                        command: Some(command.to_string()),
+                    });
+                }
+                return;
+            }
+        }
+
+        let token = text.split_whitespace().last().unwrap_or_default();
+        if token.starts_with('/') && !token[1..].contains('/') {
+            let items: Vec<String> = self
+                .command_candidates()
+                .into_iter()
+                .filter(|command| command.starts_with(token))
+                .collect();
+            if items.iter().any(|item| item != token) {
+                self.completion = Some(Completion {
+                    items,
+                    index: 0,
+                    kind: CompletionKind::Command,
+                    command: None,
+                });
+            }
+        } else if let Some(reference) = token.strip_prefix('@') {
+            let (directory, prefix) = match reference.rsplit_once('/') {
+                Some((dir, prefix)) => (format!("{dir}/"), prefix.to_string()),
+                None => (String::new(), reference.to_string()),
+            };
+            let dir_path = if directory.is_empty() {
+                self.cwd.clone()
+            } else {
+                self.cwd.join(&directory)
+            };
+            let Ok(entries) = std::fs::read_dir(&dir_path) else {
+                return;
+            };
+            let mut items: Vec<String> = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with(&prefix) {
+                        return None;
+                    }
+                    let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                    Some(format!("{directory}{name}{}", if is_dir { "/" } else { "" }))
+                })
+                .collect();
+            items.sort();
+            if !items.is_empty() {
+                self.completion = Some(Completion {
+                    items,
+                    index: 0,
+                    kind: CompletionKind::File,
+                    command: None,
+                });
+            }
+        }
+    }
+
+    fn argument_candidates(&self, command: &str) -> Vec<String> {
+        match command {
+            "/thinking" => THINKING_LEVELS.iter().map(|level| level.to_string()).collect(),
+            "/theme" => Theme::names().iter().map(|name| name.to_string()).collect(),
+            "/model" => crate::models::ModelCatalog::global()
+                .models()
+                .iter()
+                .map(|model| model.id.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Applies the selected completion to the input.
+    fn apply_completion(&mut self) {
+        let Some(completion) = self.completion.take() else {
+            return;
+        };
+        let Some(item) = completion.items.get(completion.index) else {
+            return;
+        };
+        let text = self.input.text();
+        let new_text = match completion.kind {
+            CompletionKind::Command => {
+                let start = text.rfind(char::is_whitespace).map_or(0, |index| index + 1);
+                let mut value = text[..start].to_string();
+                value.push_str(item);
+                if command_takes_argument(item) {
+                    value.push(' ');
+                }
+                value
+            }
+            CompletionKind::Argument => {
+                let command = completion.command.as_deref().unwrap_or("");
+                format!("{command} {item}")
+            }
+            CompletionKind::File => {
+                let start = text.rfind(char::is_whitespace).map_or(0, |index| index + 1);
+                format!("{}@{item}", &text[..start])
+            }
+        };
+        self.input.set_text(&new_text);
+        self.mark_dirty();
+    }
+
+    /// Applies settings loaded from disk without restarting the session.
+    pub fn apply_settings(&mut self, settings: Settings) {
+        self.theme = Theme::from_settings(&settings);
+        self.settings = settings;
+        self.settings_draft = SettingsDraft::from(&self.settings);
+        self.mark_dirty();
+        self.push_notice("reloaded settings");
+    }
+
+    /// Sets the TUI theme and persists it.
+    fn switch_theme(&mut self, name: &str) {
+        let theme = match Theme::resolve(name) {
+            Ok(theme) => theme,
+            Err(error) => {
+                self.push_error(error);
+                return;
+            }
+        };
+        self.theme = theme;
+        self.settings.theme = if name.eq_ignore_ascii_case("dark") {
+            None
+        } else {
+            Some(name.to_string())
+        };
+        self.settings_draft = SettingsDraft::from(&self.settings);
+        self.save_settings();
+        self.mark_dirty();
+        self.push_notice(format!("theme: {name}"));
+    }
+
+    /// Cycles through the known model catalog and persists the choice.
+    fn cycle_model(&mut self, forward: bool) {
+        let models: Vec<String> = crate::models::ModelCatalog::global()
+            .models()
+            .iter()
+            .filter(|model| self.model_in_scope(&model.id, &model.provider))
+            .map(|model| model.id.clone())
+            .collect();
+        if models.is_empty() {
+            return;
+        }
+        let current = models
+            .iter()
+            .position(|model| model.eq_ignore_ascii_case(&self.settings.model));
+        let index = match (current, forward) {
+            (Some(index), true) => (index + 1) % models.len(),
+            (Some(index), false) => (index + models.len() - 1) % models.len(),
+            (None, true) => 0,
+            (None, false) => models.len() - 1,
+        };
+        let model = models[index].clone();
+        self.switch_model(&model);
+        self.push_notice(format!("model: {model}"));
+    }
+
+    fn model_in_scope(&self, id: &str, provider: &str) -> bool {
+        let Some(patterns) = &self.settings.scoped_models else {
+            return true;
+        };
+        patterns.iter().any(|pattern| {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                return false;
+            }
+            pattern.eq_ignore_ascii_case(id)
+                || pattern.eq_ignore_ascii_case(&format!("{provider}/{id}"))
+                || id.to_ascii_lowercase().contains(&pattern.to_ascii_lowercase())
+                || provider.eq_ignore_ascii_case(pattern)
+        })
+    }
+
+    /// Cycles through thinking levels and persists the choice.
+    fn cycle_thinking(&mut self) {
+        let current = self.settings.thinking.as_deref().unwrap_or("off");
+        let index = THINKING_LEVELS
+            .iter()
+            .position(|level| *level == current)
+            .unwrap_or(0);
+        let next = THINKING_LEVELS[(index + 1) % THINKING_LEVELS.len()];
+        self.switch_thinking(next);
+        self.push_notice(format!("thinking: {next}"));
+    }
+
+    /// Sets the thinking level and persists it.
+    fn switch_thinking(&mut self, level: &str) {
+        const LEVELS: [&str; 7] = [
+            "off", "minimal", "low", "medium", "high", "xhigh", "max",
+        ];
+        if !LEVELS.contains(&level) {
+            self.push_error(format!("unknown thinking level: {level}"));
+            return;
+        }
+        self.settings.thinking = if level == "off" {
+            None
+        } else {
+            Some(level.to_string())
+        };
+        self.settings_draft = SettingsDraft::from(&self.settings);
+        self.save_settings();
+        if self.settings_error.is_some() {
+            self.settings_open = true;
+            self.settings_field = 7;
+        }
+    }
+
+    /// Validates the draft, writes the config file, and applies it to new runs.
+    fn save_settings(&mut self) {
+        let settings = match self.settings_draft.to_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.settings_error = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        match settings.save_to(&self.settings_path) {
+            Ok(()) => {
+                self.theme = Theme::from_settings(&settings);
+                self.settings = settings;
+                self.settings_open = false;
+                self.settings_error = None;
+                self.items.push(Item::Notice(format!(
+                    "settings saved to {}",
+                    self.settings_path.display()
+                )));
+                self.mark_dirty();
+            }
+            Err(error) => {
+                self.settings_error = Some(format!(
+                    "{error:#}. Set WIND_PI_HOME to a writable directory."
+                ));
+            }
+        }
+    }
+
+    fn handle_settings_key(&mut self, key: KeyEvent) -> Action {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.cancel_settings(),
+            KeyCode::Char('c') | KeyCode::Char('C') if control => self.cancel_settings(),
+            KeyCode::Enter => self.save_settings(),
+            KeyCode::Char('s') | KeyCode::Char('S') if control => self.save_settings(),
+            KeyCode::Tab | KeyCode::Down => {
+                self.settings_field = (self.settings_field + 1) % SETTINGS_FIELDS.len();
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                self.settings_field =
+                    (self.settings_field + SETTINGS_FIELDS.len() - 1) % SETTINGS_FIELDS.len();
+            }
+            KeyCode::Backspace => {
+                self.settings_draft.field_mut(self.settings_field).pop();
+            }
+            KeyCode::Char(character) if !control => {
+                self.settings_draft
+                    .field_mut(self.settings_field)
+                    .push(character);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    /// Queues the editor text for the running turn: Enter steers the next
+    /// request, Alt+Enter continues after the run would have settled.
+    fn enqueue_message(&mut self, follow_up: bool) {
+        let text = self.input.take();
+        if text.trim().is_empty() {
+            return;
+        }
+        let expanded = crate::input::expand(&self.cwd, &text);
+        let message = Message::User {
+            content: expanded.text,
+            images: expanded.images,
+            timestamp: now_millis(),
+        };
+        let kind = if follow_up {
+            self.queue.follow_up(message);
+            "follow-up"
+        } else {
+            self.queue.steer(message);
+            "steering"
+        };
+        self.items.push(Item::Notice(format!("{kind} queued: {text}")));
+        self.mark_dirty();
+    }
+
+    /// Moves the most recently queued message back into the editor.
+    fn take_back_queued(&mut self) {
+        if let Some(Message::User { content, .. }) = self.queue.take_back() {
+            self.input.insert_str(&content);
+            self.mark_dirty();
+        }
+    }
+
+    /// Opens the session tree panel with a snapshot of the current entries.
+    pub fn open_tree(&mut self, rows: Vec<crate::session::TreeRow>) {
+        self.tree = Some(TreeState {
+            rows,
+            index: 0,
+            filter: String::new(),
+        });
+        self.mark_dirty();
+    }
+
+    /// Keys while the tree is open: type to filter, arrows to move, Enter to
+    /// check out the highlighted entry, Esc to close.
+    fn handle_tree_key(&mut self, key: KeyEvent) -> Action {
+        let mut checkout = None;
+        let mut close = false;
+        if let Some(tree) = self.tree.as_mut() {
+            match key.code {
+                KeyCode::Esc => close = true,
+                KeyCode::Up => tree.index = tree.index.saturating_sub(1),
+                KeyCode::Down => {
+                    let last = tree.filtered().len().saturating_sub(1);
+                    tree.index = (tree.index + 1).min(last);
+                }
+                KeyCode::PageUp => tree.index = tree.index.saturating_sub(10),
+                KeyCode::PageDown => {
+                    let last = tree.filtered().len().saturating_sub(1);
+                    tree.index = (tree.index + 10).min(last);
+                }
+                KeyCode::Backspace => {
+                    tree.filter.pop();
+                    tree.index = 0;
+                }
+                KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    tree.filter.push(character);
+                    tree.index = 0;
+                }
+                KeyCode::Enter => {
+                    checkout = tree.current().map(|row| row.id.clone());
+                    close = true;
+                }
+                _ => {}
+            }
+        }
+        if close {
+            self.tree = None;
+        }
+        self.mark_dirty();
+        match checkout {
+            Some(id) => Action::Checkout(id),
+            None => Action::None,
+        }
+    }
+
+    /// Keys while the model picker is open: type to filter, arrows to move,
+    /// Enter to switch, Esc to close.
+    fn handle_model_picker_key(&mut self, key: KeyEvent) -> Action {
+        let mut chosen = None;
+        let mut close = false;
+        if let Some(picker) = self.model_picker.as_mut() {
+            match key.code {
+                KeyCode::Esc => close = true,
+                KeyCode::Up => picker.index = picker.index.saturating_sub(1),
+                KeyCode::Down => {
+                    let last = picker.filtered().len().saturating_sub(1);
+                    picker.index = (picker.index + 1).min(last);
+                }
+                KeyCode::PageUp => picker.index = picker.index.saturating_sub(10),
+                KeyCode::PageDown => {
+                    let last = picker.filtered().len().saturating_sub(1);
+                    picker.index = (picker.index + 10).min(last);
+                }
+                KeyCode::Backspace => {
+                    picker.filter.pop();
+                    picker.index = 0;
+                }
+                KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    picker.filter.push(character);
+                    picker.index = 0;
+                }
+                KeyCode::Enter => {
+                    chosen = picker.current().map(|model| model.id.clone());
+                    close = true;
+                }
+                _ => {}
+            }
+        }
+        if close || chosen.is_some() {
+            self.model_picker = None;
+        }
+        if let Some(model) = chosen {
+            self.switch_model(&model);
+        }
+        self.mark_dirty();
+        Action::None
+    }
+
+    /// Resolves a pending question; `None` means dismissed.
+    pub fn answer_question(&mut self, answer: Option<String>) {
+        if let Some(pending) = self.question.take() {
+            let _ = pending.request.responder.send(answer);
+        }
+        self.mark_dirty();
+    }
+
+    /// One key while a question modal is open: digits pick a listed option,
+    /// Enter submits the typed answer, Esc dismisses.
+    fn handle_question_key(&mut self, key: KeyEvent) -> Action {
+        enum Outcome {
+            Keep,
+            Answer(Option<String>),
+        }
+        let outcome = {
+            let Some(pending) = self.question.as_mut() else {
+                return Action::None;
+            };
+            match key.code {
+                KeyCode::Esc => Outcome::Answer(None),
+                KeyCode::Enter => {
+                    let answer = pending.input.trim().to_string();
+                    if answer.is_empty() {
+                        Outcome::Keep
+                    } else {
+                        Outcome::Answer(Some(answer))
+                    }
+                }
+                KeyCode::Backspace => {
+                    pending.input.pop();
+                    Outcome::Keep
+                }
+                KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let picked = if pending.input.is_empty() {
+                        character
+                            .to_digit(10)
+                            .and_then(|digit| digit.checked_sub(1))
+                            .and_then(|index| pending.request.options.get(index as usize))
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    match picked {
+                        Some(option) => Outcome::Answer(Some(option)),
+                        None => {
+                            pending.input.push(character);
+                            Outcome::Keep
+                        }
+                    }
+                }
+                _ => Outcome::Keep,
+            }
+        };
+        match outcome {
+            Outcome::Keep => self.mark_dirty(),
+            Outcome::Answer(answer) => self.answer_question(answer),
+        }
+        Action::None
+    }
+
+    /// Cancels the running turn.
+    pub fn abort(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+        self.response_started = None;
+        if let Some(approval) = self.approval.take() {
+            let _ = approval.responder.send(false);
+        }
+        self.answer_question(None);
+        let queued = self.queue.drain_all();
+        if !queued.is_empty() {
+            let text = queued
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::User { content, .. } => Some(content),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("
+");
+            self.input.insert_str(&text);
+        }
+    }
+
+    pub fn scroll_up(&mut self, lines: u16) {
+        self.follow = false;
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    pub fn scroll_down(&mut self, lines: u16) {
+        self.scroll = self.scroll.saturating_add(lines);
+    }
+
+    /// Flips mouse capture and returns the action the main loop reacts to.
+    ///
+    /// The flip happens here and nowhere else: the loop only applies
+    /// `self.mouse` to the terminal, so no second place can reverse it again.
+    pub fn toggle_mouse(&mut self) -> Action {
+        self.mouse = !self.mouse;
+        let message = if self.mouse {
+            "mouse capture on: wheel scrolls, Shift+drag selects (terminal dependent)"
+        } else {
+            "mouse capture off: the terminal handles selection again"
+        };
+        self.push_notice(message.to_string());
+        self.mark_dirty();
+        Action::ToggleMouse
+    }
+
+    /// Scrolls the transcript from the mouse wheel. Modals own the screen, so
+    /// the wheel is ignored while one is open.
+    pub fn scroll_mouse(&mut self, up: bool) {
+        if self.settings_open
+            || self.resume.is_some()
+            || self.approval.is_some()
+            || self.question.is_some()
+            || self.model_picker.is_some()
+            || self.tree.is_some()
+        {
+            return;
+        }
+        if up {
+            self.scroll_up(3);
+        } else {
+            self.scroll_down(3);
+        }
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.follow = false;
+        self.scroll = 0;
+    }
+
+    /// Jumps to the newest line and resumes following new output.
+    pub fn scroll_to_bottom(&mut self) {
+        self.follow = true;
+    }
+
+    fn last_assistant_text(&self) -> Option<String> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::Assistant { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    /// Approximate prompt-context usage in percent.
+    pub fn context_percent(&self) -> Option<f64> {
+        let budget = self.settings.context_budget();
+        if budget == 0 {
+            return None;
+        }
+        Some((self.usage.input as f64 / budget as f64 * 100.0).clamp(0.0, 999.0))
+    }
+
+    /// Cached transcript lines; rebuilt only when the transcript changed.
+    pub fn lines(&mut self) -> &[Line<'static>] {
+        if self.dirty {
+            self.cached_lines = self.build_lines();
+            self.dirty = false;
+        }
+        &self.cached_lines
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Transcript lines with styling, separated by blank lines.
+    fn build_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        if self.items.is_empty() {
+            lines.push(Line::styled(
+                "Ask a question, or describe a change to make in this project.",
+                Style::new().fg(self.theme.dim),
+            ));
+        }
+        for item in &self.items {
+            match item {
+                Item::User(text) => lines.push(Line::from(vec![
+                    Span::styled(
+                        "> ",
+                        Style::new()
+                            .fg(self.theme.user)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(text.clone(), Style::new().fg(self.theme.text)),
+                ])),
+                Item::Assistant { text, .. } => {
+                    if !text.is_empty() {
+                        lines.extend(markdown::render(text, &self.theme));
+                    }
+                }
+                Item::Tool {
+                    id: _,
+                    name,
+                    summary,
+                    args,
+                    result,
+                    detail,
+                } => {
+                    lines.push(Line::styled(
+                        format!("→ {summary}"),
+                        Style::new().fg(self.theme.tool),
+                    ));
+                    if self.expand_tools && !args.trim().is_empty() && args != "{}" {
+                        lines.push(Line::styled(
+                            format!("  args: {}", truncate_text(args, 300)),
+                            Style::new().fg(self.theme.dim),
+                        ));
+                    }
+                    if let Some(outcome) = result {
+                        let style = if outcome.ok {
+                            Style::new().fg(self.theme.dim)
+                        } else {
+                            Style::new().fg(self.theme.error)
+                        };
+                        lines.push(Line::styled(
+                            format!(
+                                "← {name} ({}, {:.1}s)",
+                                outcome.summary, outcome.elapsed
+                            ),
+                            style,
+                        ));
+                    }
+                    if !detail.is_empty() {
+                        let detail_lines: Vec<&str> = detail.lines().collect();
+                        let limit = if self.expand_tools { detail_lines.len() } else { 8 };
+                        for line in detail_lines.iter().take(limit) {
+                            lines.push(Line::styled(
+                                format!("  {line}"),
+                                markdown::detail_line_style(line, &self.theme),
+                            ));
+                        }
+                        if detail_lines.len() > limit {
+                            lines.push(Line::styled(
+                                format!(
+                                    "  … {} more lines (Ctrl+O)",
+                                    detail_lines.len() - limit
+                                ),
+                                Style::new().fg(self.theme.dim),
+                            ));
+                        }
+                    }
+                }
+                Item::Notice(text) => {
+                    for line in text.lines() {
+                        lines.push(Line::styled(
+                            line.to_string(),
+                            Style::new().fg(self.theme.dim),
+                        ));
+                    }
+                }
+                Item::Error(text) => {
+                    for line in text.lines() {
+                        lines.push(Line::styled(
+                            format!("! {line}"),
+                            Style::new().fg(self.theme.error),
+                        ));
+                    }
+                }
+            }
+            lines.push(Line::default());
+        }
+        lines
+    }
+
+    fn push_text(&mut self, delta: &str) {
+        if self.response_started.is_none() {
+            self.response_started = Some(Instant::now());
+        }
+        if let Some(Item::Assistant { text, done }) = self.items.last_mut()
+            && !*done {
+                text.push_str(delta);
+                self.mark_dirty();
+                return;
+            }
+        self.items.push(Item::Assistant {
+            text: delta.to_string(),
+            done: false,
+        });
+        self.mark_dirty();
+    }
+
+    fn finish_assistant(&mut self) {
+        if let Some(Item::Assistant { done, .. }) = self.items.last_mut() {
+            *done = true;
+        }
+        self.mark_dirty();
+    }
+
+    fn finish_tool(&mut self, id: &str, outcome: ToolOutcome, detail: String) {
+        for item in self.items.iter_mut().rev() {
+            if let Item::Tool {
+                id: tool_id,
+                result,
+                detail: stored_detail,
+                ..
+            } = item
+                && tool_id == id && result.is_none() {
+                    *result = Some(outcome);
+                    *stored_detail = detail;
+                    self.mark_dirty();
+                    return;
+                }
+        }
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+    ];
+    for (program, args) in candidates {
+        if let Ok(mut child) = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take()
+                && let Err(error) = stdin.write_all(text.as_bytes())
+            {
+                return Err(format!("could not write to {program}: {error}"));
+            }
+            return match child.wait() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!("{program} exited with {status}")),
+                Err(error) => Err(format!("{program} failed: {error}")),
+            };
+        }
+    }
+    // Last resort: OSC 52. Supported by Windows Terminal, iTerm2, kitty,
+    // WezTerm, and several other terminals.
+    {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        print!("]52;c;{encoded}");
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err("could not copy to clipboard".to_string())
+}
+
+fn truncate_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
+fn split_command_argument(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with('/') {
+        return None;
+    }
+    let (command, rest) = text.split_once(char::is_whitespace)?;
+    Some((command, rest.trim_start()))
+}
+
+fn command_takes_argument(command: &str) -> bool {
+    matches!(
+        command,
+        "/thinking" | "/theme" | "/model" | "/export" | "/import" | "/name" | "/tree"
+    )
+}
+
+/// A multi-line editor with a line/column cursor.
+#[derive(Debug)]
+pub struct Input {
+    lines: Vec<String>,
+    line: usize,
+    column: usize,
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self {
+            lines: vec![String::new()],
+            line: 0,
+            column: 0,
+        }
+    }
+}
+
+impl Input {
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn line(&self, index: usize) -> &str {
+        self.lines.get(index).map_or("", String::as_str)
+    }
+
+    /// Zero-based (line, character column).
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.line, self.column)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.len() == 1 && self.lines[0].is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn take(&mut self) -> String {
+        let text = self.text();
+        self.clear();
+        text
+    }
+
+    pub fn set_text(&mut self, text: &str) {
+        self.clear();
+        self.insert_str(text);
+    }
+
+    pub fn insert_char(&mut self, character: char) {
+        let index = self.byte_column();
+        self.lines[self.line].insert(index, character);
+        self.column += 1;
+    }
+
+    /// Inserts text, keeping embedded newlines as line breaks.
+    pub fn insert_str(&mut self, text: &str) {
+        for (index, part) in text.split('\n').enumerate() {
+            if index > 0 {
+                self.insert_newline();
+            }
+            if !part.is_empty() {
+                let at = self.byte_column();
+                self.lines[self.line].insert_str(at, part);
+                self.column += part.chars().count();
+            }
+        }
+    }
+
+    pub fn insert_newline(&mut self) {
+        let index = self.byte_column();
+        let tail = self.lines[self.line].split_off(index);
+        self.lines.insert(self.line + 1, tail);
+        self.line += 1;
+        self.column = 0;
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        if self.column == 0 {
+            if self.line == 0 {
+                return false;
+            }
+            let current = self.lines.remove(self.line);
+            self.line -= 1;
+            self.column = self.lines[self.line].chars().count();
+            self.lines[self.line].push_str(&current);
+            return true;
+        }
+        let index = self.byte_column();
+        let previous = self.lines[self.line][..index]
+            .chars()
+            .last()
+            .map_or(0, char::len_utf8);
+        self.lines[self.line]
+            .replace_range(index - previous..index, "");
+        self.column -= 1;
+        true
+    }
+
+    pub fn delete(&mut self) -> bool {
+        let index = self.byte_column();
+        if index < self.lines[self.line].len() {
+            let next = self.lines[self.line][index..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+            self.lines[self.line]
+                .replace_range(index..index + next, "");
+            return true;
+        }
+        if self.line + 1 < self.lines.len() {
+            let next = self.lines.remove(self.line + 1);
+            self.lines[self.line].push_str(&next);
+            return true;
+        }
+        false
+    }
+
+    pub fn move_left(&mut self) {
+        if self.column > 0 {
+            self.column -= 1;
+        } else if self.line > 0 {
+            self.line -= 1;
+            self.column = self.lines[self.line].chars().count();
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        let length = self.lines[self.line].chars().count();
+        if self.column < length {
+            self.column += 1;
+        } else if self.line + 1 < self.lines.len() {
+            self.line += 1;
+            self.column = 0;
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        if self.line > 0 {
+            self.line -= 1;
+            self.column = self.column.min(self.lines[self.line].chars().count());
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if self.line + 1 < self.lines.len() {
+            self.line += 1;
+            self.column = self.column.min(self.lines[self.line].chars().count());
+        }
+    }
+
+    pub fn home(&mut self) {
+        self.column = 0;
+    }
+
+    pub fn end(&mut self) {
+        self.column = self.lines[self.line].chars().count();
+    }
+
+    fn byte_column(&self) -> usize {
+        self.lines[self.line]
+            .char_indices()
+            .nth(self.column)
+            .map_or(self.lines[self.line].len(), |(index, _)| index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_app() -> App {
+        App::new(
+            Settings {
+                api_key: "test-key".to_string(),
+                ..Settings::default()
+            },
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn mouse_capture_starts_off() {
+        // On means the terminal stops doing its own drag-select; that must be
+        // an explicit choice, not the startup state.
+        assert!(!new_app().mouse);
+    }
+
+    #[test]
+    fn ctrl_t_toggles_mouse_exactly_once() {
+        let mut app = new_app();
+        let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+
+        assert_eq!(app.handle_key(ctrl_t), Action::ToggleMouse);
+        assert!(app.mouse, "first press enables capture");
+        assert_eq!(app.handle_key(ctrl_t), Action::ToggleMouse);
+        assert!(!app.mouse, "second press disables it");
+        assert_eq!(app.handle_key(ctrl_t), Action::ToggleMouse);
+        assert!(app.mouse, "third press enables it again");
+    }
+
+    #[test]
+    fn rebinding_mouse_toggle_moves_it_off_ctrl_t() {
+        let dir = crate::test_support::temp_dir("mouse-keys");
+        let path = dir.join("keybindings.json");
+        std::fs::write(&path, r#"{"app.mouse.toggle": "alt+m"}"#).unwrap();
+        let (keys, warnings) = KeyBindings::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let mut app = new_app();
+        app.set_keybindings(keys);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(!app.mouse, "ctrl+t must stop toggling once rebound");
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)),
+            Action::ToggleMouse
+        );
+        assert!(app.mouse);
+    }
+
+    #[test]
+    fn edits_text_at_the_cursor() {
+        let mut input = Input::default();
+        input.insert_str("abc");
+        input.move_left();
+        input.move_left();
+        input.insert_char('X');
+        assert_eq!(input.text(), "aXbc");
+        assert_eq!(input.cursor(), (0, 2));
+        input.backspace();
+        assert_eq!(input.text(), "abc");
+        input.delete();
+        assert_eq!(input.text(), "ac");
+    }
+
+    #[test]
+    fn handles_unicode_input() {
+        let mut input = Input::default();
+        input.insert_str("你好");
+        assert_eq!(input.cursor(), (0, 2));
+        input.backspace();
+        assert_eq!(input.text(), "你");
+        input.insert_char('好');
+        assert_eq!(input.text(), "你好");
+    }
+
+    #[test]
+    fn enter_submits_a_prompt() {
+        let mut app = new_app();
+        app.handle_key(key(KeyCode::Char('h')));
+        app.handle_key(key(KeyCode::Char('i')));
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(action, Action::Submit { text, .. } if text == "hi"));
+        assert!(app.running);
+        assert_eq!(app.items.len(), 1);
+    }
+
+    #[test]
+    fn slash_commands_do_not_start_a_run() {
+        let mut app = new_app();
+        app.handle_key(key(KeyCode::Char('/')));
+        for character in "clear".chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(action, Action::None);
+        assert!(!app.running);
+        assert!(app.items.is_empty());
+    }
+
+    #[test]
+    fn escape_aborts_only_while_running() {
+        let mut app = new_app();
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::None);
+        app.running = true;
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Abort);
+    }
+
+    #[test]
+    fn streams_text_into_one_assistant_item() {
+        let mut app = new_app();
+        app.handle_ui_event(UiEvent::TextDelta("hel".to_string()));
+        app.handle_ui_event(UiEvent::TextDelta("lo".to_string()));
+        let Item::Assistant { text, done } = &app.items[0] else {
+            panic!("expected an assistant item");
+        };
+        assert_eq!(text, "hello");
+        assert!(!done);
+        app.handle_ui_event(UiEvent::AssistantMessage {
+            usage: Usage {
+                input: 3,
+                output: 2,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            has_tool_calls: false,
+        });
+        let Item::Assistant { done, .. } = &app.items[0] else {
+            panic!("expected an assistant item");
+        };
+        assert!(done);
+    }
+
+    #[test]
+    fn pairs_tool_start_and_end() {
+        let mut app = new_app();
+        app.handle_ui_event(UiEvent::ToolStart {
+            id: "call_1".to_string(),
+            name: "read".to_string(),
+            summary: "read a.txt".to_string(),
+            args: "{\"path\":\"a.txt\"}".to_string(),
+        });
+        app.handle_ui_event(UiEvent::ToolEnd {
+            id: "call_1".to_string(),
+            ok: true,
+            elapsed: 0.1,
+            summary: "ok, 3 bytes".to_string(),
+            detail: "abc".to_string(),
+        });
+        let Item::Tool { result, .. } = &app.items[0] else {
+            panic!("expected a tool item");
+        };
+        let outcome = result.as_ref().unwrap();
+        assert!(outcome.ok);
+        assert_eq!(outcome.summary, "ok, 3 bytes");
+    }
+
+    #[test]
+    fn prompt_done_clears_running_state() {
+        let mut app = new_app();
+        app.running = true;
+        app.run_started = Some(Instant::now());
+        app.handle_ui_event(UiEvent::PromptDone(Ok(())));
+        assert!(!app.running);
+        assert!(app.run_started.is_none());
+    }
+
+    #[test]
+    fn settings_panel_edits_and_saves() {
+        let dir = crate::test_support::temp_dir("app-settings");
+        let path = dir.join("config.json");
+        let mut app = App::new(Settings::default(), PathBuf::from("/work"), path.clone());
+        app.open_settings();
+
+        for _ in 0..app.settings.model.len() {
+            app.handle_key(key(KeyCode::Backspace));
+        }
+        for character in "deepseek-chat".chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        for character in "sk-test".chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(!app.settings_open);
+        assert_eq!(app.settings.model, "deepseek-chat");
+        assert_eq!(app.settings.api_key, "sk-test");
+        let saved = Settings::load_from(&path).unwrap();
+        assert_eq!(saved.model, "deepseek-chat");
+        assert_eq!(saved.api_key, "sk-test");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escaping_settings_keeps_the_old_values() {
+        let mut app = new_app();
+        let original = app.settings.clone();
+        app.open_settings();
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.settings_open);
+        assert_eq!(app.settings, original);
+    }
+
+    #[test]
+    fn invalid_settings_stay_open_with_an_error() {
+        let dir = crate::test_support::temp_dir("app-settings-invalid");
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            dir.join("config.json"),
+        );
+        app.open_settings();
+        // Model is the first field: clear it and try to save.
+        for _ in 0..app.settings.model.len() {
+            app.handle_key(key(KeyCode::Backspace));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.settings_open);
+        assert!(app.settings_error.as_deref().unwrap().contains("model"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paste_goes_to_the_settings_field_when_the_panel_is_open() {
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        );
+        app.open_settings();
+        app.settings_field = 2;
+        app.handle_paste("sk-pasted\r\n");
+        assert_eq!(app.settings_draft.field(2), "sk-pasted");
+        assert!(app.input.is_empty());
+        app.settings_open = false;
+        app.handle_paste("hello");
+        assert_eq!(app.input.text(), "hello");
+    }
+
+    #[test]
+    fn settings_panel_saves_a_pasted_key() {
+        let dir = crate::test_support::temp_dir("app-settings-paste");
+        let path = dir.join("config.json");
+        let mut app = App::new(Settings::default(), PathBuf::from("/work"), path.clone());
+        app.open_settings();
+        app.settings_field = 2;
+        app.handle_paste("sk-pasted-key");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.settings_open);
+        assert_eq!(app.settings.api_key, "sk-pasted-key");
+        assert_eq!(Settings::load_from(&path).unwrap().api_key, "sk-pasted-key");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompting_without_a_key_opens_settings() {
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        );
+        app.handle_key(key(KeyCode::Char('h')));
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert!(app.settings_open);
+        assert!(app.settings_error.is_some());
+        assert!(!app.running);
+    }
+
+    #[test]
+    fn model_command_switches_and_saves() {
+        let dir = crate::test_support::temp_dir("app-model");
+        let path = dir.join("config.json");
+        let mut app = App::new(
+            Settings {
+                api_key: "k".to_string(),
+                ..Settings::default()
+            },
+            PathBuf::from("/work"),
+            path.clone(),
+        );
+        app.input.insert_str("/model deepseek-flash");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.settings.model, "deepseek-flash");
+        assert_eq!(Settings::load_from(&path).unwrap().model, "deepseek-flash");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_command_without_argument_opens_the_picker() {
+        let mut app = new_app();
+        app.input.insert_str("/model");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.model_picker.is_some());
+        assert!(!app.settings_open);
+    }
+
+    #[test]
+    fn restores_a_transcript_from_messages() {
+        use crate::ai::types::{AssistantMessage, Content, StopReason, ToolCall};
+        let mut app = new_app();
+        app.restore_transcript(&[
+            Message::User {
+                content: "hi".to_string(),
+                images: Vec::new(),
+                timestamp: 1,
+            },
+            Message::Assistant(AssistantMessage {
+                content: vec![Content::ToolCall(ToolCall {
+                    id: "call_1".to_string(),
+                    name: "read".to_string(),
+                    arguments: serde_json::json!({ "path": "a.txt" }),
+                    arguments_error: None,
+                })],
+                provider: "test".to_string(),
+                model: "m".to_string(),
+                usage: crate::ai::types::Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: 2,
+            }),
+            Message::ToolResult {
+                tool_call_id: "call_1".to_string(),
+                tool_name: "read".to_string(),
+                content: "body".to_string(),
+                images: Vec::new(),
+                is_error: false,
+                timestamp: 3,
+            },
+        ]);
+        assert_eq!(app.items.len(), 2);
+        let Item::Tool { result, detail, .. } = &app.items[1] else {
+            panic!("expected a tool item");
+        };
+        assert!(result.is_some());
+        assert_eq!(detail, "body");
+    }
+
+    #[test]
+    fn resume_panel_selects_a_session() {
+        use crate::session::SessionSummary;
+        let mut app = new_app();
+        app.open_resume_panel(vec![
+            SessionSummary {
+                path: PathBuf::from("/a.jsonl"),
+                id: "a".to_string(),
+                name: Some("first".to_string()),
+                messages: 2,
+                modified_ms: 1,
+            },
+            SessionSummary {
+                path: PathBuf::from("/b.jsonl"),
+                id: "b".to_string(),
+                name: None,
+                messages: 3,
+                modified_ms: 2,
+            },
+        ]);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::ResumeSession(PathBuf::from("/b.jsonl"))
+        );
+        assert!(app.resume.is_none());
+    }
+
+    #[test]
+    fn resume_panel_filters_and_deletes_and_renames() {
+        use crate::session::SessionSummary;
+        let mut app = new_app();
+        let sessions = vec![
+            SessionSummary {
+                path: PathBuf::from("/a.jsonl"),
+                id: "aaa".to_string(),
+                name: Some("alpha".to_string()),
+                messages: 1,
+                modified_ms: 1,
+            },
+            SessionSummary {
+                path: PathBuf::from("/b.jsonl"),
+                id: "bbb".to_string(),
+                name: Some("beta".to_string()),
+                messages: 2,
+                modified_ms: 2,
+            },
+        ];
+        app.open_resume_panel(sessions);
+
+        for character in "beta".chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::ResumeSession(PathBuf::from("/b.jsonl"))
+        );
+
+        app.open_resume_panel(vec![
+            SessionSummary {
+                path: PathBuf::from("/a.jsonl"),
+                id: "aaa".to_string(),
+                name: Some("alpha".to_string()),
+                messages: 1,
+                modified_ms: 1,
+            },
+        ]);
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Action::DeleteSession(PathBuf::from("/a.jsonl"))
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        for _ in 0.."alpha".len() {
+            app.handle_key(key(KeyCode::Backspace));
+        }
+        for character in "renamed".chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::RenameSession {
+                path: PathBuf::from("/a.jsonl"),
+                name: "renamed".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn tree_summary_command_checks_out_with_summary() {
+        let mut app = new_app();
+        app.input.insert_str("/tree-summary abcd1234");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::CheckoutWithSummary("abcd1234".to_string())
+        );
+    }
+
+    #[test]
+    fn input_supports_multiple_lines() {
+        let mut input = Input::default();
+        input.insert_str("ab\ncd");
+        assert_eq!(input.text(), "ab\ncd");
+        assert_eq!(input.cursor(), (1, 2));
+        input.home();
+        input.backspace();
+        assert_eq!(input.text(), "abcd");
+        assert_eq!(input.cursor(), (0, 2));
+        input.insert_newline();
+        assert_eq!(input.text(), "ab\ncd");
+    }
+
+    #[test]
+    fn control_j_inserts_a_newline() {
+        let mut app = new_app();
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(app.input.text(), "a\nb");
+        assert_eq!(app.input.cursor(), (1, 1));
+    }
+
+    #[test]
+    fn paste_keeps_line_breaks_in_the_editor() {
+        let mut app = new_app();
+        app.handle_paste("one\r\ntwo");
+        assert_eq!(app.input.text(), "one\ntwo");
+    }
+
+    #[test]
+    fn completion_suggests_and_applies_commands() {
+        let mut app = new_app();
+        for character in "/he".chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        assert!(app.completion.is_some());
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input.text(), "/help");
+        assert!(app.completion.is_none());
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    fn app_with_approval() -> (App, oneshot::Receiver<bool>) {
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("."),
+            PathBuf::from("config.json"),
+        );
+        let (tx, rx) = oneshot::channel();
+        app.approval = Some(ApprovalRequest {
+            tool: "scan_web_headers".to_string(),
+            risk: "medium".to_string(),
+            summary: "test".to_string(),
+            responder: tx,
+        });
+        (app, rx)
+    }
+
+    #[test]
+    fn y_allows_and_n_denies() {
+        let (mut app, mut rx) = app_with_approval();
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert!(app.approval.is_none());
+
+        let (mut app, mut rx) = app_with_approval();
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert!(app.approval.is_none());
+    }
+
+    #[test]
+    fn abort_denies_pending_approval() {
+        let (mut app, mut rx) = app_with_approval();
+        app.cancel = Some(CancellationToken::new());
+        app.abort();
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert!(app.approval.is_none());
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    fn app_with_question(options: Vec<String>) -> (App, oneshot::Receiver<Option<String>>) {
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("."),
+            PathBuf::from("config.json"),
+        );
+        let (tx, rx) = oneshot::channel();
+        app.question = Some(PendingQuestion {
+            request: QuestionRequest {
+                question: "Which file?".to_string(),
+                options,
+                responder: tx,
+            },
+            input: String::new(),
+        });
+        (app, rx)
+    }
+
+    #[test]
+    fn typed_answers_are_submitted_with_enter() {
+        let (mut app, mut rx) = app_with_question(vec![]);
+        for character in "src/main.rs".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv(), Ok(Some("src/main.rs".to_string())));
+        assert!(app.question.is_none());
+    }
+
+    #[test]
+    fn digits_pick_a_listed_option() {
+        let (mut app, mut rx) = app_with_question(vec!["one".to_string(), "two".to_string()]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert_eq!(rx.try_recv(), Ok(Some("two".to_string())));
+        assert!(app.question.is_none());
+    }
+
+    #[test]
+    fn escape_and_abort_dismiss_the_question() {
+        let (mut app, mut rx) = app_with_question(vec!["one".to_string()]);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv(), Ok(None));
+
+        let (mut app, mut rx) = app_with_question(vec![]);
+        app.cancel = Some(CancellationToken::new());
+        app.abort();
+        assert_eq!(rx.try_recv(), Ok(None));
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    fn app_with_resources() -> App {
+        let dir = crate::test_support::temp_dir("app-resources");
+        let config = dir.join("config");
+        let cwd = dir.join("work");
+        std::fs::create_dir_all(config.join("skills/helper")).unwrap();
+        std::fs::create_dir_all(config.join("prompt-templates")).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            config.join("skills/helper/SKILL.md"),
+            "---
+description: helps
+---
+Follow the helper steps.",
+        )
+        .unwrap();
+        std::fs::write(config.join("prompt-templates/review.md"), "Review {args}").unwrap();
+        let resources = Resources::load(&crate::resources::LoadOptions {
+            cwd: cwd.clone(),
+            config_dir: config,
+            enable_skills: true,
+            enable_templates: true,
+            skill_paths: Vec::new(),
+            template_paths: Vec::new(),
+            project: true,
+        });
+        let mut app = App::new(Settings::default(), cwd, PathBuf::from("config.json"));
+        app.set_resources(resources);
+        app
+    }
+
+    #[test]
+    fn skill_commands_submit_the_skill_body() {
+        let mut app = app_with_resources();
+        let action = app.submit("/skill:helper".to_string());
+        assert!(
+            matches!(action, Action::Submit { ref text, .. } if text == "Follow the helper steps.")
+        );
+    }
+
+    #[test]
+    fn unknown_skills_are_reported() {
+        let mut app = app_with_resources();
+        assert_eq!(app.submit("/skill:missing".to_string()), Action::None);
+    }
+
+    #[test]
+    fn prompt_templates_expand_arguments() {
+        let mut app = app_with_resources();
+        let action = app.submit("/review src".to_string());
+        assert!(matches!(action, Action::Submit { ref text, .. } if text == "Review src"));
+        let action = app.submit("/review".to_string());
+        assert!(matches!(action, Action::Submit { ref text, .. } if text == "Review "));
+    }
+
+    #[test]
+    fn completion_offers_skills_and_templates() {
+        let mut app = app_with_resources();
+        for character in "/rev".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        let items = app.completion.as_ref().map(|completion| completion.items.clone());
+        assert_eq!(items, Some(vec!["/review".to_string()]));
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    fn new_app() -> App {
+        App::new(
+            Settings::default(),
+            PathBuf::from("."),
+            PathBuf::from("config.json"),
+        )
+    }
+
+    #[test]
+    fn tree_command_opens_the_panel_and_enter_checks_out() {
+        let mut app = new_app();
+        app.open_tree(vec![crate::session::TreeRow {
+            id: "abcd1234".to_string(),
+            depth: 0,
+            kind: "user",
+            summary: "hello".to_string(),
+            on_branch: true,
+        }]);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.tree.is_none());
+    }
+
+    #[test]
+    fn tree_panel_filters_rows() {
+        let mut app = new_app();
+        app.open_tree(vec![
+            crate::session::TreeRow {
+                id: "aaaa1111".to_string(),
+                depth: 0,
+                kind: "user",
+                summary: "alpha".to_string(),
+                on_branch: true,
+            },
+            crate::session::TreeRow {
+                id: "bbbb2222".to_string(),
+                depth: 1,
+                kind: "assistant",
+                summary: "beta".to_string(),
+                on_branch: true,
+            },
+        ]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        let rows = app.tree.as_ref().unwrap().filtered();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "bbbb2222");
+    }
+
+    #[test]
+    fn tools_commands_parse_on_and_off() {
+        let mut app = new_app();
+        assert_eq!(
+            app.submit("/tools off read,bash".to_string()),
+            Action::SetTools {
+                enabled: false,
+                names: vec!["read".to_string(), "bash".to_string()],
+            }
+        );
+        assert_eq!(
+            app.submit("/tools on grep".to_string()),
+            Action::SetTools {
+                enabled: true,
+                names: vec!["grep".to_string()],
+            }
+        );
+        assert_eq!(app.submit("/tools".to_string()), Action::ListTools);
+        assert_eq!(app.submit("/components".to_string()), Action::ListComponents);
+    }
+
+    #[test]
+    fn trust_cd_and_mcp_commands_parse() {
+        let mut app = new_app();
+        assert_eq!(app.submit("/trust".to_string()), Action::TrustState);
+        assert_eq!(app.submit("/trust on".to_string()), Action::SetTrust(true));
+        assert_eq!(app.submit("/trust off".to_string()), Action::SetTrust(false));
+        assert_eq!(
+            app.submit("/cd /tmp".to_string()),
+            Action::ChangeDir("/tmp".to_string())
+        );
+        assert_eq!(app.submit("/mcp reload".to_string()), Action::McpReload);
+        assert_eq!(
+            app.submit("/fork abcd1234".to_string()),
+            Action::ForkAt("abcd1234".to_string())
+        );
+    }
+
+    #[test]
+    fn theme_command_accepts_a_file_path() {
+        let dir = crate::test_support::temp_dir("theme-command");
+        let path = dir.join("custom.json");
+        std::fs::write(&path, r##"{"accent":"#112233"}"##).unwrap();
+        let mut app = new_app();
+        app.submit(format!("/theme {}", path.display()));
+        assert_eq!(app.theme.accent, ratatui::style::Color::Rgb(0x11, 0x22, 0x33));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    fn new_app() -> App {
+        App::new(
+            Settings::default(),
+            PathBuf::from("."),
+            PathBuf::from("config.json"),
+        )
+    }
+
+    #[test]
+    fn model_command_opens_a_searchable_list() {
+        let mut app = new_app();
+        let action = app.submit("/model".to_string());
+        assert_eq!(action, Action::None);
+        let picker = app.model_picker.as_ref().expect("picker opens");
+        assert!(!picker.filtered().is_empty());
+    }
+
+    #[test]
+    fn typing_filters_and_enter_switches_the_model() {
+        let mut app = new_app();
+        app.submit("/model".to_string());
+        for character in "deepseek-reasoner".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(picker.filtered().len(), 1);
+        assert_eq!(picker.current().unwrap().id, "deepseek-reasoner");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.model_picker.is_none());
+        assert_eq!(app.settings.model, "deepseek-reasoner");
+    }
+
+    #[test]
+    fn models_with_a_filter_opens_prefiltered_and_escape_closes() {
+        let mut app = new_app();
+        app.submit("/models claude".to_string());
+        let picker = app.model_picker.as_ref().unwrap();
+        assert!(picker.filtered().iter().all(|model| {
+            model.id.to_ascii_lowercase().contains("claude")
+                || model.provider.to_ascii_lowercase().contains("claude")
+        }));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.model_picker.is_none());
+    }
+
+    #[test]
+    fn skills_and_mcp_commands_list_their_state() {
+        let mut app = new_app();
+        app.mcp = vec![crate::mcp::ServerReport {
+            name: "fs".to_string(),
+            enabled: true,
+            tools: 3,
+            error: None,
+        }];
+        app.submit("/mcp".to_string());
+        let notice = app
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                Item::Notice(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(notice.contains("fs"));
+        assert!(notice.contains("3 tool(s)"));
+
+        app.submit("/skills".to_string());
+        let notice = app
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                Item::Notice(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(notice.contains("Skills:"));
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    fn new_app() -> App {
+        App::new(
+            Settings::default(),
+            PathBuf::from("."),
+            PathBuf::from("config.json"),
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for character in text.chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+    }
+
+    #[test]
+    fn enter_applies_the_selected_completion() {
+        let mut app = new_app();
+        type_text(&mut app, "/thi");
+        assert!(app.completion.is_some());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input.text(), "/thinking ");
+        assert!(app.completion.is_none());
+    }
+
+    #[test]
+    fn thinking_arguments_are_completed() {
+        let mut app = new_app();
+        type_text(&mut app, "/thinking ");
+        let completion = app.completion.as_ref().expect("thinking candidates");
+        assert_eq!(completion.items.len(), 7);
+        assert_eq!(completion.items[0], "off");
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input.text(), "/thinking minimal");
+    }
+
+    #[test]
+    fn theme_and_model_arguments_are_completed() {
+        let mut app = new_app();
+        type_text(&mut app, "/theme d");
+        assert!(app.completion.is_some());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input.text(), "/theme dark");
+
+        let mut app = new_app();
+        type_text(&mut app, "/model gpt-4o");
+        assert!(app.completion.is_some());
+    }
+
+    #[test]
+    fn resume_and_hotkeys_commands_are_available() {
+        let mut app = new_app();
+        type_text(&mut app, "/resume");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Resume);
+
+        let mut app = new_app();
+        type_text(&mut app, "/hotkeys");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert!(app.items.iter().any(|item| matches!(item, Item::Notice(text) if text.contains("Ctrl+P"))));
+
+        let mut app = new_app();
+        type_text(&mut app, "/reload");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Reload);
+
+        let mut app = new_app();
+        type_text(&mut app, "/fork");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Fork);
+    }
+
+    #[test]
+    fn ctrl_p_cycles_models_and_shift_tab_cycles_thinking() {
+        let dir = crate::test_support::temp_dir("model-cycle");
+        let mut app = App::new(
+            Settings {
+                model: "gpt-4o-mini".to_string(),
+                ..Settings::default()
+            },
+            dir.clone(),
+            dir.join("config.json"),
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_ne!(app.settings.model, "gpt-4o-mini");
+        let before = app.settings.thinking.clone();
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_ne!(app.settings.thinking, before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_without_assistant_message_reports_a_notice() {
+        let mut app = new_app();
+        type_text(&mut app, "/copy");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert!(app.items.iter().any(|item| matches!(item, Item::Notice(text) if text.contains("no assistant message"))));
+    }
+
+    #[test]
+    fn scoped_models_limit_cycling() {
+        let dir = crate::test_support::temp_dir("scoped-models");
+        let mut app = App::new(
+            Settings::default(),
+            dir.clone(),
+            dir.join("config.json"),
+        );
+        type_text(&mut app, "/scoped-models gpt-4.1");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.settings.model, "gpt-4.1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_menu_lists_settings_and_quit() {
+        let mut app = new_app();
+        type_text(&mut app, "/");
+        let completion = app.completion.as_ref().expect("command candidates");
+        assert!(completion.items.iter().any(|item| item == "/settings"));
+        assert!(completion.items.iter().any(|item| item == "/quit"));
+    }
+}

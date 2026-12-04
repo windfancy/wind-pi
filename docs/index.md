@@ -1,0 +1,29 @@
+# wind-pi 文档
+
+wind-pi 是用 Rust 复刻 pi 核心功能的极简编码智能体。本文档描述当前实现的行为，不描述计划中的功能（计划见 [roadmap.md](roadmap.md)）。
+
+## 阅读顺序
+
+| 文档 | 内容 |
+| --- | --- |
+| [architecture.md](architecture.md) | 分层、模块、请求数据流、任务模型、设计决策 |
+| [cli.md](cli.md) | 命令行参数、三种输出模式、`auth` 子命令、退出码 |
+| [configuration.md](configuration.md) | 配置目录、settings 字段、优先级、模型目录、密钥存储 |
+| [sessions.md](sessions.md) | JSONL 会话格式、树、恢复、压缩、导入导出、分享 |
+| [tools.md](tools.md) | read / write / edit / bash / grep / find / ls / powershell |
+| [providers.md](providers.md) | OpenAI 兼容、Anthropic、Google、Bedrock、thinking、重试 |
+| [tui.md](tui.md) | 布局、键位、命令、主题、补全、鼠标、中止 |
+| [resources.md](resources.md) | skills、prompt templates、主题文件、keybindings.json |
+| [mcp.md](mcp.md) | MCP 服务器与项目信任 |
+| [extensions.md](extensions.md) | WASM 组件工具（Phase 2：网络/存储能力） |
+| [development.md](development.md) | 构建、测试、CI、代码地图、调试 |
+| [roadmap.md](roadmap.md) | 与 pi 的差距、已完成/待办、已知限制 |
+
+## 快速约定
+
+- 二进制名：`wind-pi`。
+- 配置目录：默认 `~/.wind-pi`，可被 `WIND_PI_HOME` 覆盖；不可写时回退到 `%APPDATA%\wind-pi` 或当前目录的 `.wind-pi`。
+- 交互界面：TUI（默认）；`--mode json|rpc` 用于自动化。
+- 消息、会话、事件格式尽量对齐 pi（camelCase、content blocks、`toolResult` 角色、JSONL 树）。
+- 项目资源（settings、MCP、组件、skills）需要信任后才加载。
+- 依赖全部精确固定版本；CI 在 `.github/workflows/ci.yml`。

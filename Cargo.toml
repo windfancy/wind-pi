@@ -1,0 +1,55 @@
+[package]
+name = "wind-pi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "A minimal coding agent in Rust, modeled on pi"
+license = "MIT"
+
+[lib]
+name = "wind_pi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wind-pi"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "=1.0.105"
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+hex = "=0.4.3"
+pulldown-cmark = "=0.13.6"
+similar = "=3.2.1"
+base64 = "=0.22.1"
+crossterm = "=0.29.0"
+futures-util = "=0.3.34"
+ratatui = { version = "=0.30.2", features = ["unstable-rendered-line-info"] }
+regex = "=1.13.2"
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream", "blocking", "default-tls"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tempfile = "=3.27.0"
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "process", "time", "io-util", "sync", "net"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
+unicode-width = "=0.2.3"
+native-tls = "=0.2.18"
+x509-parser = "=0.16.0"
+url = "=2.5.9"
+wasmparser = "=0.247.0"
+wasmtime = { version = "=44.0.3", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "component-model",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"

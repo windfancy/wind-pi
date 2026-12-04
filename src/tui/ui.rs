@@ -1,0 +1,675 @@
+//! Rendering for the TUI: title, transcript, input line, and status bar.
+
+use ratatui::Frame;
+
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+};
+use unicode_width::UnicodeWidthStr;
+
+use crate::settings::SETTINGS_FIELDS;
+use crate::tools::ApprovalRequest;
+use crate::tui::app::App;
+
+const PROMPT_PREFIX: &str = "> ";
+
+/// Draws one frame.
+pub fn render(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    if area.width < 24 || area.height < 10 {
+        frame.render_widget(Paragraph::new("terminal too small"), area);
+        return;
+    }
+    let input_height = (app.input.line_count().clamp(1, 8) + 2) as u16;
+    let reserved = 1 + 3 + input_height + 2;
+    let completion_height = app
+        .completion
+        .as_ref()
+        .map_or(0, |completion| completion.items.len().min(8) as u16)
+        .min(area.height.saturating_sub(reserved));
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(completion_height),
+        Constraint::Length(input_height),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+
+    render_title(frame, app, chunks[0]);
+    render_messages(frame, app, chunks[1]);
+    if completion_height > 0 {
+        render_completion(frame, app, chunks[2]);
+    }
+    render_input(frame, app, chunks[3]);
+    render_footer(frame, app, chunks[4]);
+    render_status(frame, app, chunks[5]);
+    if app.settings_open {
+        render_settings(frame, app);
+    }
+    if let Some(state) = &app.resume {
+        render_resume(frame, state, &app.theme);
+    }
+    if let Some(request) = &app.approval {
+        render_approval(frame, request, &app.theme);
+    }
+    if let Some(pending) = &app.question {
+        render_question(frame, pending, &app.theme);
+    }
+    if let Some(picker) = &app.model_picker {
+        render_model_picker(frame, picker, &app.theme);
+    }
+    if let Some(tree) = &app.tree {
+        render_tree(frame, tree, &app.theme);
+    }
+}
+
+fn render_title(frame: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![Span::styled(
+        format!(" wind-pi {} ", env!("CARGO_PKG_VERSION")),
+        Style::new()
+            .fg(Color::Black)
+            .bg(app.theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if let Some(name) = &app.session_name {
+        spans.push(Span::styled(
+            format!("  [{name}]"),
+            Style::new().fg(app.theme.accent),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Draws the transcript, following the bottom unless the user scrolled up.
+fn render_messages(frame: &mut Frame, app: &mut App, area: Rect) {
+    frame.render_widget(Clear, area);
+    let paragraph = Paragraph::new(app.lines().to_vec()).wrap(Wrap { trim: false });
+    // Once the transcript overflows, keep the last column for the scrollbar so
+    // wrapped text is not hidden behind it.
+    let narrowed = Rect {
+        width: area.width.saturating_sub(1),
+        ..area
+    };
+    let overflows = area.width > 1
+        && paragraph.line_count(narrowed.width.max(1)) > area.height as usize;
+    let text_area = if overflows { narrowed } else { area };
+    let total = paragraph.line_count(text_area.width.max(1)) as u16;
+    let max_scroll = total.saturating_sub(area.height);
+    // Keep the scroll state pinned to the bottom while following, so the first
+    // PageUp moves up from the last line instead of jumping to the top.
+    if app.follow {
+        app.scroll = max_scroll;
+    }
+    let scroll = if app.follow {
+        max_scroll
+    } else {
+        app.scroll.min(max_scroll)
+    };
+    if !app.follow && app.scroll >= max_scroll {
+        app.follow = true;
+        app.scroll = max_scroll;
+    }
+    frame.render_widget(paragraph.scroll((scroll, 0)), text_area);
+    if overflows {
+        render_scrollbar(frame, app, area, max_scroll, scroll);
+    }
+}
+
+/// A one-column scrollbar on the right edge of the transcript.
+fn render_scrollbar(frame: &mut Frame, app: &App, area: Rect, max_scroll: u16, scroll: u16) {
+    let bar_area = Rect {
+        x: area.x + area.width.saturating_sub(1),
+        width: 1,
+        ..area
+    };
+    // One scroll position per top line, plus the viewport, so the thumb keeps
+    // the right proportion on long transcripts.
+    let mut state = ScrollbarState::new(max_scroll as usize + 1)
+        .position(scroll as usize)
+        .viewport_content_length(area.height as usize);
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("█")
+        .track_style(Style::new().fg(app.theme.dim))
+        .thumb_style(Style::new().fg(app.theme.accent));
+    frame.render_stateful_widget(bar, bar_area, &mut state);
+}
+
+fn render_completion(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(completion) = &app.completion else {
+        return;
+    };
+    let visible = completion.items.len().min(area.height as usize);
+    let start = completion
+        .index
+        .saturating_sub(visible.saturating_sub(1));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (offset, item) in completion.items.iter().skip(start).take(visible).enumerate() {
+        let index = start + offset;
+        let style = if index == completion.index {
+            Style::new().fg(Color::Black).bg(app.theme.accent)
+        } else {
+            Style::new().fg(app.theme.dim)
+        };
+        lines.push(Line::styled(format!(" {item}"), style));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_input(frame: &mut Frame, app: &App, area: Rect) {
+    let border_style = if app.running {
+        Style::new().fg(app.theme.dim)
+    } else {
+        Style::new().fg(app.theme.accent)
+    };
+    let block = Block::bordered()
+        .title(" prompt ")
+        .border_style(border_style);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let (cursor_line, cursor_column) = app.input.cursor();
+    let visible_lines = inner.height as usize;
+    let start = cursor_line.saturating_sub(visible_lines.saturating_sub(1));
+    let prefix_width = PROMPT_PREFIX.len() as u16;
+    let width = inner.width.saturating_sub(prefix_width) as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for line_index in start..start + visible_lines {
+        if line_index >= app.input.line_count() {
+            break;
+        }
+        let characters: Vec<char> = app.input.line(line_index).chars().collect();
+        let scroll = if line_index == cursor_line {
+            cursor_column.saturating_sub(width)
+        } else {
+            0
+        };
+        let visible: String = characters.iter().skip(scroll).take(width).collect();
+        let prefix = if line_index == 0 { PROMPT_PREFIX } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(prefix.to_string(), Style::new().fg(app.theme.dim)),
+            Span::raw(visible),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    let cursor_screen_line = cursor_line.saturating_sub(start);
+    let characters: Vec<char> = app.input.line(cursor_line).chars().collect();
+    let scroll = cursor_column.saturating_sub(width);
+    let before: String = characters
+        .iter()
+        .skip(scroll)
+        .take(cursor_column - scroll)
+        .collect();
+    let cursor_x = inner.x + prefix_width + UnicodeWidthStr::width(before.as_str()) as u16;
+    let cursor_y = inner.y + cursor_screen_line as u16;
+    frame.set_cursor_position((
+        cursor_x.min(inner.right().saturating_sub(1)),
+        cursor_y.min(inner.bottom().saturating_sub(1)),
+    ));
+}
+
+fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    frame.render_widget(Clear, area);
+    let mut spans = vec![
+        Span::styled(app.settings.model.clone(), Style::new().fg(app.theme.accent)),
+        Span::styled("  |  ", Style::new().fg(app.theme.dim)),
+        Span::styled(app.cwd.display().to_string(), Style::new().fg(app.theme.dim)),
+    ];
+    if let Some(tps) = app.tokens_per_second {
+        spans.push(Span::styled("  |  ", Style::new().fg(app.theme.dim)));
+        spans.push(Span::styled(
+            format!("{tps:.0} tok/s"),
+            Style::new().fg(app.theme.text),
+        ));
+    }
+    if let Some(percent) = app.context_percent() {
+        spans.push(Span::styled("  |  ", Style::new().fg(app.theme.dim)));
+        spans.push(Span::styled(
+            format!(
+                "ctx {percent:.0}%/{}  ",
+                compact_tokens(app.settings.context_budget())
+            ),
+            Style::new().fg(if percent >= 80.0 {
+                app.theme.error
+            } else {
+                app.theme.dim
+            }),
+        ));
+    }
+    if app.usage.total() > 0 {
+        spans.push(Span::styled("  |  ", Style::new().fg(app.theme.dim)));
+        let cost = app
+            .settings
+            .usage_cost(&app.usage)
+            .map(|cost| format!("  ${:.4}", cost))
+            .unwrap_or_default();
+        spans.push(Span::styled(
+            format!("in {} / out {}{cost}", app.usage.input, app.usage.output),
+            Style::new().fg(app.theme.dim),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Formats a token budget compactly: `800`, `128k`, `1.0M`.
+fn compact_tokens(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        let millions = tokens as f64 / 1_000_000.0;
+        if (millions - millions.round()).abs() < 0.05 {
+            format!("{millions:.0}M")
+        } else {
+            format!("{millions:.1}M")
+        }
+    } else if tokens >= 1_000 {
+        let thousands = tokens as f64 / 1_000.0;
+        if (thousands - thousands.round()).abs() < 0.05 {
+            format!("{thousands:.0}k")
+        } else {
+            format!("{thousands:.1}k")
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn render_status(frame: &mut Frame, app: &App, area: Rect) {
+    frame.render_widget(Clear, area);
+    let mut spans = Vec::new();
+    if app.settings_open {
+        spans.push(Span::styled(
+            " settings: Enter save, Esc cancel ",
+            Style::new().fg(app.theme.accent),
+        ));
+    } else if app.running {
+        let elapsed = app
+            .run_started
+            .map_or(0.0, |started| started.elapsed().as_secs_f64());
+        spans.push(Span::styled(
+            format!(" running {elapsed:.1}s "),
+            Style::new().fg(app.theme.accent),
+        ));
+        spans.push(Span::styled(
+            " Esc abort",
+            Style::new().fg(app.theme.dim),
+        ));
+        spans.push(Span::styled(
+            "  Enter steer  Alt+Enter follow-up",
+            Style::new().fg(app.theme.dim),
+        ));
+    } else {
+        spans.push(Span::styled(
+            " Enter send",
+            Style::new().fg(app.theme.dim),
+        ));
+        spans.push(Span::styled("  /help", Style::new().fg(app.theme.dim)));
+        spans.push(Span::styled(
+            "  Ctrl+C quit",
+            Style::new().fg(app.theme.dim),
+        ));
+        spans.push(Span::styled(
+            "  PgUp/PgDn scroll",
+            Style::new().fg(app.theme.dim),
+        ));    }
+    let (steering, follow_up) = app.queue.counts();
+    if steering > 0 || follow_up > 0 {
+        spans.push(Span::styled(
+            format!("  queued {steering}s/{follow_up}f"),
+            Style::new().fg(app.theme.accent),
+        ));
+    }
+    // Paint the state that actually drives the terminal, never a copy of it.
+    if app.mouse {
+        spans.push(Span::styled(
+            "  mouse scroll on (Ctrl+T off; Shift+drag selects)",
+            Style::new().fg(app.theme.dim),
+        ));
+    }
+    if app.completion.is_some() {
+        spans.push(Span::styled(
+            "  Up/Down select  Enter apply",
+            Style::new().fg(app.theme.dim),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The `--resume` session picker.
+fn render_resume(
+    frame: &mut Frame,
+    state: &crate::tui::app::ResumeState,
+    theme: &crate::tui::theme::Theme,
+) {
+    const VISIBLE: usize = 11;
+    let sessions = state.filtered();
+    let shown = sessions.len().min(VISIBLE) as u16;
+    let area = centered_rect(frame.area(), 78, (shown + 5).min(frame.area().height));
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" resume session ")
+        .border_style(Style::new().fg(theme.accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let start = state.index.saturating_sub(VISIBLE - 1);
+    for (offset, session) in sessions.iter().skip(start).take(VISIBLE).enumerate() {
+        let index = start + offset;
+        let label = session
+            .name
+            .clone()
+            .unwrap_or_else(|| session.id.chars().take(8).collect());
+        let style = if index == state.index {
+            Style::new().fg(Color::Black).bg(theme.accent)
+        } else {
+            Style::new()
+        };
+        lines.push(Line::styled(
+            format!(
+                " {label:<32} {:>3} msgs  {}",
+                session.messages,
+                session.path.display()
+            ),
+            style,
+        ));
+    }
+    lines.push(Line::default());
+    if let Some(renaming) = &state.renaming {
+        lines.push(Line::styled(
+            format!(" Rename: {renaming}"),
+            Style::new().fg(theme.accent),
+        ));
+    } else {
+        lines.push(Line::styled(
+            format!(
+                " filter: {}  (Ctrl+D delete  Ctrl+R rename)",
+                state.filter
+            ),
+            Style::new().fg(theme.dim),
+        ));
+    }
+    lines.push(Line::styled(
+        " Up/Down move  Enter open  Esc cancel",
+        Style::new().fg(theme.dim),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A centered confirmation for a high-risk tool call.
+fn render_approval(frame: &mut Frame, request: &ApprovalRequest, theme: &crate::tui::theme::Theme) {
+    let area = centered_rect(frame.area(), 76, 10);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" approve tool ")
+        .border_style(Style::new().fg(theme.error));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = vec![
+        Line::styled(
+            format!(" {}  risk={}", request.tool, request.risk),
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(request.summary.clone(), Style::new().fg(theme.dim)),
+        Line::default(),
+        Line::styled(
+            " y / Enter allow     n / Esc deny",
+            Style::new().fg(theme.accent),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+/// The session tree: one row per entry, indented by depth.
+fn render_tree(
+    frame: &mut Frame,
+    tree: &crate::tui::app::TreeState,
+    theme: &crate::tui::theme::Theme,
+) {
+    let area = centered_rect(frame.area(), 86, 24);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" session tree ")
+        .border_style(Style::new().fg(theme.accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = tree.filtered();
+    let visible = inner.height.saturating_sub(3) as usize;
+    let selected = tree.index.min(rows.len().saturating_sub(1));
+    let start = selected.saturating_sub(visible.saturating_sub(1));
+    let mut lines = Vec::new();
+    if rows.is_empty() {
+        lines.push(Line::styled(
+            " no entry matches the filter",
+            Style::new().fg(theme.dim),
+        ));
+    }
+    for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
+        let style = if index == selected {
+            Style::new().fg(Color::Black).bg(theme.accent)
+        } else if row.on_branch {
+            Style::new().fg(theme.text)
+        } else {
+            Style::new().fg(theme.dim)
+        };
+        let indent = " ".repeat((row.depth * 2).min(30));
+        let marker = if row.on_branch { "*" } else { " " };
+        lines.push(Line::styled(
+            format!(
+                "{marker}{indent} {:<10} {:<8} {}",
+                row.kind, row.id, row.summary
+            ),
+            style,
+        ));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        format!(
+            " filter: {}  ({} row(s), * = active branch)",
+            tree.filter,
+            rows.len()
+        ),
+        Style::new().fg(theme.accent),
+    ));
+    lines.push(Line::styled(
+        " type to filter    Up/Down move    Enter checkout    Esc close",
+        Style::new().fg(theme.dim),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A searchable model list; the highlighted row is the selection.
+fn render_model_picker(
+    frame: &mut Frame,
+    picker: &crate::tui::app::ModelPicker,
+    theme: &crate::tui::theme::Theme,
+) {
+    let area = centered_rect(frame.area(), 78, 22);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" model ")
+        .border_style(Style::new().fg(theme.accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let models = picker.filtered();
+    let visible = inner.height.saturating_sub(3) as usize;
+    let selected = picker.index.min(models.len().saturating_sub(1));
+    let start = selected.saturating_sub(visible.saturating_sub(1));
+    let mut lines = Vec::new();
+    if models.is_empty() {
+        lines.push(Line::styled(
+            " no model matches the filter",
+            Style::new().fg(theme.dim),
+        ));
+    }
+    for (index, model) in models.iter().enumerate().skip(start).take(visible) {
+        let style = if index == selected {
+            Style::new().fg(Color::Black).bg(theme.accent)
+        } else {
+            Style::new().fg(theme.text)
+        };
+        let reasoning = if model.reasoning { "  reasoning" } else { "" };
+        lines.push(Line::styled(
+            format!(
+                " {:<34} {:<10} ctx {}{reasoning}",
+                model.id,
+                model.provider,
+                compact_tokens(model.context_window as usize)
+            ),
+            style,
+        ));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        format!(" filter: {}  ({} shown)", picker.filter, models.len()),
+        Style::new().fg(theme.accent),
+    ));
+    lines.push(Line::styled(
+        " type to filter    Up/Down move    Enter select    Esc close",
+        Style::new().fg(theme.dim),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A centered question from the model, with its options and the typed answer.
+fn render_question(
+    frame: &mut Frame,
+    pending: &crate::tui::app::PendingQuestion,
+    theme: &crate::tui::theme::Theme,
+) {
+    let height = 8u16 + pending.request.options.len().min(9) as u16;
+    let area = centered_rect(frame.area(), 76, height);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" question ")
+        .border_style(Style::new().fg(theme.accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines = vec![
+        Line::styled(
+            format!(" {}", pending.request.question),
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+        Line::default(),
+    ];
+    for (index, option) in pending.request.options.iter().enumerate() {
+        lines.push(Line::styled(
+            format!(" {}. {option}", index + 1),
+            Style::new().fg(theme.dim),
+        ));
+    }
+    if !pending.request.options.is_empty() {
+        lines.push(Line::default());
+    }
+    lines.push(Line::styled(
+        format!(" > {}", pending.input),
+        Style::new().fg(theme.accent),
+    ));
+    lines.push(Line::styled(
+        " Enter submit    1-9 pick     Esc dismiss",
+        Style::new().fg(theme.dim),
+    ));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+/// A centered settings panel drawn over the transcript.
+fn render_settings(frame: &mut Frame, app: &App) {
+    let area = centered_rect(frame.area(), 76, 20);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" settings ")
+        .border_style(Style::new().fg(app.theme.accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, label) in SETTINGS_FIELDS.iter().enumerate() {
+        let style = if index == app.settings_field {
+            Style::new().fg(Color::Black).bg(app.theme.accent)
+        } else {
+            Style::new()
+        };
+        let raw = app.settings_draft.field(index);
+        // Mask the key except while it is being edited.
+        let value = if index == 2 && index != app.settings_field {
+            mask_key(raw)
+        } else {
+            raw.to_string()
+        };
+        lines.push(Line::styled(
+            format!(" {:<11} {value}", format!("{label}:")),
+            style,
+        ));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        format!(" saved to {}", app.settings_path.display()),
+        Style::new().fg(app.theme.dim),
+    ));
+    lines.push(Line::styled(
+        " Tab/Up/Down move  Enter save  Esc cancel",
+        Style::new().fg(app.theme.dim),
+    ));
+    if let Some(error) = &app.settings_error {
+        lines.push(Line::styled(
+            format!(" {error}"),
+            Style::new().fg(app.theme.error),
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Shows enough of a key to recognize it without printing the whole secret.
+fn mask_key(key: &str) -> String {
+    let characters: Vec<char> = key.chars().collect();
+    if characters.len() <= 8 {
+        return "********".to_string();
+    }
+    let head: String = characters[..4].iter().collect();
+    let tail: String = characters[characters.len() - 4..].iter().collect();
+    format!("{head}...{tail}")
+}
+
+fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_api_keys() {
+        assert_eq!(mask_key(""), "********");
+        assert_eq!(mask_key("short"), "********");
+        assert_eq!(mask_key("sk-1234567890abcd"), "sk-1...abcd");
+    }
+
+    #[test]
+    fn formats_context_budgets_compactly() {
+        assert_eq!(compact_tokens(0), "0");
+        assert_eq!(compact_tokens(999), "999");
+        assert_eq!(compact_tokens(1_000), "1k");
+        assert_eq!(compact_tokens(128_000), "128k");
+        assert_eq!(compact_tokens(200_000), "200k");
+        assert_eq!(compact_tokens(1_047_576), "1M");
+        assert_eq!(compact_tokens(1_200_000), "1.2M");
+        assert_eq!(compact_tokens(2_000_000), "2M");
+    }
+}

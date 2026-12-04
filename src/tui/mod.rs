@@ -1,0 +1,1628 @@
+//! TUI front end: terminal lifecycle, event loop, and the agent task bridge.
+
+mod app;
+mod markdown;
+mod theme;
+mod ui;
+
+use std::io::{self, Stdout};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::sync::Mutex;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio_util::sync::CancellationToken;
+
+#[cfg(windows)]
+use windows_sys::Win32::System::Console::{
+    CONSOLE_FONT_INFOEX, COORD, GetConsoleCP, GetConsoleOutputCP, GetCurrentConsoleFontEx,
+    GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleOutputCP, SetCurrentConsoleFontEx,
+};
+
+use crate::agent::summary::summarize_call;
+use crate::agent::{AgentConfig, AgentContext, AgentListener, run_agent_loop};
+use crate::ai::AnyProvider;
+use crate::ai::types::{AssistantMessage, Message, ToolCall, now_millis};
+use crate::config::Config;
+use crate::session::SessionManager;
+use crate::settings::Settings;
+use serde_json::Value;
+use crate::tools::{ApprovalHandle, QuestionHandle, ToolOutput, ToolRegistry};
+
+use app::{Action, App, RestoredSession, UiEvent};
+/// Everything the interactive interface needs for one run.
+pub struct TuiSession {
+    pub config: Config,
+    pub settings: Settings,
+    pub tools: Arc<ToolRegistry>,
+    pub provider: Arc<AnyProvider>,
+    pub session: Option<SessionManager>,
+    pub system_prompt: String,
+    pub messages: Vec<Message>,
+    pub resources: crate::resources::Resources,
+    pub trusted: bool,
+    pub mcp: Vec<crate::mcp::ServerReport>,
+    pub components: Vec<crate::wasm::ComponentReport>,
+}
+
+/// Runs the interactive interface until the user quits.
+pub async fn run(input: TuiSession) -> Result<()> {
+    let TuiSession {
+        config,
+        settings,
+        tools,
+        provider,
+        session,
+        system_prompt,
+        messages,
+        resources,
+        trusted,
+        mcp,
+        components,
+    } = input;
+    let mut trusted = trusted;
+    let sessions_dir = config
+        .session_dir
+        .clone()
+        .unwrap_or_else(SessionManager::default_sessions_dir);
+    let (ui_tx, mut ui_rx) = unbounded_channel();
+
+    let session = session.map(|manager| Arc::new(StdMutex::new(manager)));
+    let session_info = session.as_ref().map(|manager| {
+        let manager = manager.lock().expect("session lock");
+        (manager.path().to_path_buf(), manager.name())
+    });
+    let restored = messages.clone();
+    let mut session_state = Session {
+        provider,
+        tools,
+        system_prompt,
+        cwd: config.cwd.clone(),
+        context: Arc::new(Mutex::new(AgentContext { messages })),
+        session: session.clone(),
+        ui_tx,
+    };
+    let initial_font = settings.font_size;
+    let mut app = App::new(settings, config.cwd.clone(), Settings::default_path());
+    app.set_resources(resources);
+    app.mcp = mcp;
+    app.components = components;
+    let keybindings_path = Settings::default_path().with_file_name("keybindings.json");
+    let (keys, warnings) = crate::keybindings::KeyBindings::load(&keybindings_path);
+    app.set_keybindings(keys);
+    for warning in warnings {
+        app.push_notice(warning);
+    }
+    app.restore_transcript(&restored);
+    if let Some((path, name)) = session_info {
+        app.session_path = Some(path);
+        app.session_name = name;
+    }
+    if app.settings.api_key.trim().is_empty() {
+        app.open_settings();
+        app.settings_field = 2;
+        app.settings_error = Some("Set an API key to start. Enter saves, Esc closes.".to_string());
+    }
+    if matches!(config.session, crate::config::SessionChoice::Resume) {
+        let sessions_dir = config
+            .session_dir
+            .clone()
+            .unwrap_or_else(SessionManager::default_sessions_dir);
+        if let Ok(sessions) = SessionManager::list(&sessions_dir, &config.cwd)
+            && sessions.len() > 1 {
+                app.open_resume_panel(sessions);
+            }
+    }
+    let mut terminal = TerminalSession::new(initial_font)?;
+    if let Some(warning) = terminal.font_warning() {
+        app.push_notice(warning.to_string());
+    }
+
+    let (key_tx, mut key_rx) = unbounded_channel();
+    std::thread::spawn(move || {
+        while let Ok(key_event) = event::read() {
+            if key_tx.send(key_event).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut drain_keys = false;
+    loop {
+        terminal.apply_font(app.settings.font_size)?;
+        terminal.apply_mouse(app.mouse)?;
+        terminal.draw(&mut app)?;
+        tokio::select! {
+            key_event = key_rx.recv() => {
+                let Some(key_event) = key_event else { break };
+                match key_event {
+                    Event::Key(key) => match app.handle_key(key) {
+                        Action::None => {}
+                        Action::Quit => break,
+                        Action::Abort => app.abort(),
+                        Action::ToggleMouse => {
+                            // `App::toggle_mouse` already flipped the state;
+                            // this loop only applies `app.mouse` on the next
+                            // iteration. Flipping it here too would cancel the
+                            // toggle out.
+                            drain_keys = true;
+                            app.mark_dirty();
+                        }
+                        Action::Fork => {
+                            fork_from(&mut app, &session_state, &sessions_dir, None).await;
+                        }
+                        Action::ForkAt(id) => {
+                            fork_from(&mut app, &session_state, &sessions_dir, Some(id)).await;
+                        }
+                        Action::ListTools => {
+                            let mut lines = vec!["Tools:".to_string()];
+                            for name in session_state.tools.all_names() {
+                                let mark = if session_state.tools.is_enabled(&name) {
+                                    "on "
+                                } else {
+                                    "off"
+                                };
+                                lines.push(format!("  [{mark}] {name}"));
+                            }
+                            lines.push("  toggle with /tools on|off <names>".to_string());
+                            app.push_notice(lines.join("\n"));
+                        }
+                        Action::SetTools { enabled, names } => {
+                            let mut changed = Vec::new();
+                            let mut unknown = Vec::new();
+                            for name in names {
+                                if session_state.tools.set_enabled(&name, enabled) {
+                                    changed.push(name);
+                                } else {
+                                    unknown.push(name);
+                                }
+                            }
+                            if !changed.is_empty() {
+                                app.push_notice(format!(
+                                    "{} {}",
+                                    if enabled { "enabled" } else { "disabled" },
+                                    changed.join(", ")
+                                ));
+                            }
+                            if !unknown.is_empty() {
+                                app.push_error(format!("unknown tool(s): {}", unknown.join(", ")));
+                            }
+                        }
+                        Action::ListComponents => {
+                            let mut lines = vec!["WASM components:".to_string()];
+                            if app.components.is_empty() {
+                                lines.push(
+                                    "  none loaded; put .wasm components in Component/ or pass --components"
+                                        .to_string(),
+                                );
+                            }
+                            for component in &app.components {
+                                lines.push(format!(
+                                    "  {}  ({} tool(s))",
+                                    component.id,
+                                    component.tools.len()
+                                ));
+                                for tool in &component.tools {
+                                    lines.push(format!(
+                                        "      {:<32} risk {}",
+                                        tool.name,
+                                        tool.risk.as_str()
+                                    ));
+                                }
+                            }
+                            app.push_notice(lines.join("\n"));
+                        }
+                        Action::McpReload => {
+                            let config_dir = Settings::default_path()
+                                .parent()
+                                .map(std::path::Path::to_path_buf)
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            let loaded = crate::mcp::load(&app.cwd, &config_dir, trusted).await;
+                            session_state.tools.remove_prefix("mcp__");
+                            let count = loaded.tools.len();
+                            session_state.tools.extend(loaded.tools);
+                            app.mcp = loaded.servers;
+                            for warning in &loaded.warnings {
+                                app.push_notice(format!("warning: {warning}"));
+                            }
+                            app.push_notice(format!(
+                                "MCP reconnected: {} server(s), {count} tool(s)",
+                                app.mcp.len()
+                            ));
+                        }
+                        Action::TrustState => {
+                            let store = crate::trust::Trust::load();
+                            let decision = match store.decision(&app.cwd) {
+                                Some(true) => "trusted",
+                                Some(false) => "denied",
+                                None => "not decided",
+                            };
+                            let resources = crate::trust::project_resources(&app.cwd).len();
+                            app.push_notice(format!(
+                                "project: {decision}; {resources} resource(s) found; /trust on|off to change"
+                            ));
+                        }
+                        Action::ChangeDir(path) => {
+                            let candidate = PathBuf::from(&path);
+                            let target = if candidate.is_absolute() {
+                                candidate
+                            } else {
+                                app.cwd.join(&candidate)
+                            };
+                            match std::fs::canonicalize(&target) {
+                                Ok(dir) if dir.is_dir() => {
+                                    app.cwd = dir.clone();
+                                    session_state.cwd = dir.clone();
+                                    let resources = crate::resources::Resources::load(
+                                        &crate::resources::LoadOptions::from_config_at(
+                                            &config, &dir, trusted,
+                                        ),
+                                    );
+                                    app.set_resources(resources);
+                                    let context_files = if config.no_context_files {
+                                        Vec::new()
+                                    } else {
+                                        crate::prompt::load_context_files(&dir)
+                                    };
+                                    let mut prompt = config.system_prompt.clone().unwrap_or_else(|| {
+                                        crate::prompt::build_system_prompt(
+                                            &dir,
+                                            &session_state.tools.specs(),
+                                            &context_files,
+                                        )
+                                    });
+                                    for extra in &config.append_system_prompt {
+                                        prompt.push_str("\n\n");
+                                        prompt.push_str(extra);
+                                    }
+                                    if let Some(section) = app.resources.prompt_section() {
+                                        prompt.push_str("\n\n");
+                                        prompt.push_str(&section);
+                                    }
+                                    session_state.system_prompt = prompt;
+                                    app.push_notice(format!(
+                                        "working directory: {} (the session keeps its original folder)",
+                                        dir.display()
+                                    ));
+                                }
+                                _ => app.push_error(format!("not a directory: {path}")),
+                            }
+                        }
+                        Action::OpenTree => {
+                            if let Some(session) = &session_state.session {
+                                let rows = session.lock().expect("session lock").tree_rows();
+                                if rows.is_empty() {
+                                    app.push_notice("the session has no entries yet");
+                                } else {
+                                    app.open_tree(rows);
+                                }
+                            } else {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            }
+                        }
+                        Action::Reload => {
+                            if let Err(error) = reload_environment(&config, &mut app, &mut session_state, trusted) {
+                                app.push_error(error);
+                            }
+                        }
+                        Action::SetTrust(enabled) => {
+                            match crate::trust::Trust::load().set(&app.cwd, enabled) {
+                                Ok(()) => {
+                                    trusted = enabled;
+                                    app.push_notice(if enabled {
+                                        "project trusted"
+                                    } else {
+                                        "project trust revoked"
+                                    });
+                                    if let Err(error) =
+                                        reload_environment(&config, &mut app, &mut session_state, enabled)
+                                    {
+                                        app.push_error(error);
+                                    }
+                                }
+                                Err(error) => app.push_error(format!("{error:#}")),
+                            }
+                        }
+                        Action::Resume => {
+                            let sessions_dir = config
+                                .session_dir
+                                .clone()
+                                .unwrap_or_else(SessionManager::default_sessions_dir);
+                            match SessionManager::list(&sessions_dir, &config.cwd) {
+                                Ok(sessions) if sessions.is_empty() => {
+                                    app.push_notice("no other sessions in this directory");
+                                }
+                                Ok(sessions) => app.open_resume_panel(sessions),
+                                Err(error) => app.push_error(format!("{error:#}")),
+                            }
+                        }
+                        Action::Submit { text, images } => {
+                            session_state.spawn(&mut app, text, images)
+                        }
+                        Action::SetName(name) => {
+                            if let Some(session) = &session_state.session {
+                                let result = session.lock().expect("session lock").set_name(&name);
+                                match result {
+                                    Ok(()) => app.session_name = Some(name),
+                                    Err(error) => app.push_error(format!("{error:#}")),
+                                }
+                            } else {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            }
+                        }
+                        Action::NewSession => {
+                            if let Some(session) = &session_state.session {
+                                let sessions_dir = config
+                                    .session_dir
+                                    .clone()
+                                    .unwrap_or_else(SessionManager::default_sessions_dir);
+                                match SessionManager::create(&config.cwd, &sessions_dir, None) {
+                                    Ok(manager) => {
+                                        let path = manager.path().to_path_buf();
+                                        let name = manager.name();
+                                        *session.lock().expect("session lock") = manager;
+                                        *session_state.context.lock().await = AgentContext::new();
+                                        app.reset_transcript(Some(path), name);
+                                    }
+                                    Err(error) => app.push_error(format!("{error:#}")),
+                                }
+                            } else {
+                                *session_state.context.lock().await = AgentContext::new();
+                                app.reset_transcript(None, None);
+                            }
+                        }
+                        Action::Compact => {
+                            app.running = true;
+                            app.run_started = Some(std::time::Instant::now());
+                            let provider = session_state.provider.clone();
+                            let model = app.settings.to_model();
+                            let context = session_state.context.clone();
+                            let session = session_state.session.clone();
+                            let compaction = app.settings.compaction.clone();
+                            let ui_tx = session_state.ui_tx.clone();
+                            tokio::spawn(async move {
+                                let mut guard = context.lock().await;
+                                let result = crate::compaction::compact_now(
+                                    &*provider,
+                                    &model,
+                                    &mut guard.messages,
+                                    session.as_deref(),
+                                    &compaction,
+                                )
+                                .await;
+                                let message = result
+                                    .map(|outcome| {
+                                        format!(
+                                            "compacted {} -> {} messages",
+                                            outcome.messages_before, outcome.messages_after
+                                        )
+                                    })
+                                    .map_err(|error| format!("{error:#}"));
+                                let _ = ui_tx.send(UiEvent::CompactionDone(message));
+                            });
+                        }
+                        Action::Shell(command) => {
+                            app.running = true;
+                            app.run_started = Some(std::time::Instant::now());
+                            app.push_notice(format!("$ {command}"));
+                            let tools = session_state.tools.clone();
+                            let cwd = config.cwd.clone();
+                            let context = session_state.context.clone();
+                            let session = session_state.session.clone();
+                            let ui_tx = session_state.ui_tx.clone();
+                            tokio::spawn(async move {
+                                let tool_context = crate::tools::ToolContext::new(cwd);
+                                let output = tools
+                                    .execute(
+                                        "bash",
+                                        &serde_json::json!({ "command": command.clone() }),
+                                        &tool_context,
+                                    )
+                                    .await;
+                                let message = Message::User {
+                                    content: format!("
+{}", output.text),
+                                    images: Vec::new(),
+                                    timestamp: now_millis(),
+                                };
+                                if let Some(session) = &session
+                                    && let Ok(mut manager) = session.lock() {
+                                        let _ = manager.append_message(message.clone());
+                                    }
+                                let mut guard = context.lock().await;
+                                guard.messages.push(message);
+                                drop(guard);
+                                let result = if output.is_error {
+                                    Err(output.text)
+                                } else {
+                                    Ok(output.text)
+                                };
+                                let _ = ui_tx.send(UiEvent::ShellDone(result));
+                            });
+                        }
+                        Action::Export(path) => {
+                            if let Some(session) = &session_state.session {
+                                let destination = match path {
+                                    Some(path) => std::path::PathBuf::from(path),
+                                    None => {
+                                        let id = session
+                                            .lock()
+                                            .expect("session lock")
+                                            .header()
+                                            .id
+                                            .chars()
+                                            .take(8)
+                                            .collect::<String>();
+                                        config
+                                            .cwd
+                                            .join(format!("wind-pi-session-{id}.jsonl"))
+                                    }
+                                };
+                                let result = session
+                                    .lock()
+                                    .expect("session lock")
+                                    .export_to(&destination);
+                                match result {
+                                    Ok(()) => app.push_notice(format!(
+                                        "exported to {}",
+                                        destination.display()
+                                    )),
+                                    Err(error) => app.push_error(format!("{error:#}")),
+                                }
+                            } else {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            }
+                        }
+                        Action::Share => {
+                            if let Some(session) = &session_state.session {
+                                app.running = true;
+                                app.run_started = Some(std::time::Instant::now());
+                                let content = session
+                                    .lock()
+                                    .expect("session lock")
+                                    .export_markdown();
+                                let name = app
+                                    .session_name
+                                    .clone()
+                                    .unwrap_or_else(|| "wind-pi session".to_string());
+                                let ui_tx = session_state.ui_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = crate::share::share_gist(&name, &content)
+                                        .await
+                                        .map_err(|error| format!("{error:#}"));
+                                    let _ = ui_tx.send(UiEvent::ShareDone(result));
+                                });
+                            } else {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            }
+                        }
+                        Action::Clone => {
+                            if let Some(session) = &session_state.session {
+                                let sessions_dir = config
+                                    .session_dir
+                                    .clone()
+                                    .unwrap_or_else(SessionManager::default_sessions_dir);
+                                let source =
+                                    session.lock().expect("session lock").path().to_path_buf();
+                                match SessionManager::fork(&source, &config.cwd, &sessions_dir) {
+                                    Ok(manager) => {
+                                        let path = manager.path().to_path_buf();
+                                        let name = manager.name();
+                                        *session.lock().expect("session lock") = manager;
+                                        app.session_path = Some(path);
+                                        app.session_name = name;
+                                        app.push_notice("cloned the current session");
+                                    }
+                                    Err(error) => app.push_error(format!("{error:#}")),
+                                }
+                            } else {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            }
+                        }
+                        Action::ResumeSession(path) => {
+                            if let Some(session) = &session_state.session {
+                                match SessionManager::open(&path) {
+                                    Ok(manager) => {
+                                        let messages = manager.messages();
+                                        let name = manager.name();
+                                        let system_prompt =
+                                            manager.system_prompt().unwrap_or_else(|| {
+                                                let context_files =
+                                                    crate::prompt::load_context_files(&app.cwd);
+                                                crate::prompt::build_system_prompt(
+                                                    &config.cwd,
+                                                    &session_state.tools.specs(),
+                                                    &context_files,
+                                                )
+                                            });
+                                        *session.lock().expect("session lock") = manager;
+                                        *session_state.context.lock().await =
+                                            AgentContext {
+                                                messages: messages.clone(),
+                                            };
+                                        session_state.system_prompt = system_prompt;
+                                        app.restore_transcript(&messages);
+                                        app.session_path = Some(path);
+                                        app.session_name = name;
+                                        app.push_notice("resumed session");
+                                    }
+                                    Err(error) => app.push_error(format!("{error:#}")),
+                                }
+                            } else {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            }
+                        }
+                        Action::Import(source) => {
+                            let sessions_dir = config
+                                .session_dir
+                                .clone()
+                                .unwrap_or_else(SessionManager::default_sessions_dir);
+                            match SessionManager::fork(
+                                std::path::Path::new(&source),
+                                &config.cwd,
+                                &sessions_dir,
+                            ) {
+                                Ok(manager) => {
+                                    let path = manager.path().to_path_buf();
+                                    let messages = manager.messages();
+                                    let name = manager.name();
+                                    let system_prompt =
+                                        manager.system_prompt().unwrap_or_else(|| {
+                                            let context_files =
+                                                crate::prompt::load_context_files(&app.cwd);
+                                            crate::prompt::build_system_prompt(
+                                                &config.cwd,
+                                                &session_state.tools.specs(),
+                                                &context_files,
+                                            )
+                                        });
+                                    if let Some(session) = &session_state.session {
+                                        *session.lock().expect("session lock") = manager;
+                                    }
+                                    *session_state.context.lock().await = AgentContext {
+                                        messages: messages.clone(),
+                                    };
+                                    session_state.system_prompt = system_prompt;
+                                    app.restore_transcript(&messages);
+                                    app.session_path = Some(path);
+                                    app.session_name = name;
+                                    app.push_notice(format!("imported {source}"));
+                                }
+                                Err(error) => app.push_error(format!("{error:#}")),
+                            }
+                        }
+                        Action::Checkout(id) => {
+                            if let Some(session) = &session_state.session {
+                                let result =
+                                    session.lock().expect("session lock").checkout(&id);
+                                match result {
+                                    Ok(()) => {
+                                        let (messages, system_prompt) = {
+                                            let guard =
+                                                session.lock().expect("session lock");
+                                            (guard.messages(), guard.system_prompt())
+                                        };
+                                        if let Some(prompt) = system_prompt {
+                                            session_state.system_prompt = prompt;
+                                        }
+                                        *session_state.context.lock().await = AgentContext {
+                                            messages: messages.clone(),
+                                        };
+                                        app.restore_transcript(&messages);
+                                        app.push_notice(format!("checked out {id}"));
+                                    }
+                                    Err(error) => app.push_error(format!("{error:#}")),
+                                }
+                            } else {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            }
+                        }
+                        Action::CheckoutWithSummary(id) => {
+                            if let Some(session) = &session_state.session {
+                                app.running = true;
+                                app.run_started = Some(std::time::Instant::now());
+                                let provider = session_state.provider.clone();
+                                let model = app.settings.to_model();
+                                let session = session.clone();
+                                let context = session_state.context.clone();
+                                let ui_tx = session_state.ui_tx.clone();
+                                tokio::spawn(async move {
+                                    let abandoned = session
+                                        .lock()
+                                        .expect("session lock")
+                                        .abandoned_messages(&id);
+                                    if abandoned.is_empty() {
+                                        let _ = ui_tx.send(UiEvent::SessionRestored(Err(
+                                            "nothing to summarize before that entry".to_string(),
+                                        )));
+                                        return;
+                                    }
+                                    let summary = crate::compaction::summarize(
+                                        &*provider, &model, &abandoned,
+                                    )
+                                    .await;
+                                    let result = match summary {
+                                        Ok(summary) => {
+                                            let result = {
+                                                let mut guard = session
+                                                    .lock()
+                                                    .expect("session lock");
+                                                guard.checkout(&id).and_then(|
+                                                    _
+                                                | guard.apply_branch_summary(&summary))
+                                            };
+                                            match result {
+                                                Ok(()) => {
+                                                    let (messages, name) = {
+                                                        let guard = session
+                                                            .lock()
+                                                            .expect("session lock");
+                                                        (guard.messages(), guard.name())
+                                                    };
+                                                    *context.lock().await = AgentContext {
+                                                        messages: messages.clone(),
+                                                    };
+                                                    Ok(RestoredSession {
+                                                        messages,
+                                                        name,
+                                                        notice: format!(
+                                                            "checked out {id} with a branch summary"
+                                                        ),
+                                                    })
+                                                }
+                                                Err(error) => Err(format!("{error:#}")),
+                                            }
+                                        }
+                                        Err(error) => Err(format!("{error:#}")),
+                                    };
+                                    let _ = ui_tx.send(UiEvent::SessionRestored(result));
+                                });
+                            } else {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            }
+                        }
+                        Action::DeleteSession(path) => {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => {
+                                    let sessions_dir = config
+                                        .session_dir
+                                        .clone()
+                                        .unwrap_or_else(SessionManager::default_sessions_dir);
+                                    match SessionManager::list(&sessions_dir, &config.cwd) {
+                                        Ok(sessions) => {
+                                            app.refresh_resume(sessions);
+                                            app.push_notice(format!(
+                                                "deleted {}",
+                                                path.display()
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            app.push_error(format!("{error:#}"));
+                                        }
+                                    }
+                                }
+                                Err(error) => app.push_error(format!(
+                                    "could not delete {}: {error}",
+                                    path.display()
+                                )),
+                            }
+                        }
+                        Action::RenameSession { path, name } => {
+                            let result = SessionManager::open(&path)
+                                .and_then(|mut manager| manager.set_name(&name));
+                            match result {
+                                Ok(()) => {
+                                    let sessions_dir = config
+                                        .session_dir
+                                        .clone()
+                                        .unwrap_or_else(SessionManager::default_sessions_dir);
+                                    match SessionManager::list(&sessions_dir, &config.cwd) {
+                                        Ok(sessions) => {
+                                            app.refresh_resume(sessions);
+                                            app.push_notice(format!("renamed to {name}"));
+                                        }
+                                        Err(error) => {
+                                            app.push_error(format!("{error:#}"));
+                                        }
+                                    }
+                                }
+                                Err(error) => app.push_error(format!("{error:#}")),
+                            }
+                        }
+                    },
+                    Event::Paste(text) => app.handle_paste(&text),
+                    // Wheel scrolling works over the transcript; clicks and
+                    // pointer motion are ignored so they cost only a redraw.
+                    Event::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::ScrollUp => app.scroll_mouse(true),
+                        MouseEventKind::ScrollDown => app.scroll_mouse(false),
+                        _ => {}
+                    },
+                    Event::Resize(_, _) => {}
+                    _ => {}
+                }
+            }
+            ui_event = ui_rx.recv() => {
+                if let Some(ui_event) = ui_event {
+                    app.handle_ui_event(ui_event);
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        if drain_keys {
+            // The terminal may already have queued button and motion events
+            // while the switch was in flight; replaying them after capture is
+            // off would scroll (or, worse, feed the input) on its own.
+            while key_rx.try_recv().is_ok() {}
+            drain_keys = false;
+        }
+        if app.should_quit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Owns the terminal and restores it on drop, including on errors and panics.
+struct TerminalSession {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+    /// Whether the terminal currently reports mouse events.
+    mouse: bool,
+    #[cfg(windows)]
+    _utf8: Utf8Console,
+    font_size: Option<u16>,
+    font_warning: Option<&'static str>,
+    #[cfg(windows)]
+    original_font: Option<CONSOLE_FONT_INFOEX>,
+}
+
+impl TerminalSession {
+    fn new(font_size: Option<u16>) -> Result<Self> {
+        #[cfg(windows)]
+        let utf8 = Utf8Console::enable();
+        enable_raw_mode().context("failed to enable raw mode")?;
+        let mut stdout = io::stdout();
+        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+            let _ = disable_raw_mode();
+            return Err(error).context("failed to enter the alternate screen");
+        }
+        let terminal =
+            Terminal::new(CrosstermBackend::new(stdout)).context("failed to create the terminal")?;
+        let mut session = Self {
+            terminal,
+            // Capture is off at startup so the terminal keeps its own drag
+            // selection; the first frame applies `App::mouse`, which is also
+            // false.
+            mouse: false,
+            #[cfg(windows)]
+            _utf8: utf8,
+            font_size: None,
+            font_warning: None,
+            #[cfg(windows)]
+            original_font: None,
+        };
+        session.apply_font(font_size)?;
+        Ok(session)
+    }
+
+    fn font_warning(&self) -> Option<&'static str> {
+        self.font_warning
+    }
+
+    fn apply_font(&mut self, size: Option<u16>) -> Result<()> {
+        if self.font_size == size {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            if let Some(size) = size {
+                if std::env::var_os("WT_SESSION").is_some() {
+                    self.font_warning =
+                        Some("font size is managed by Windows Terminal (Ctrl+Plus/Minus or Settings)");
+                } else if self.set_console_font(size) {
+                    self.font_warning = None;
+                } else {
+                    self.font_warning = Some("this terminal does not allow changing the font size");
+                }
+            } else if self.restore_console_font() {
+                self.font_warning = None;
+            }
+        }
+        self.font_size = size;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn set_console_font(&mut self, size: u16) -> bool {
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            if handle.is_null() {
+                return false;
+            }
+            if self.original_font.is_none() {
+                let mut current = CONSOLE_FONT_INFOEX {
+                    cbSize: std::mem::size_of::<CONSOLE_FONT_INFOEX>() as u32,
+                    ..Default::default()
+                };
+                if GetCurrentConsoleFontEx(handle, 0, &mut current) != 0 {
+                    self.original_font = Some(current);
+                }
+            }
+            let mut info = self.original_font.unwrap_or_default();
+            info.cbSize = std::mem::size_of::<CONSOLE_FONT_INFOEX>() as u32;
+            info.dwFontSize = COORD {
+                X: 0,
+                Y: size as i16,
+            };
+            SetCurrentConsoleFontEx(handle, 0, &info) != 0
+        }
+    }
+
+    #[cfg(windows)]
+    fn restore_console_font(&mut self) -> bool {
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            if handle.is_null() {
+                return false;
+            }
+            let Some(info) = self.original_font.take() else {
+                return true;
+            };
+            SetCurrentConsoleFontEx(handle, 0, &info) != 0
+        }
+    }
+
+    /// Enables or disables mouse reporting to match the interface state.
+    ///
+    /// This is the only function that writes the terminal's mouse mode, and it
+    /// updates the cached flag on success so the next call knows the truth.
+    fn apply_mouse(&mut self, enabled: bool) -> Result<()> {
+        if self.mouse == enabled {
+            return Ok(());
+        }
+        let backend = self.terminal.backend_mut();
+        if enabled {
+            execute!(backend, EnableMouseCapture).context("failed to enable mouse capture")?;
+        } else {
+            execute!(backend, DisableMouseCapture).context("failed to disable mouse capture")?;
+        }
+        self.mouse = enabled;
+        Ok(())
+    }
+
+    fn draw(&mut self, app: &mut App) -> Result<()> {
+        self.terminal
+            .draw(|frame| ui::render(frame, app))
+            .context("failed to draw the interface")?;
+        Ok(())
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let _ = self.restore_console_font();
+        }
+        let _ = disable_raw_mode();
+        // Separate calls: `execute!` stops at the first error, and on Windows
+        // disabling mouse capture fails when it was never enabled. Sharing one
+        // call would let that error swallow the screen restore.
+        let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+        let _ = self.terminal.show_cursor();
+    }
+}
+
+/// Switches the console to UTF-8 while the TUI owns it and restores the
+/// previous code page on drop.
+///
+/// Consoles on a 936/GBK code page (the Windows default for Chinese locales)
+/// interpret UTF-8 bytes as GBK, so box drawing and CJK text arrive as mojibake
+/// and every width calculation drifts. crossterm writes UTF-8 bytes to the
+/// console and does not change the code page itself.
+#[cfg(windows)]
+struct Utf8Console {
+    input: u32,
+    output: u32,
+}
+
+#[cfg(windows)]
+impl Utf8Console {
+    fn enable() -> Self {
+        // SAFETY: console code page calls are process-global and have no
+        // memory-safety requirements.
+        unsafe {
+            let input = GetConsoleCP();
+            let output = GetConsoleOutputCP();
+            SetConsoleCP(65001);
+            SetConsoleOutputCP(65001);
+            Self { input, output }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Utf8Console {
+    fn drop(&mut self) {
+        // SAFETY: see `enable`.
+        unsafe {
+            SetConsoleCP(self.input);
+            SetConsoleOutputCP(self.output);
+        }
+    }
+}
+
+/// Everything an agent task needs; the transcript is shared across runs.
+struct Session {
+    provider: Arc<AnyProvider>,
+    tools: Arc<ToolRegistry>,
+    system_prompt: String,
+    cwd: PathBuf,
+    context: Arc<Mutex<AgentContext>>,
+    session: Option<Arc<StdMutex<SessionManager>>>,
+    ui_tx: UnboundedSender<UiEvent>,
+}
+
+impl Session {
+    /// Starts one agent run in the background; results arrive as `UiEvent`s.
+    fn spawn(&self, app: &mut App, input: String, images: Vec<crate::ai::types::Image>) {
+        let (approval_tx, mut approval_rx) = tokio::sync::mpsc::unbounded_channel();
+        let approval = ApprovalHandle::new(approval_tx);
+        let approval_ui = self.ui_tx.clone();
+        tokio::spawn(async move {
+            while let Some(request) = approval_rx.recv().await {
+                if approval_ui.send(UiEvent::ApprovalRequest(request)).is_err() {
+                    break;
+                }
+            }
+        });
+        let (question_tx, mut question_rx) = tokio::sync::mpsc::unbounded_channel();
+        let questions = QuestionHandle::new(question_tx);
+        let question_ui = self.ui_tx.clone();
+        tokio::spawn(async move {
+            while let Some(request) = question_rx.recv().await {
+                if question_ui.send(UiEvent::QuestionRequest(request)).is_err() {
+                    break;
+                }
+            }
+        });
+        let agent_config = AgentConfig {
+            system_prompt: self.system_prompt.clone(),
+            max_turns: app.settings.max_turns,
+            cwd: self.cwd.clone(),
+            cancel: CancellationToken::new(),
+            context_tokens: app.settings.context_budget(),
+            approval: Some(approval),
+            questions: Some(questions),
+            queue: app.queue.clone(),
+            compaction: app.settings.compaction.clone(),
+        };
+        app.cancel = Some(agent_config.cancel.clone());
+        let model = app.settings.to_model();
+        let compaction = app.settings.compaction.clone();
+        let context_window = app.settings.context_budget();
+
+        let provider = self.provider.clone();
+        let tools = self.tools.clone();
+        let context = self.context.clone();
+        let session = self.session.clone();
+        let ui_tx = self.ui_tx.clone();
+
+        tokio::spawn(async move {
+            let mut listener = ChannelListener::new(ui_tx.clone(), session.clone());
+            let mut guard = context.lock().await;
+            if compaction.enabled {
+                match crate::compaction::maybe_compact(
+                    &*provider,
+                    &model,
+                    &mut guard.messages,
+                    session.as_deref(),
+                    &compaction,
+                    context_window,
+                )
+                .await
+                {
+                    Ok(Some(outcome)) => {
+                        let _ = ui_tx.send(UiEvent::Notice(format!(
+                            "compacted {} -> {} messages",
+                            outcome.messages_before, outcome.messages_after
+                        )));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = ui_tx.send(UiEvent::Notice(format!(
+                            "compaction failed: {error:#}"
+                        )));
+                    }
+                }
+            }
+            let user = Message::User {
+                content: input,
+                images,
+                timestamp: now_millis(),
+            };
+            if let Some(session) = &session
+                && let Ok(mut manager) = session.lock()
+                    && let Err(error) = manager.append_message(user.clone()) {
+                        let _ = ui_tx.send(UiEvent::Notice(format!(
+                            "could not save the session: {error:#}"
+                        )));
+                    }
+            guard.messages.push(user);
+            let result = run_agent_loop(
+                &*provider,
+                &model,
+                &tools,
+                &agent_config,
+                &mut guard,
+                &mut listener,
+            )
+            .await;
+            drop(guard);
+            let _ = ui_tx.send(UiEvent::PromptDone(result.map_err(|error| format!("{error:#}"))));
+        });
+    }
+}
+
+/// Copies the active branch at `target` (or the latest user message) into a new
+/// session and makes it current.
+async fn fork_from(
+    app: &mut App,
+    session_state: &Session,
+    sessions_dir: &std::path::Path,
+    target: Option<String>,
+) {
+    let Some(session) = &session_state.session else {
+        app.push_notice("sessions are disabled (--no-session)");
+        return;
+    };
+    let target = target.or_else(|| {
+        session
+            .lock()
+            .expect("session lock")
+            .branch()
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.data {
+                crate::session::EntryData::Message {
+                    message: Message::User { .. },
+                } => Some(entry.id.clone()),
+                _ => None,
+            })
+    });
+    let Some(target) = target else {
+        app.push_notice("no user message to fork from");
+        return;
+    };
+    let source = session.lock().expect("session lock").path().to_path_buf();
+    match SessionManager::fork_at(&source, &app.cwd, sessions_dir, &target) {
+        Ok(manager) => {
+            let path = manager.path().to_path_buf();
+            let messages = manager.messages();
+            let name = manager.name();
+            *session.lock().expect("session lock") = manager;
+            *session_state.context.lock().await = AgentContext {
+                messages: messages.clone(),
+            };
+            app.restore_transcript(&messages);
+            app.session_path = Some(path);
+            app.session_name = name;
+            app.push_notice(format!("forked at {target}"));
+        }
+        Err(error) => app.push_error(format!("{error:#}")),
+    }
+}
+
+/// Reloads settings, resources, keybindings, and the system prompt from disk.
+fn reload_environment(
+    config: &Config,
+    app: &mut App,
+    session_state: &mut Session,
+    trusted: bool,
+) -> Result<(), String> {
+    let settings = if trusted {
+        Settings::load_layered(&app.cwd)
+    } else {
+        Settings::load()
+    }
+    .map_err(|error| format!("{error:#}"))?;
+    app.apply_settings(settings);
+
+    let context_files = if config.no_context_files {
+        Vec::new()
+    } else {
+        crate::prompt::load_context_files(&app.cwd)
+    };
+    let mut prompt = config.system_prompt.clone().unwrap_or_else(|| {
+        crate::prompt::build_system_prompt(&app.cwd, &session_state.tools.specs(), &context_files)
+    });
+    for extra in &config.append_system_prompt {
+        prompt.push_str("
+
+");
+        prompt.push_str(extra);
+    }
+    let resources = crate::resources::Resources::load(
+        &crate::resources::LoadOptions::from_config_at(config, &app.cwd, trusted),
+    );
+    if let Some(section) = resources.prompt_section() {
+        prompt.push_str("
+
+");
+        prompt.push_str(&section);
+    }
+    app.set_resources(resources);
+
+    let keybindings_path = Settings::default_path().with_file_name("keybindings.json");
+    let (keys, warnings) = crate::keybindings::KeyBindings::load(&keybindings_path);
+    app.set_keybindings(keys);
+    for warning in warnings {
+        app.push_notice(warning);
+    }
+
+    session_state.system_prompt = prompt;
+    app.push_notice("reloaded settings, resources, and keybindings");
+    Ok(())
+}
+
+/// Turns agent callbacks into interface events.
+struct ChannelListener {
+    tx: UnboundedSender<UiEvent>,
+    session: Option<Arc<StdMutex<SessionManager>>>,
+    tool_started: Option<Instant>,
+}
+
+impl ChannelListener {
+    fn new(tx: UnboundedSender<UiEvent>, session: Option<Arc<StdMutex<SessionManager>>>) -> Self {
+        Self {
+            tx,
+            session,
+            tool_started: None,
+        }
+    }
+}
+
+impl AgentListener for ChannelListener {
+    fn on_text_delta(&mut self, delta: &str) {
+        let _ = self.tx.send(UiEvent::TextDelta(delta.to_string()));
+    }
+
+    fn on_tool_start(&mut self, call: &ToolCall) {
+        self.tool_started = Some(Instant::now());
+        let _ = self.tx.send(UiEvent::ToolStart {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            summary: summarize_call(call),
+            args: call.arguments.to_string(),
+        });
+    }
+
+    fn on_tool_end(&mut self, call: &ToolCall, output: &ToolOutput) {
+        let elapsed = self
+            .tool_started
+            .take()
+            .map_or(0.0, |started| started.elapsed().as_secs_f64());
+        let _ = self.tx.send(UiEvent::ToolEnd {
+            id: call.id.clone(),
+            ok: !output.is_error,
+            elapsed,
+            summary: summarize_output(&call.name, output),
+            detail: output.text.clone(),
+        });
+    }
+
+    fn on_message(&mut self, message: &Message) {
+        if let Some(session) = &self.session
+            && let Ok(mut manager) = session.lock()
+                && let Err(error) = manager.append_message(message.clone()) {
+                    let _ = self.tx.send(UiEvent::Notice(format!(
+                        "could not save the session: {error:#}"
+                    )));
+                }
+    }
+
+    fn on_assistant_message(&mut self, message: &AssistantMessage) {
+        let _ = self.tx.send(UiEvent::AssistantMessage {
+            usage: message.usage,
+            has_tool_calls: !message.tool_calls().is_empty(),
+        });
+    }
+}
+
+fn summarize_output(tool: &str, output: &ToolOutput) -> String {
+    let text = output.text.trim_end();
+    if output.is_error {
+        let first = text.lines().next().unwrap_or("failed");
+        return format!("error, {}", truncate_chars(first, 100));
+    }
+    let details = output.details.as_ref();
+    let count = |key: &str| details.and_then(|details| details.get(key)).and_then(Value::as_u64);
+    let flag = |key: &str| {
+        details
+            .and_then(|details| details.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    match tool {
+        "bash" => {
+            let exit = count("exit_code");
+            let lines = text.lines().count();
+            let suffix = if flag("truncated") { " (truncated)" } else { "" };
+            match exit {
+                Some(code) => format!("exit {code}, {lines} lines{suffix}"),
+                None => format!("{lines} lines{suffix}"),
+            }
+        }
+        "read" => {
+            let total = count("total_lines");
+            let shown = count("output_lines");
+            match (total, shown) {
+                (Some(total), Some(shown)) => {
+                    format!("{shown}/{total} lines{}", if flag("truncated") { " (truncated)" } else { "" })
+                }
+                _ => byte_summary(text),
+            }
+        }
+        "edit" => match count("replacements") {
+            Some(replacements) => format!("{replacements} replacements"),
+            None => byte_summary(text),
+        },
+        "grep" | "find" => match count("matches") {
+            Some(0) => "no matches".to_string(),
+            Some(matches) => {
+                format!("{matches} matches{}", if flag("truncated") { " (truncated)" } else { "" })
+            }
+            None => byte_summary(text),
+        },
+        "ls" => match (count("entries"), count("shown")) {
+            (Some(entries), Some(shown)) => {
+                format!("{shown}/{entries} entries{}", if flag("truncated") { " (truncated)" } else { "" })
+            }
+            _ => byte_summary(text),
+        },
+        "ask_question" => "answered".to_string(),
+        _ => byte_summary(text),
+    }
+}
+
+/// Lines and bytes, used when a tool reports no structured details.
+fn byte_summary(text: &str) -> String {
+    if text.is_empty() {
+        return "empty".to_string();
+    }
+    let lines = text.lines().count();
+    if lines == 1 {
+        format!("{} bytes", text.len())
+    } else {
+        format!("{lines} lines, {} bytes", text.len())
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    format!("{}...", text.chars().take(max_chars).collect::<String>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_successful_and_failed_output() {
+        assert_eq!(summarize_output("read", &ToolOutput::ok("one")), "3 bytes");
+        assert_eq!(
+            summarize_output("read", &ToolOutput::ok("one\ntwo")),
+            "2 lines, 7 bytes"
+        );
+        assert_eq!(summarize_output("read", &ToolOutput::ok("")), "empty");
+        assert_eq!(
+            summarize_output("read", &ToolOutput::error("Could not read file")),
+            "error, Could not read file"
+        );
+    }
+
+    #[test]
+    fn per_tool_details_drive_the_result_summary() {
+        let bash = ToolOutput::ok("a\nb").with_details(serde_json::json!({"exit_code": 2}));
+        assert_eq!(summarize_output("bash", &bash), "exit 2, 2 lines");
+
+        let read = ToolOutput::ok("x").with_details(serde_json::json!({
+            "total_lines": 900, "output_lines": 200, "truncated": true
+        }));
+        assert_eq!(summarize_output("read", &read), "200/900 lines (truncated)");
+
+        let edit = ToolOutput::ok("ok").with_details(serde_json::json!({"replacements": 3}));
+        assert_eq!(summarize_output("edit", &edit), "3 replacements");
+
+        let grep = ToolOutput::ok("a\nb").with_details(serde_json::json!({"matches": 2}));
+        assert_eq!(summarize_output("grep", &grep), "2 matches");
+
+        let find = ToolOutput::ok("No files found")
+            .with_details(serde_json::json!({"matches": 0}));
+        assert_eq!(summarize_output("find", &find), "no matches");
+
+        let ls = ToolOutput::ok("a\nb").with_details(serde_json::json!({
+            "entries": 40, "shown": 2, "truncated": true
+        }));
+        assert_eq!(summarize_output("ls", &ls), "2/40 entries (truncated)");
+    }
+
+    #[test]
+    fn truncates_long_error_lines() {
+        let long = "x".repeat(200);
+        let summary = summarize_output("read", &ToolOutput::error(&long));
+        assert!(summary.chars().count() <= 110);
+        assert!(summary.ends_with("..."));
+    }
+
+    #[test]
+    fn renders_title_transcript_and_status() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let backend = TestBackend::new(70, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(
+            Settings {
+                model: "test-model".to_string(),
+                ..Settings::default()
+            },
+            PathBuf::from("/work/dir"),
+            PathBuf::from("/work/dir/config.json"),
+        );
+        app.handle_ui_event(UiEvent::TextDelta("Hello from the model".to_string()));
+        app.handle_ui_event(UiEvent::ToolStart {
+            id: "call_1".to_string(),
+            name: "read".to_string(),
+            summary: "read a.txt".to_string(),
+            args: "{\"path\":\"a.txt\"}".to_string(),
+        });
+        app.handle_ui_event(UiEvent::ToolEnd {
+            id: "call_1".to_string(),
+            ok: true,
+            elapsed: 0.1,
+            summary: "ok, 3 bytes".to_string(),
+            detail: "abc".to_string(),
+        });
+        app.handle_ui_event(UiEvent::PromptDone(Ok(())));
+
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("wind-pi"), "title missing: {text}");
+        assert!(text.contains("test-model"));
+        assert!(text.contains("Hello from the model"));
+        assert!(text.contains("read a.txt"));
+        assert!(text.contains("/work/dir"));
+    }
+
+    #[test]
+    fn renders_footer_model_cwd_speed_and_context() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let backend = TestBackend::new(100, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+        use crate::ai::types::Usage;
+
+        let mut app = App::new(
+            Settings {
+                model: "footer-model".to_string(),
+                context_tokens: Some(1_000),
+                ..Settings::default()
+            },
+            PathBuf::from("/work/dir"),
+            PathBuf::from("/work/dir/config.json"),
+        );
+        app.usage = Usage {
+            input: 500,
+            output: 20,
+            ..Usage::default()
+        };
+        app.tokens_per_second = Some(42.0);
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let text: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("footer-model"), "{text}");
+        assert!(text.contains("/work/dir"), "{text}");
+        assert!(text.contains("42 tok/s"), "{text}");
+        assert!(text.contains("ctx 50%/1k"), "{text}");
+    }
+
+    #[test]
+    fn footer_shows_the_mouse_hint_only_while_capture_is_on() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let backend = TestBackend::new(110, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        );
+        let footer = |terminal: &Terminal<TestBackend>| -> String {
+            terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect()
+        };
+
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let text = footer(&terminal);
+        assert!(!text.contains("Ctrl+T off"), "capture is off by default: {text}");
+
+        app.toggle_mouse();
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let text = footer(&terminal);
+        assert!(text.contains("Ctrl+T off; Shift+drag selects"), "hint missing: {text}");
+
+        app.toggle_mouse();
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let text = footer(&terminal);
+        assert!(!text.contains("Ctrl+T off"), "hint survived the toggle: {text}");
+    }
+
+    #[test]
+    fn renders_the_settings_panel() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        );
+        app.open_settings();
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("settings"));
+        assert!(text.contains("API Key"));
+        assert!(text.contains("Tab/Up/Down move"));
+    }
+
+    #[test]
+    fn page_up_starts_from_the_bottom() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use crate::tui::app::Item;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let backend = TestBackend::new(50, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        );
+        for index in 0..80 {
+            app.items.push(Item::User(format!("message {index:02}")));
+        }
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let bottom = app.scroll;
+        assert!(bottom > 100, "follow mode should pin the bottom");
+
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(!text.contains("message 00"), "scroll jumped to the top");
+        assert!(text.contains("message 7"), "expected messages near the end");
+        assert_eq!(app.scroll, bottom - 10);
+    }
+
+    /// Transcript cells of a freshly drawn frame, plus the app that produced it.
+    fn scrolled_app(width: u16, height: u16) -> App {
+        use crate::tui::app::Item;
+
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        );
+        for index in 0..80 {
+            app.items.push(Item::User(format!("message {index:02}")));
+        }
+        draw(&mut app, width, height);
+        app
+    }
+
+    fn draw(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| ui::render(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn wheel_scrolls_the_transcript() {
+        let mut app = scrolled_app(50, 12);
+        let bottom = app.scroll;
+        assert!(bottom > 0, "the transcript should overflow");
+
+        app.scroll_mouse(true);
+        assert!(!app.follow);
+        assert_eq!(app.scroll, bottom - 3);
+
+        app.scroll_mouse(false);
+        assert_eq!(app.scroll, bottom);
+
+        // The modals own the screen, so the wheel must not move the transcript.
+        app.scroll_mouse(true);
+        app.open_settings();
+        app.scroll_mouse(true);
+        assert_eq!(app.scroll, bottom - 3);
+    }
+
+    #[test]
+    fn ctrl_end_resumes_following() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = scrolled_app(50, 12);
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
+        assert_eq!(app.scroll, 0);
+        assert!(!app.follow);
+
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert!(app.follow);
+        draw(&mut app, 50, 12);
+        assert_eq!(app.scroll, scrolled_app(50, 12).scroll);
+    }
+
+    /// The transcript rows of a 12-row frame: title, transcript, then prompt.
+    const TRANSCRIPT_ROWS: std::ops::Range<u16> = 1..7;
+
+    fn transcript_column(buffer: &ratatui::buffer::Buffer, x: u16) -> String {
+        TRANSCRIPT_ROWS
+            .map(|y| buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "))
+            .collect()
+    }
+
+    #[test]
+    fn draws_a_scrollbar_when_the_transcript_overflows() {
+        let mut app = scrolled_app(40, 12);
+        let buffer = draw(&mut app, 40, 12);
+        // The bar sits in the last column and shows track plus thumb.
+        let column = transcript_column(&buffer, 39);
+        assert!(column.contains('█'), "no thumb in {column:?}");
+        assert!(column.contains('│'), "no track in {column:?}");
+    }
+
+    #[test]
+    fn hides_the_scrollbar_when_everything_fits() {
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        );
+        app.push_notice("short transcript");
+        let buffer = draw(&mut app, 40, 12);
+        let column = transcript_column(&buffer, 39);
+        assert!(!column.contains('█'), "unexpected scrollbar in {column:?}");
+        assert!(!column.contains('│'), "unexpected scrollbar in {column:?}");
+    }
+}
