@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Paragraph, Wrap};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::MessageQueue;
@@ -77,8 +78,9 @@ Keys:
   Alt+Enter queue a follow-up, Alt+Up take the newest queued message back
   PageUp/PageDown or the mouse wheel scroll the transcript
   Ctrl+Home jumps to the top, Ctrl+End back to the bottom
-  Ctrl+T toggles mouse capture: off keeps native selection, on adds the wheel
+  F4 toggles mouse capture: off keeps native selection, on adds the wheel
     (while on, Shift+drag still selects in most terminals, not in conhost)
+    the current state is always shown at the bottom left
   Pasting multi-line text joins it with spaces
   Ctrl+Up / Ctrl+Down scroll the transcript
   Ctrl+O toggles full tool output, Tab expands the transcript tools
@@ -95,7 +97,7 @@ const HOTKEYS: &str = "Keys:
   Ctrl+Up / Ctrl+Down scroll
   PageUp/PageDown or wheel scroll
   Ctrl+Home / Ctrl+End top / bottom
-  Ctrl+T toggle mouse wheel scrolling (off: native drag-select)
+  F4 toggle mouse wheel scrolling (off: native drag-select)
   Ctrl+L clear transcript
   Ctrl+C abort / clear / quit";
 
@@ -366,6 +368,10 @@ pub struct App {
     response_started: Option<Instant>,
     dirty: bool,
     cached_lines: Vec<Line<'static>>,
+    /// Wrapped line count of `cached_lines` at the width it was measured at.
+    /// The renderer asks for it every frame, and measuring wraps the whole
+    /// transcript, so a long session would otherwise re-measure per frame.
+    count_cache: Option<(u16, usize)>,
 }
 
 impl App {
@@ -410,6 +416,7 @@ impl App {
             response_started: None,
             dirty: true,
             cached_lines: Vec::new(),
+            count_cache: None,
         }
     }
 
@@ -1912,9 +1919,9 @@ impl App {
     pub fn toggle_mouse(&mut self) -> Action {
         self.mouse = !self.mouse;
         let message = if self.mouse {
-            "mouse capture on: wheel scrolls, Shift+drag selects (terminal dependent)"
+            "mouse on (F4): wheel scrolls, Shift+drag selects"
         } else {
-            "mouse capture off: the terminal handles selection again"
+            "mouse off (F4): the terminal handles drag selection"
         };
         self.push_notice(message.to_string());
         self.mark_dirty();
@@ -1977,6 +1984,30 @@ impl App {
 
     pub(crate) fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.count_cache = None;
+    }
+
+    /// Wrapped line count of the transcript at `width`.
+    ///
+    /// The renderer needs it every frame for the overflow test and the
+    /// scrollbar geometry, and measuring wraps the whole transcript. Caching by
+    /// width keeps a long session from re-wrapping everything per frame.
+    pub(crate) fn transcript_line_count(&mut self, width: u16) -> usize {
+        let width = width.max(1);
+        if let Some((cached_width, count)) = self.count_cache
+            && cached_width == width
+        {
+            return count;
+        }
+        if self.dirty {
+            self.cached_lines = self.build_lines();
+            self.dirty = false;
+        }
+        let count = Paragraph::new(Text::from(self.cached_lines.clone()))
+            .wrap(Wrap { trim: false })
+            .line_count(width);
+        self.count_cache = Some((width, count));
+        count
     }
 
     /// Transcript lines with styling, separated by blank lines.
@@ -2384,20 +2415,29 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_t_toggles_mouse_exactly_once() {
+    fn f4_toggles_mouse_exactly_once() {
         let mut app = new_app();
-        let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        let f4 = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
 
-        assert_eq!(app.handle_key(ctrl_t), Action::ToggleMouse);
+        assert_eq!(app.handle_key(f4), Action::ToggleMouse);
         assert!(app.mouse, "first press enables capture");
-        assert_eq!(app.handle_key(ctrl_t), Action::ToggleMouse);
+        assert_eq!(app.handle_key(f4), Action::ToggleMouse);
         assert!(!app.mouse, "second press disables it");
-        assert_eq!(app.handle_key(ctrl_t), Action::ToggleMouse);
+        assert_eq!(app.handle_key(f4), Action::ToggleMouse);
         assert!(app.mouse, "third press enables it again");
     }
 
     #[test]
-    fn rebinding_mouse_toggle_moves_it_off_ctrl_t() {
+    fn ctrl_t_no_longer_toggles_the_mouse() {
+        // Ctrl+T used to own the toggle; it must not reach the transcript as a
+        // stray character either, so it uses the interrupt-free plain branch.
+        let mut app = new_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(!app.mouse, "ctrl+t must not toggle after the F4 rebind");
+    }
+
+    #[test]
+    fn rebinding_mouse_toggle_replaces_the_default() {
         let dir = crate::test_support::temp_dir("mouse-keys");
         let path = dir.join("keybindings.json");
         std::fs::write(&path, r#"{"app.mouse.toggle": "alt+m"}"#).unwrap();
@@ -2407,8 +2447,8 @@ mod tests {
         let mut app = new_app();
         app.set_keybindings(keys);
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-        assert!(!app.mouse, "ctrl+t must stop toggling once rebound");
+        app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        assert!(!app.mouse, "f4 must stop toggling once rebound");
         assert_eq!(
             app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)),
             Action::ToggleMouse

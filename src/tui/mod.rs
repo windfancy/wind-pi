@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, MouseEventKind,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, MouseEventKind,
 };
 use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -39,6 +39,34 @@ use crate::session::SessionManager;
 use crate::settings::Settings;
 use serde_json::Value;
 use crate::tools::{ApprovalHandle, QuestionHandle, ToolOutput, ToolRegistry};
+
+/// Mouse reporting that stops at button events and drags.
+///
+/// `crossterm::event::EnableMouseCapture` writes `?1000 ?1002 ?1003 ?1006`, so
+/// *every* pointer move — button held or not — becomes an event. Terminals emit
+/// those at hundreds per second, and the loop below redraws per event, so a
+/// moving cursor buries keystrokes behind the flood (PageUp stops scrolling,
+/// half-parsed sequences land in the input). `?1002` reports motion only while
+/// a button is down, which keeps wheel scrolling and drag selection working
+/// while dropping the rest.
+const ENABLE_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const DISABLE_MOUSE: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+
+/// Whether an input event can change what is on screen.
+///
+/// Button presses, releases and drags cannot: the interface paints no pointer
+/// state, so they exist only to keep the terminal from doing its own
+/// selection. Treating them as redraws is what let a burst of pointer traffic
+/// delay every keystroke behind it.
+fn event_redraws(event: &Event) -> bool {
+    match event {
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ),
+        _ => true,
+    }
+}
 
 use app::{Action, App, RestoredSession, UiEvent};
 /// Everything the interactive interface needs for one run.
@@ -139,13 +167,21 @@ pub async fn run(input: TuiSession) -> Result<()> {
     });
 
     let mut drain_keys = false;
+    // Redraw only when something visible changed. Drawing once per queued
+    // event is what let a burst of pointer motion starve the keyboard: each
+    // event paid for a full transcript re-layout while keys waited behind it.
+    let mut redraw = true;
     loop {
-        terminal.apply_font(app.settings.font_size)?;
-        terminal.apply_mouse(app.mouse)?;
-        terminal.draw(&mut app)?;
+        if redraw {
+            terminal.apply_font(app.settings.font_size)?;
+            terminal.apply_mouse(app.mouse)?;
+            terminal.draw(&mut app)?;
+            redraw = false;
+        }
         tokio::select! {
             key_event = key_rx.recv() => {
                 let Some(key_event) = key_event else { break };
+                redraw = event_redraws(&key_event);
                 match key_event {
                     Event::Key(key) => match app.handle_key(key) {
                         Action::None => {}
@@ -742,8 +778,9 @@ pub async fn run(input: TuiSession) -> Result<()> {
                         }
                     },
                     Event::Paste(text) => app.handle_paste(&text),
-                    // Wheel scrolling works over the transcript; clicks and
-                    // pointer motion are ignored so they cost only a redraw.
+                    // Wheel scrolling works over the transcript. `event_redraws`
+                    // already decided that button and drag traffic stays off the
+                    // redraw path; here the wheel only has to move the view.
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => app.scroll_mouse(true),
                         MouseEventKind::ScrollDown => app.scroll_mouse(false),
@@ -758,7 +795,11 @@ pub async fn run(input: TuiSession) -> Result<()> {
                     app.handle_ui_event(ui_event);
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            // The elapsed-time readout is the only thing that changes without
+            // an event, so a tick only redraws while a turn is running.
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                redraw = app.running;
+            }
         }
         if drain_keys {
             // The terminal may already have queued button and motion events
@@ -887,16 +928,15 @@ impl TerminalSession {
     ///
     /// This is the only function that writes the terminal's mouse mode, and it
     /// updates the cached flag on success so the next call knows the truth.
+    /// It writes [`ENABLE_MOUSE`] by hand instead of using crossterm's
+    /// `EnableMouseCapture`, which also turns on `?1003` (all motion).
     fn apply_mouse(&mut self, enabled: bool) -> Result<()> {
         if self.mouse == enabled {
             return Ok(());
         }
-        let backend = self.terminal.backend_mut();
-        if enabled {
-            execute!(backend, EnableMouseCapture).context("failed to enable mouse capture")?;
-        } else {
-            execute!(backend, DisableMouseCapture).context("failed to disable mouse capture")?;
-        }
+        let sequence = if enabled { ENABLE_MOUSE } else { DISABLE_MOUSE };
+        execute!(self.terminal.backend_mut(), Print(sequence))
+            .context("failed to set the mouse mode")?;
         self.mouse = enabled;
         Ok(())
     }
@@ -916,10 +956,10 @@ impl Drop for TerminalSession {
             let _ = self.restore_console_font();
         }
         let _ = disable_raw_mode();
-        // Separate calls: `execute!` stops at the first error, and on Windows
-        // disabling mouse capture fails when it was never enabled. Sharing one
-        // call would let that error swallow the screen restore.
-        let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
+        // Clears only the modes this build sets (`?1000`, `?1002`, `?1006`).
+        // crossterm's `DisableMouseCapture` also writes `?1003l`, which can
+        // switch off a mode a nested program (ssh, tmux) is still relying on.
+        let _ = execute!(self.terminal.backend_mut(), Print(DISABLE_MOUSE));
         let _ = execute!(
             self.terminal.backend_mut(),
             DisableBracketedPaste,
@@ -1447,7 +1487,46 @@ mod tests {
     }
 
     #[test]
-    fn footer_shows_the_mouse_hint_only_while_capture_is_on() {
+    fn mouse_mode_reports_drags_but_not_hover_motion() {
+        // ?1003 makes the terminal report every pointer move, which is the
+        // traffic that used to bury keystrokes. ?1002 reports motion only while
+        // a button is held, which is all the drag gestures need.
+        assert!(ENABLE_MOUSE.contains("?1002h"), "{ENABLE_MOUSE}");
+        assert!(ENABLE_MOUSE.contains("?1006h"), "SGR encoding expected");
+        assert!(!ENABLE_MOUSE.contains("?1003h"), "hover motion must stay off");
+        assert!(!DISABLE_MOUSE.contains("?1003l"), "do not clear a mode we never set");
+    }
+
+    #[test]
+    fn pointer_traffic_does_not_request_redraws() {
+        use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mouse = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 10,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        // The gestures that exist only to keep the terminal from selecting.
+        assert!(!event_redraws(&mouse(MouseEventKind::Moved)));
+        assert!(!event_redraws(&mouse(MouseEventKind::Down(MouseButton::Left))));
+        assert!(!event_redraws(&mouse(MouseEventKind::Up(MouseButton::Left))));
+        assert!(!event_redraws(&mouse(MouseEventKind::Drag(MouseButton::Left))));
+
+        // The ones that move the view or change text.
+        assert!(event_redraws(&mouse(MouseEventKind::ScrollUp)));
+        assert!(event_redraws(&mouse(MouseEventKind::ScrollDown)));
+        assert!(event_redraws(&Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::PageUp,
+            KeyModifiers::NONE
+        ))));
+    }
+
+    #[test]
+    fn status_line_always_shows_the_mouse_state() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
@@ -1458,23 +1537,27 @@ mod tests {
             PathBuf::from("/work"),
             PathBuf::from("/work/config.json"),
         );
-        let footer = |terminal: &Terminal<TestBackend>| -> String {
+        let screen = |terminal: &Terminal<TestBackend>| -> String {
             terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect()
         };
 
+        // Off is the startup state, and the label has to say so: the toggle is
+        // only discoverable if both positions are on screen.
         terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-        let text = footer(&terminal);
-        assert!(!text.contains("Ctrl+T off"), "capture is off by default: {text}");
+        let text = screen(&terminal);
+        assert!(text.contains("mouse off"), "off state must be visible: {text}");
+        assert!(text.contains("F4"), "the key must be shown: {text}");
 
         app.toggle_mouse();
         terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-        let text = footer(&terminal);
-        assert!(text.contains("Ctrl+T off; Shift+drag selects"), "hint missing: {text}");
+        let text = screen(&terminal);
+        assert!(text.contains("mouse on"), "on state must be visible: {text}");
+        assert!(!text.contains("mouse off"), "stale label survived: {text}");
 
         app.toggle_mouse();
         terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-        let text = footer(&terminal);
-        assert!(!text.contains("Ctrl+T off"), "hint survived the toggle: {text}");
+        let text = screen(&terminal);
+        assert!(text.contains("mouse off"), "label must follow the toggle: {text}");
     }
 
     #[test]

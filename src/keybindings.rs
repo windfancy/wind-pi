@@ -100,12 +100,16 @@ impl KeyStroke {
                 "pageup" | "pgup" => code = Some(KeyCode::PageUp),
                 "pagedown" | "pgdn" => code = Some(KeyCode::PageDown),
                 other => {
-                    let mut characters = other.chars();
-                    let character = characters.next()?;
-                    if characters.next().is_some() {
-                        return None;
+                    if let Some(number) = parse_function_key(other) {
+                        code = Some(KeyCode::F(number));
+                    } else {
+                        let mut characters = other.chars();
+                        let character = characters.next()?;
+                        if characters.next().is_some() {
+                            return None;
+                        }
+                        code = Some(KeyCode::Char(character));
                     }
-                    code = Some(KeyCode::Char(character));
                 }
             }
         }
@@ -143,6 +147,7 @@ impl KeyStroke {
         }
         let name = match self.code {
             KeyCode::Char(character) => character.to_ascii_lowercase().to_string(),
+            KeyCode::F(number) => format!("f{number}"),
             KeyCode::Esc => "esc".to_string(),
             KeyCode::Enter => "enter".to_string(),
             KeyCode::Tab => "tab".to_string(),
@@ -186,7 +191,9 @@ impl KeyBindings {
         map.insert(Action::ModelForward, vec![parse("ctrl+p")]);
         map.insert(Action::ModelBackward, vec![parse("ctrl+shift+p")]);
         map.insert(Action::ThinkingCycle, vec![parse("shift+tab")]);
-        map.insert(Action::MouseToggle, vec![parse("ctrl+t")]);
+        // F4 rather than Ctrl+T: Ctrl+T is shell history handling in some
+        // terminals and is easy to hit while typing.
+        map.insert(Action::MouseToggle, vec![parse("f4")]);
         map.insert(Action::TranscriptClear, vec![parse("ctrl+l")]);
         map.insert(Action::ScrollPageUp, vec![parse("pageup")]);
         map.insert(Action::ScrollPageDown, vec![parse("pagedown")]);
@@ -273,6 +280,14 @@ impl KeyBindings {
     }
 }
 
+/// Parses `f1`..`f24` into a function-key code. A bare `f` is not a function
+/// key: it falls through to the single-character path.
+fn parse_function_key(text: &str) -> Option<u8> {
+    let digits = text.strip_prefix('f')?;
+    let number: u8 = digits.parse().ok()?;
+    (1..=24).contains(&number).then_some(number)
+}
+
 /// Lowercases character codes and drops non-binding modifiers (CapsLock etc.).
 fn normalize(key: &KeyEvent) -> (KeyCode, KeyModifiers) {
     let modifiers = key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
@@ -287,6 +302,37 @@ fn normalize(key: &KeyEvent) -> (KeyCode, KeyModifiers) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_toggle_defaults_to_f4() {
+        let bindings = KeyBindings::defaults();
+        assert!(bindings.matches(
+            Action::MouseToggle,
+            &KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)
+        ));
+        assert!(!bindings.matches(
+            Action::MouseToggle,
+            &KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)
+        ));
+        let described = bindings
+            .describe()
+            .into_iter()
+            .find(|line| line.contains("app.mouse.toggle"))
+            .expect("mouse toggle listed");
+        assert!(described.contains("f4"), "{described}");
+    }
+
+    #[test]
+    fn parses_function_keys() {
+        let stroke = KeyStroke::parse("f4").unwrap();
+        assert!(stroke.matches(&KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)));
+        assert!(!stroke.matches(&KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)));
+        // A bare `f` is still a character key, not F0.
+        let bare = KeyStroke::parse("f").unwrap();
+        assert!(bare.matches(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)));
+        assert!(KeyStroke::parse("f0").is_none());
+        assert!(KeyStroke::parse("f25").is_none());
+    }
 
     #[test]
     fn parses_and_matches_strokes() {

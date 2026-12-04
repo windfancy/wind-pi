@@ -110,10 +110,10 @@ wind-pi --session <id>  # 指定会话
 | `Tab` | 应用补全；空闲时展开/收起转写里的工具块 |
 | `Ctrl+P` / `Ctrl+Shift+P` | 在模型间前/后循环（可用 `/scoped-models` 限定范围） |
 | `Shift+Tab` | 循环切换思考等级 |
-| `Ctrl+T` | 开关鼠标滚轮捕获 |
+| `F4` | 开关鼠标滚轮捕获（当前状态常显在底部左侧） |
 | `Up` / `Down` / `Left` / `Right` / `Home` / `End` | 移动输入光标 |
 
-**关于鼠标**：默认不捕获，终端原生的拖选与复制照常可用，滚轮不动转写。按 `Ctrl+T` 打开捕获后滚轮可滚动；此时多数终端仍可用 `Shift`+拖动选中（Windows Terminal、iTerm2、mintty 有效，Windows 传统控制台 conhost 无效，因为捕获会关掉 QuickEdit）。再按一次 `Ctrl+T` 关闭，拖动选中即恢复。滚动也可以用 `PageUp` / `PageDown`，不依赖鼠标。
+**关于鼠标**：默认不捕获，终端原生的拖选与复制照常可用，滚轮不动转写。按 `F4` 打开捕获后滚轮可滚动；捕获期间只上报按住按键时的拖拽，不监听悬停移动，所以鼠标在窗口里移动不会让按键排队。此时多数终端仍可用 `Shift`+拖动选中（Windows Terminal、iTerm2、mintty 有效，Windows 传统控制台 conhost 无效，因为捕获会关掉 QuickEdit）。再按一次 `F4` 关闭，拖动选中即恢复。开关状态一直显示在底部左侧（`mouse on  F4` / `mouse off  F4`）。滚动也可以用 `PageUp` / `PageDown`，不依赖鼠标。
 
 键位可改：`~/.wind-pi/keybindings.json` 里按动作 id 绑定，`/hotkeys` 显示当前生效的键。
 

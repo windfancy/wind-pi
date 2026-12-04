@@ -58,6 +58,9 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Changed
 
+- The mouse toggle is `F4` instead of `Ctrl+T`; the current state is always
+  shown at the left of the status line (`mouse on  F4` / `mouse off  F4`)
+  instead of appearing only while capture was on.
 - An unlisted model no longer silently uses a 128k window. With
   `context_tokens` unset, pruning and compaction follow the model catalog;
   unknown models keep pruning and compaction off until a window is configured.
@@ -65,12 +68,21 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Fixed
 
+- Keys stopped working while a turn was running: the terminal was put in
+  `?1003` (all motion) mode, so every pointer move arrived as an event, and the
+  loop redrew the whole frame per event. Keystrokes queued behind hundreds of
+  motion events, which looked like PageUp dying while half-parsed sequences
+  landed in the input. Mouse reporting now stops at `?1002` (motion only while
+  a button is held), and only events that change the screen request a redraw.
+- The transcript was re-wrapped from scratch every frame for the scrollbar
+  geometry, which made long sessions progressively slower; the line count is
+  now cached per width and invalidated when the transcript changes.
 - Mouse capture started enabled even though the docs promise the opposite, so
   a fresh session could not drag-select text with the terminal. It now starts
-  off and only turns on through `Ctrl+T`.
-- `Ctrl+T` toggled the capture state twice (once in the key handler, once in
-  the event loop) and the two cancelled out, so after the first press the
-  wheel could never be turned back on and the terminal and the interface
+  off and only turns on through `F4`.
+- The mouse toggle flipped the capture state twice (once in the key handler,
+  once in the event loop) and the two cancelled out, so after the first press
+  the wheel could never be turned back on and the terminal and the interface
   disagreed about the current mode.
 - The footer showed `mouse_mode` instead of the state that actually drives the
   terminal, so the hint could claim capture was on while it was off.

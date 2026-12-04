@@ -88,17 +88,23 @@ fn render_title(frame: &mut Frame, app: &App, area: Rect) {
 /// Draws the transcript, following the bottom unless the user scrolled up.
 fn render_messages(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(Clear, area);
-    let paragraph = Paragraph::new(app.lines().to_vec()).wrap(Wrap { trim: false });
     // Once the transcript overflows, keep the last column for the scrollbar so
-    // wrapped text is not hidden behind it.
+    // wrapped text is not hidden behind it. Both measurements come from the
+    // cached count: wrapping the whole transcript per frame is what made long
+    // sessions unresponsive.
     let narrowed = Rect {
         width: area.width.saturating_sub(1),
         ..area
     };
-    let overflows = area.width > 1
-        && paragraph.line_count(narrowed.width.max(1)) > area.height as usize;
+    let narrow_count = app.transcript_line_count(narrowed.width);
+    let overflows = area.width > 1 && narrow_count > area.height as usize;
     let text_area = if overflows { narrowed } else { area };
-    let total = paragraph.line_count(text_area.width.max(1)) as u16;
+    let total = if overflows {
+        narrow_count
+    } else {
+        app.transcript_line_count(text_area.width)
+    } as u16;
+    let paragraph = Paragraph::new(app.lines().to_vec()).wrap(Wrap { trim: false });
     let max_scroll = total.saturating_sub(area.height);
     // Keep the scroll state pinned to the bottom while following, so the first
     // PageUp moves up from the last line instead of jumping to the top.
@@ -283,7 +289,19 @@ fn compact_tokens(tokens: usize) -> String {
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, area);
-    let mut spans = Vec::new();
+    // The mouse toggle is pinned to the left edge and shown in both states:
+    // this line is one row, so anything at the right end is the first thing a
+    // narrow terminal truncates. Paint the state that drives the terminal,
+    // never a copy of it.
+    let (mouse_label, mouse_style) = if app.mouse {
+        ("mouse on  F4", Style::new().fg(app.theme.accent))
+    } else {
+        ("mouse off  F4", Style::new().fg(app.theme.dim))
+    };
+    let mut spans = vec![
+        Span::styled(mouse_label, mouse_style),
+        Span::styled("  | ", Style::new().fg(app.theme.dim)),
+    ];
     if app.settings_open {
         spans.push(Span::styled(
             " settings: Enter save, Esc cancel ",
@@ -327,12 +345,6 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
     // Paint the state that actually drives the terminal, never a copy of it.
-    if app.mouse {
-        spans.push(Span::styled(
-            "  mouse scroll on (Ctrl+T off; Shift+drag selects)",
-            Style::new().fg(app.theme.dim),
-        ));
-    }
     if app.completion.is_some() {
         spans.push(Span::styled(
             "  Up/Down select  Enter apply",
