@@ -45,7 +45,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
     let sessions_dir = match config.session_dir.clone() {
         Some(dir) => dir,
         None => writable_sessions_dir(
-            SessionManager::default_sessions_dir(),
+            SessionManager::default_sessions_dir(&config.cwd),
             &config.cwd,
         ),
     };
@@ -67,7 +67,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
         };
         if !config.no_components {
             let dirs = component_dirs(&config, trusted);
-            let data = component_dir("components-data");
+            let data = report_dir(&config.cwd);
             let scope = crate::wasm::Scope {
                 allow_any: config.allow_any,
                 allow_private: config.allow_private,
@@ -276,12 +276,22 @@ fn component_dirs(config: &Config, trusted: bool) -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// Default component storage, beside the wind-pi config file.
+/// Installed components, beside the wind-pi config file.
 fn component_dir(name: &str) -> std::path::PathBuf {
     Settings::default_path()
         .parent()
         .map(|parent| parent.join(name))
         .unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+
+/// Where run output other than sessions lands:
+/// `<cwd>/reports/<YYYY-MM-DD>/<component id>/…`.
+///
+/// Component payloads (`raw/` downloads, job checkpoints, the audit stream) are
+/// dated so a day's artefacts stay together and nothing accumulates in the
+/// config directory.
+fn report_dir(cwd: &Path) -> std::path::PathBuf {
+    cwd.join("reports").join(crate::session::today_stamp())
 }
 
 /// Component ids are exposed under provider-safe names, so plain tool names
@@ -869,6 +879,49 @@ fn event_json(event: &AgentEvent<'_>) -> Option<Value> {
             }))
         }
         AgentEvent::AgentEnd => Some(json!({ "type": "agent_end" })),
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    /// Mirrors the wiring in `run`: the same two calls decide where sessions go.
+    #[test]
+    fn default_session_directory_follows_the_working_directory() {
+        let cwd = crate::test_support::temp_dir("cli-sessions");
+        let dir = writable_sessions_dir(SessionManager::default_sessions_dir(&cwd), &cwd);
+        assert_eq!(dir, cwd.join("sessions"));
+        let session = SessionManager::create(&cwd, &dir, None).unwrap();
+        assert_eq!(session.path().parent(), Some(dir.as_path()));
+        let name = session.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(&crate::session::today_stamp()), "{name}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// Run output has to stay inside the working directory, under a dated folder:
+    /// `<cwd>/reports/<YYYY-MM-DD>`.
+    #[test]
+    fn report_dir_is_dated_inside_the_working_directory() {
+        let cwd = Path::new("work");
+        let dir = report_dir(cwd);
+        assert_eq!(dir.parent().and_then(|p| p.parent()), Some(cwd));
+        assert_eq!(
+            dir.parent().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("reports"))
+        );
+        let date = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("report folder is a UTF-8 date");
+        assert_eq!(date.len(), 10, "date: {date}");
+        assert_eq!(&date[4..5], "-", "date: {date}");
+        assert_eq!(&date[7..8], "-", "date: {date}");
+        assert!(
+            date.chars().filter(|c| c.is_ascii_digit()).count() == 8,
+            "date: {date}"
+        );
+        assert_eq!(date, crate::session::today_stamp());
     }
 }
 

@@ -92,11 +92,12 @@ wind-pi --components <dir> --wordlist-dir D:\wordlists "..."
 
 <config_dir>/
   components/                    # 全局组件目录，回退
-  components-data/
-    wt.web/
-      audit.jsonl
-      raw/
-      kv/
+
+<cwd>/reports/<YYYY-MM-DD>/      # 组件产物，按日期分目录
+  wt.web/
+    audit.jsonl
+    raw/
+    kv/
 ```
 
 搜索顺序：`--components` / `WIND_PI_COMPONENTS` 显式指定时只用该目录；否则依次查找启动目录的 `Component`、`components`，再回退到配置目录。

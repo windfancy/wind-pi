@@ -17,10 +17,10 @@
 <config_dir>/      # 默认是 exe 所在目录
   config.json      # 全局 settings
   models.json      # 可选：模型元数据覆盖
-  sessions/        # 会话 JSONL（--session-dir 可覆盖）
   components/      # 全局 wasm 组件（启动目录 Component/ 优先）
-  components-data/ # wasm 组件数据目录
 ```
+
+会话与组件产物不落在配置目录：它们在**工作目录**下——`<cwd>/sessions/` 与 `<cwd>/reports/<日期>/<组件 id>/`。
 
 ## settings.json
 
@@ -119,7 +119,7 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 | 字段 | 类型 | 默认 | 对应参数 |
 | --- | --- | --- | --- |
 | `workdir` | path | null（启动目录） | `-C/--cwd` 的默认值 |
-| `session_dir` | path | null（`<config>/sessions`） | `--session-dir` |
+| `session_dir` | path | null（`<cwd>/sessions`） | `--session-dir` |
 | `no_session` | bool | false | `--no-session` |
 | `mode` | `text`/`json`/`rpc` | `text` | `--mode` |
 

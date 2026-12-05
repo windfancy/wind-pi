@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::{OpenOptions, read_to_string};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -149,23 +149,25 @@ pub struct SessionSummary {
 }
 
 impl SessionManager {
-    /// The default session directory next to the config file.
-    pub fn default_sessions_dir() -> PathBuf {
-        let config = crate::settings::Settings::default_path();
-        config
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("sessions")
+    /// The default session directory: `<cwd>/sessions`.
+    ///
+    /// Sessions are run output, so they live under the working directory instead
+    /// of the config directory; `--session-dir` / the `session-dir` setting still
+    /// overrides the location.
+    pub fn default_sessions_dir(cwd: &Path) -> PathBuf {
+        cwd.join("sessions")
     }
 
     /// Creates a new session file under `sessions_dir` for `cwd`.
+    ///
+    /// Every project shares one flat directory, so the session name has to carry
+    /// the whole story: `2026-01-01_09-30-15_1a2b3c4d.jsonl`.
     pub fn create(cwd: &Path, sessions_dir: &Path, parent: Option<&Path>) -> Result<Self> {
-        let dir = sessions_dir.join(dir_name_for(cwd));
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("could not create {}", dir.display()))?;
+        std::fs::create_dir_all(sessions_dir)
+            .with_context(|| format!("could not create {}", sessions_dir.display()))?;
         let id = session_id();
         let timestamp = ms_to_iso(now_millis());
-        let path = dir.join(format!("{}-{}.jsonl", file_stamp(), slug(&id)));
+        let path = sessions_dir.join(format!("{}_{}.jsonl", file_stamp(), slug(&id)));
         let header = SessionHeader {
             kind: "session".to_string(),
             version: SESSION_VERSION,
@@ -308,16 +310,17 @@ impl SessionManager {
         if direct.is_file() {
             return Ok(direct.to_path_buf());
         }
-        let dir = sessions_dir.join(dir_name_for(cwd));
-        if dir.is_dir() {
-            for item in std::fs::read_dir(&dir)? {
+        let cwd_text = cwd.to_string_lossy();
+        if sessions_dir.is_dir() {
+            for item in std::fs::read_dir(sessions_dir)? {
                 let path = item?.path();
                 let matches = path.extension().and_then(|extension| extension.to_str())
                     == Some("jsonl")
                     && path
                         .file_name()
                         .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.contains(reference));
+                        .is_some_and(|name| name.contains(reference))
+                    && header_cwd(&path).as_deref() == Some(cwd_text.as_ref());
                 if matches {
                     return Ok(path);
                 }
@@ -671,17 +674,20 @@ impl SessionManager {
 
     /// The most recently modified session for `cwd`.
     pub fn last_session(sessions_dir: &Path, cwd: &Path) -> Result<Option<PathBuf>> {
-        let dir = sessions_dir.join(dir_name_for(cwd));
-        if !dir.is_dir() {
+        if !sessions_dir.is_dir() {
             return Ok(None);
         }
+        let cwd_text = cwd.to_string_lossy();
         let mut newest: Option<(u64, PathBuf)> = None;
-        for item in std::fs::read_dir(&dir)
-            .with_context(|| format!("could not read {}", dir.display()))?
+        for item in std::fs::read_dir(sessions_dir)
+            .with_context(|| format!("could not read {}", sessions_dir.display()))?
         {
             let item = item?;
             let path = item.path();
             if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if header_cwd(&path).as_deref() != Some(cwd_text.as_ref()) {
                 continue;
             }
             let modified = item
@@ -700,12 +706,12 @@ impl SessionManager {
 
     /// Sessions for `cwd`, most recently modified first.
     pub fn list(sessions_dir: &Path, cwd: &Path) -> Result<Vec<SessionSummary>> {
-        let dir = sessions_dir.join(dir_name_for(cwd));
-        if !dir.is_dir() {
+        if !sessions_dir.is_dir() {
             return Ok(Vec::new());
         }
+        let cwd_text = cwd.to_string_lossy();
         let mut summaries = Vec::new();
-        for item in std::fs::read_dir(&dir)? {
+        for item in std::fs::read_dir(sessions_dir)? {
             let item = item?;
             let path = item.path();
             if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
@@ -721,6 +727,9 @@ impl SessionManager {
             let Ok(session) = Self::open(&path) else {
                 continue;
             };
+            if session.header.cwd != cwd_text {
+                continue;
+            }
             summaries.push(SessionSummary {
                 path,
                 id: session.header.id.clone(),
@@ -734,18 +743,17 @@ impl SessionManager {
     }
 }
 
-/// pi's per-project session directory name: separators become `-`.
-fn dir_name_for(cwd: &Path) -> String {
-    let text = cwd.to_string_lossy();
-    let trimmed = text.trim_start_matches(['/', '\\']);
-    let replaced: String = trimmed
-        .chars()
-        .map(|character| match character {
-            '/' | '\\' | ':' => '-',
-            other => other,
-        })
-        .collect();
-    format!("--{replaced}--")
+/// The project a session file belongs to, read from its header line.
+///
+/// Sessions are no longer split into one directory per project, so a flat listing
+/// has to ask the header which project a file came from. Only the first line is
+/// read: an active session file can be megabytes long.
+fn header_cwd(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    let header: SessionHeader = serde_json::from_str(line.trim()).ok()?;
+    Some(header.cwd)
 }
 
 fn slug(id: &str) -> String {
@@ -790,14 +798,21 @@ fn session_id() -> String {
     )
 }
 
-/// `YYYYMMDD-HHMMSS` in the machine's local time zone, used as the session file
-/// name prefix so a directory listing reads as a timeline.
+/// `YYYY-MM-DD_HH-MM-SS` in the machine's local time zone, used as the session
+/// file name prefix so a directory listing reads as a timeline.
 ///
 /// The header timestamp stays UTC ISO 8601 (pi compatibility); only the file
 /// name follows the user's clock.
 fn file_stamp() -> String {
     let (year, month, day, hour, minute, second) = local_parts().unwrap_or_else(utc_parts);
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+    format!("{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}")
+}
+
+/// `YYYY-MM-DD` in the machine's local time zone, the name of the report folder
+/// component output is written into.
+pub(crate) fn today_stamp() -> String {
+    let (year, month, day, _, _, _) = local_parts().unwrap_or_else(utc_parts);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Local wall clock on Windows.
@@ -969,14 +984,10 @@ mod tests {
     }
 
     #[test]
-    fn session_directory_matches_pi_layout() {
+    fn sessions_live_under_the_working_directory() {
         assert_eq!(
-            dir_name_for(Path::new("/home/user/project")),
-            "--home-user-project--"
-        );
-        assert_eq!(
-            dir_name_for(Path::new(r"D:\github\wind-pi")),
-            "--D--github-wind-pi--"
+            SessionManager::default_sessions_dir(Path::new(r"D:\github\wind-pi")),
+            Path::new(r"D:\github\wind-pi").join("sessions")
         );
     }
 
@@ -984,22 +995,48 @@ mod tests {
     fn session_files_are_named_by_date_time_and_id() {
         let dir = temp_dir("session-name");
         let session = SessionManager::create(Path::new("/work"), &dir, None).unwrap();
+        // The file sits directly in the session directory: no per-project folder.
+        assert_eq!(session.path().parent(), Some(dir.as_path()));
         let name = session
             .path()
             .file_name()
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        // 20261205-140312-1a2b3c4d.jsonl
+        // 2026-01-01_09-30-15_1a2b3c4d.jsonl
         assert!(name.ends_with(".jsonl"), "{name}");
         let stamp = name.trim_end_matches(".jsonl");
-        let (time, id) = stamp.rsplit_once('-').expect("name has an id suffix");
-        assert_eq!(time.len(), 15, "date-time part: {time}");
-        assert_eq!(&time[8..9], "-", "date-time part: {time}");
-        assert!(time[..8].chars().all(|c| c.is_ascii_digit()), "{time}");
-        assert!(time[9..].chars().all(|c| c.is_ascii_digit()), "{time}");
-        assert_eq!(id.len(), 8);
+        let (head, id) = stamp.rsplit_once('_').expect("name ends with the session id");
+        assert_eq!(id.len(), 8, "id: {id}");
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        let (date, time) = head.split_once('_').expect("date then time");
+        assert_eq!(date.len(), 10, "date: {date}");
+        assert_eq!(&date[4..5], "-", "date: {date}");
+        assert_eq!(&date[7..8], "-", "date: {date}");
+        assert!(date[..4].chars().all(|c| c.is_ascii_digit()), "{date}");
+        assert_eq!(time.len(), 8, "time: {time}");
+        assert_eq!(&time[2..3], "-", "time: {time}");
+        assert_eq!(&time[5..6], "-", "time: {time}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flat_listings_are_filtered_by_project() {
+        let dir = temp_dir("session-flat");
+        let mine = Path::new("/work/mine");
+        let other = Path::new("/work/other");
+        let ours = SessionManager::create(mine, &dir, None).unwrap();
+        let theirs = SessionManager::create(other, &dir, None).unwrap();
+
+        let summaries = SessionManager::list(&dir, mine).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].path, ours.path());
+        assert_eq!(
+            SessionManager::last_session(&dir, mine).unwrap(),
+            Some(ours.path().to_path_buf())
+        );
+        // A session from another project must not be reachable by id prefix.
+        assert!(SessionManager::find(&dir, mine, &theirs.header().id[..8]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -58,7 +58,7 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `--resume` | 打开最近会话；TUI 中多会话时显示选择器 |
 | `--session <id\|path>` | 打开指定会话（ID 前缀或文件路径） |
 | `--no-session` | 不持久化 |
-| `--session-dir <dir>` | 会话目录（默认 `<配置目录>/sessions`） |
+| `--session-dir <dir>` | 会话目录（默认 `<cwd>/sessions`） |
 | `--fork <id\|path>` | 从已有会话复制出新会话 |
 | `--name <name>` | 设置会话名 |
 

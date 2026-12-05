@@ -159,7 +159,6 @@ wind-pi --session <id>  # 指定会话
 ```
 <程序目录>/           exe 所在目录，默认配置目录（WIND_PI_HOME 可改）
   config.json          全局设置
-  sessions/            会话
   skills/              技能
   prompt-templates/    提示模板
   themes/              主题
@@ -167,6 +166,9 @@ wind-pi --session <id>  # 指定会话
   mcp.json             MCP 服务器
   models.json          模型目录覆盖
   trust.json           项目信任记录
+<工作目录>/           输出物落点（-C/--cwd 或 workdir 决定）
+  sessions/            会话 JSONL
+  reports/<日期>/      组件产物，日期目录下按组件 id 分文件夹
 <项目>/.wind-pi/        项目级覆盖（需要信任）
   settings.json
   mcp.json
@@ -250,7 +252,7 @@ wind-pi auth logout                   # 清除保存的 key（不影响环境变
 会话是 JSONL 文件，首行是 `session` 头，之后每条 entry 带 `id` / `parentId` 组成树，消息、工具结果逐条追加。默认路径（文件名为本机时间 + 会话 id）：
 
 ```
-<程序目录>/sessions/--<项目路径>--/20261205-140312-a1b2c3d4.jsonl
+<工作目录>/sessions/2026-01-01_09-30-15_a1b2c3d4.jsonl
 ```
 
 ```bash

@@ -258,7 +258,7 @@ fn show(cwd: &Path) {
     println!("config:   {}", Settings::default_path().display());
     println!(
         "sessions: {}",
-        crate::session::SessionManager::default_sessions_dir().display()
+        crate::session::SessionManager::default_sessions_dir(cwd).display()
     );
     for group in Group::ALL {
         println!("\n[{}]", group.title());

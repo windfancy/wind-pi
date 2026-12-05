@@ -91,6 +91,17 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Changed
 
+- Run output other than configuration now lives in the working directory instead
+  of the config directory. Sessions go to `<cwd>/sessions/` as one flat
+  directory (`2026-01-01_09-30-15_a1b2c3d4.jsonl` — local date, time, session id);
+  the project they belong to is read from the session header, so listings,
+  `--continue` and `--session <id>` still keep projects apart. Component output
+  (`raw/` payloads, job checkpoints, `audit.jsonl`, `kv/`, `kb.json`) goes to
+  `<cwd>/reports/<YYYY-MM-DD>/<component id>/`. The old per-project
+  `--<cwd>--` session folders and `<config>/components-data/` are gone, so a run
+  leaves nothing in the config directory except configuration and trust records.
+  `--session-dir` / `session-dir` still overrides the session location.
+
 - List options that accumulate (`--allow-host`, `--allow-dir`, `--proxy`,
   `--skill`, `--prompt-template`, `--append-system-prompt`) append to the
   configured list; `-t/--tools` and `-xt/--exclude-tools` replace it, while a

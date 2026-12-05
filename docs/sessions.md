@@ -3,14 +3,14 @@
 ## 存储布局
 
 ```
-<session_dir>/--<path>--/<YYYYMMDD>-<HHMMSS>-<session_id>.jsonl
+<session_dir>/<YYYY-MM-DD>_<HH-MM-SS>_<session_id8>.jsonl
 ```
 
-- `<path>`：会话创建时的工作目录，去掉开头分隔符后把 `/`、`\`、`:` 替换为 `-`。例如 `D:\github\app` → `--D--github-app--`。
-- `<YYYYMMDD>-<HHMMSS>`：创建时刻的本机本地时间（文件头的时间戳仍是 UTC ISO 8601，保持 pi 兼容）。
-- `<session_id>`：UUID v4，文件名里取前 8 位十六进制。
-- 默认 `<session_dir>` 为 `<配置目录>/sessions`，可用 `--session-dir` 覆盖。
-- 会话目录生成后不随 `cwd` 变化；同一目录的会话放在一起。
+- `<path>`：会话创建时的工作目录，记录在 header 的 `cwd` 字段；不再用于分目录。
+- `<YYYY-MM-DD>_<HH-MM-SS>`：创建时刻的本机本地时间（文件头的时间戳仍是 UTC ISO 8601，保持 pi 兼容）。
+- `<session_id8>`：UUID v4，文件名里取前 8 位十六进制。
+- 默认 `<session_dir>` 为 `<cwd>/sessions`（工作目录下），可用 `--session-dir` 覆盖；`<cwd>/sessions` 不可写时回退到 `<cwd>/.wind-pi/sessions`。
+- 所有项目的会话平铺在同一个目录里，不再按 `cwd` 分子目录；归属哪个项目看 header 的 `cwd`，列表、`--continue`、`--session <id>` 都按它过滤。
 
 ## 文件格式
 

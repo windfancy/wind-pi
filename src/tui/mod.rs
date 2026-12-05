@@ -72,7 +72,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
     let sessions_dir = config
         .session_dir
         .clone()
-        .unwrap_or_else(SessionManager::default_sessions_dir);
+        .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
     let (ui_tx, mut ui_rx) = unbounded_channel();
 
     let session = session.map(|manager| Arc::new(StdMutex::new(manager)));
@@ -115,7 +115,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         let sessions_dir = config
             .session_dir
             .clone()
-            .unwrap_or_else(SessionManager::default_sessions_dir);
+            .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
         if let Ok(sessions) = SessionManager::list(&sessions_dir, &config.cwd)
             && sessions.len() > 1 {
                 app.open_resume_panel(sessions);
@@ -333,7 +333,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             let sessions_dir = config
                                 .session_dir
                                 .clone()
-                                .unwrap_or_else(SessionManager::default_sessions_dir);
+                                .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
                             match SessionManager::list(&sessions_dir, &config.cwd) {
                                 Ok(sessions) if sessions.is_empty() => {
                                     app.push_notice("no other sessions in this directory");
@@ -361,7 +361,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 let sessions_dir = config
                                     .session_dir
                                     .clone()
-                                    .unwrap_or_else(SessionManager::default_sessions_dir);
+                                    .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
                                 match SessionManager::create(&config.cwd, &sessions_dir, None) {
                                     Ok(manager) => {
                                         let path = manager.path().to_path_buf();
@@ -507,7 +507,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 let sessions_dir = config
                                     .session_dir
                                     .clone()
-                                    .unwrap_or_else(SessionManager::default_sessions_dir);
+                                    .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
                                 let source =
                                     session.lock().expect("session lock").path().to_path_buf();
                                 match SessionManager::fork(&source, &config.cwd, &sessions_dir) {
@@ -562,7 +562,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             let sessions_dir = config
                                 .session_dir
                                 .clone()
-                                .unwrap_or_else(SessionManager::default_sessions_dir);
+                                .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
                             match SessionManager::fork(
                                 std::path::Path::new(&source),
                                 &config.cwd,
@@ -693,7 +693,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                     let sessions_dir = config
                                         .session_dir
                                         .clone()
-                                        .unwrap_or_else(SessionManager::default_sessions_dir);
+                                        .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
                                     match SessionManager::list(&sessions_dir, &config.cwd) {
                                         Ok(sessions) => {
                                             app.refresh_resume(sessions);
@@ -721,7 +721,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                     let sessions_dir = config
                                         .session_dir
                                         .clone()
-                                        .unwrap_or_else(SessionManager::default_sessions_dir);
+                                        .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
                                     match SessionManager::list(&sessions_dir, &config.cwd) {
                                         Ok(sessions) => {
                                             app.refresh_resume(sessions);

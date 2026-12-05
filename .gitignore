@@ -2,3 +2,6 @@
 /dist
 .wind-pi/
 /config.json
+# 运行输出落在工作目录（会话与组件报告），本仓库自己跑起来时不应入库
+/sessions
+/reports
