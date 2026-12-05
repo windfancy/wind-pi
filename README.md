@@ -6,7 +6,7 @@
 
 - **一个循环**：流式输出 + 工具调用，助手消息里的 tool call 与 tool result 严格一一对应。
 - **八个内置工具**（Windows 上另有 `powershell`）：`read` `write` `edit` `grep` `find` `ls` `bash` `ask_question`，同批调用并发执行，同一文件的写入串行化。
-- **四类 provider**：OpenAI 兼容端点、Anthropic Messages、Google Generative AI、Amazon Bedrock Converse，按 base URL 与模型名自动选择。
+- **国内模型开箱可用**：内置 DeepSeek / 阿里云百炼(通义千问) / 智谱 GLM / 月之暗面 Kimi / 火山方舟(豆包) / 腾讯混元 / 百度千帆(文心) / 讯飞星火 / 硅基流动 / MiniMax / 阶跃星辰 共 11 家预设，统一走 OpenAI 兼容接口；协议层仍保留 Anthropic Messages、Google Generative AI、Amazon Bedrock Converse 以便复用。
 - **三种输出模式**：交互 TUI、一次性文本、`json` / `rpc` 供程序调用。
 - **可扩展**：WASM 组件工具（带 Scope 与风险审批）、MCP 服务器、skills / 提示模板 / 主题 / 键位，全部是普通文件。
 
@@ -23,7 +23,17 @@ cargo build --release
 ./target/release/wind-pi
 ```
 
-首次启动会打开设置面板，填模型、接口地址和 API Key，`Enter` 保存后即可对话。配置写到 `~/.wind-pi/config.json`（Windows 为 `C:\Users\<你>\.wind-pi\config.json`）；目录不可写时依次回退到 `%APPDATA%\wind-pi` 和当前目录的 `.wind-pi`。
+首次启动先走一遍配置向导：选服务商（默认 DeepSeek）→ 选模型 → 填 API Key → 填工作目录，写入 **exe 所在目录**的 `config.json`（与程序同级，整个目录拷走就是一份完整安装）；该目录不可写时依次回退到 `~/.wind-pi`、`%APPDATA%\wind-pi` 和当前目录的 `.wind-pi`；`cargo run` / `cargo test` 的构建目录（`target\debug`、`target\release`）不参与，避免配置写进构建产物。之后随时可以改：
+
+```bash
+wind-pi config                     # 看当前服务商 / 模型 / 密钥（掩码） / 工作目录
+wind-pi config list                # 列出内置服务商与模型
+wind-pi config set workdir D:\github\my-project
+wind-pi config set provider qwen   # 别名也可以：kimi / glm / doubao / ernie ...
+wind-pi config setup               # 重走向导
+```
+
+工作目录决定文件工具的相对路径、会话存放位置与项目配置的加载位置；`-C/--cwd` 可临时覆盖。
 
 不想开界面，也可以直接问一句：
 
@@ -37,7 +47,7 @@ wind-pi --tools read,grep,find,ls "审阅这个仓库"   # 只给只读工具
 
 ```bash
 export WIND_PI_API_KEY=sk-...
-export WIND_PI_MODEL=gpt-4o-mini
+export WIND_PI_MODEL=deepseek-chat
 wind-pi
 ```
 
@@ -63,17 +73,26 @@ wind-pi
 
 | 值 | 协议 |
 | --- | --- |
-| `auto`（默认） | 按 base URL 与模型名推断 |
-| `openai` | OpenAI Chat Completions 兼容端点（OpenAI、DeepSeek、Moonshot、vLLM、LM Studio 等） |
-| `anthropic` | Anthropic Messages |
-| `google` | Google Generative AI |
-| `bedrock` | Amazon Bedrock Converse（SigV4） |
+| `auto`（默认） | 按 base URL 与模型名推断，落到 OpenAI 兼容 |
+| `deepseek` | DeepSeek 深度求索（默认预设，`https://api.deepseek.com/v1`） |
+| `dashscope`（别名 `qwen`） | 阿里云百炼 compatible-mode |
+| `zhipu`（别名 `glm`） | 智谱 open.bigmodel.cn v4 |
+| `moonshot`（别名 `kimi`） | 月之暗面 |
+| `volcengine`（别名 `doubao`） | 火山方舟 |
+| `hunyuan` | 腾讯混元 |
+| `qianfan`（别名 `ernie`） | 百度千帆 v2 |
+| `spark` | 讯飞星火 |
+| `siliconflow`（别名 `sf`） | 硅基流动聚合 |
+| `minimax` | MiniMax |
+| `stepfun` | 阶跃星辰 |
+| `openai` | 任意 OpenAI Chat Completions 兼容端点（自建 vLLM / LM Studio 等） |
+| `anthropic` / `google` / `bedrock` | 保留的原生协议实现，按需显式指定 |
 
 统一行为：流式解析用 UTF-8 逐字节解码，跨网络分块时不会切坏中文；429 / 5xx 在开始流之前退避 1 秒重试一次；流空闲 120 秒超时；OpenAI 兼容层在字段不兼容（`max_completion_tokens`、`stream_options`、`reasoning_content`）时自动降级重试；DeepSeek 系端点回传 `reasoning_content` 作为思考内容。
 
 思考等级 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`，OpenAI 侧映射为 `reasoning_effort`，Anthropic 侧映射为 thinking budget。
 
-模型目录由 provider 元数据生成，含上下文窗口、输出上限与单价；`~/.wind-pi/models.json` 可覆盖或新增。`/session` 与状态栏按单价估算 USD 费用。
+模型目录在 `src/providers.rs` 里手写维护：每家预设列出模型 ID、上下文窗口、输出上限与是否推理模型（`wind-pi --list-models` 可查）。国内厂商按 CNY 计价，`ModelInfo` 的单价字段是 USD，所以内置条目不填价格、不估算费用；需要计价的模型可在 `<程序目录>\models.json` 里补 `cost_input` / `cost_output`。
 
 ### 输出模式
 
@@ -110,12 +129,11 @@ wind-pi --session <id>  # 指定会话
 | `Tab` | 应用补全；空闲时展开/收起转写里的工具块 |
 | `Ctrl+P` / `Ctrl+Shift+P` | 在模型间前/后循环（可用 `/scoped-models` 限定范围） |
 | `Shift+Tab` | 循环切换思考等级 |
-| `F4` | 开关鼠标滚轮捕获（当前状态常显在底部左侧） |
 | `Up` / `Down` / `Left` / `Right` / `Home` / `End` | 移动输入光标 |
 
-**关于鼠标**：默认不捕获，终端原生的拖选与复制照常可用，滚轮不动转写。按 `F4` 打开捕获后滚轮可滚动；捕获期间只上报按住按键时的拖拽，不监听悬停移动，所以鼠标在窗口里移动不会让按键排队。此时多数终端仍可用 `Shift`+拖动选中（Windows Terminal、iTerm2、mintty 有效，Windows 传统控制台 conhost 无效，因为捕获会关掉 QuickEdit）。再按一次 `F4` 关闭，拖动选中即恢复。开关状态一直显示在底部左侧（`mouse on  F4` / `mouse off  F4`）。滚动也可以用 `PageUp` / `PageDown`，不依赖鼠标。
+**关于鼠标**：程序不捕获鼠标，终端原生的拖选与复制照常可用，鼠标事件不会被程序拦截。转写滚动用 `PageUp` / `PageDown`（10 行）或 `Ctrl+Up` / `Ctrl+Down`（3 行）。
 
-键位可改：`~/.wind-pi/keybindings.json` 里按动作 id 绑定，`/hotkeys` 显示当前生效的键。
+键位可改：`<程序目录>\keybindings.json` 里按动作 id 绑定，`/hotkeys` 显示当前生效的键。
 
 ### 斜杠命令
 
@@ -139,7 +157,7 @@ wind-pi --session <id>  # 指定会话
 ### 目录与优先级
 
 ```
-~/.wind-pi/            配置目录（WIND_PI_HOME 可改）
+<程序目录>/           exe 所在目录，默认配置目录（WIND_PI_HOME 可改）
   config.json          全局设置
   sessions/            会话
   skills/              技能
@@ -161,41 +179,36 @@ wind-pi --session <id>  # 指定会话
 
 ### settings 字段
 
-| 字段 | 说明 |
-| --- | --- |
-| `model` | 模型 id |
-| `provider` | `auto` / `openai` / `anthropic` / `google` / `bedrock` |
-| `base_url` | 接口地址 |
-| `api_key` | 密钥，仅保存在本地 |
-| `max_tokens` | 输出上限，留空用端点默认 |
-| `temperature` | 采样温度，留空用端点默认 |
-| `thinking` | 思考等级 |
-| `max_turns` | 单次提问最多工具轮数，0 = 不限 |
-| `context_tokens` | 请求 token 预算；留空按模型目录，0 关闭裁剪与压缩 |
-| `compaction` | `enabled` / `reserve_tokens` / `keep_recent_tokens` |
-| `scoped_models` | 限定 `Ctrl+P` 循环的模型集合 |
-| `theme` | `dark` / `light` / `none` 或主题名 |
+命令行上的每个行为参数都能存进 `config.json`，之后不带该参数启动也生效；优先级是
+命令行 > 环境变量 > 项目 settings > 全局 settings > 内置默认。
+
+| 分组 | 字段 | 说明 |
+| --- | --- | --- |
+| 模型 | `model` `provider` `base_url` `api_key` `max_tokens` `temperature` `thinking` `context_tokens` `max_turns` `scoped_models` `compaction` | 与对应命令行参数同名同义 |
+| 工具 | `tools` `exclude_tools` `no_tools` `no_builtin_tools` `components` `no_components` `no_mcp` `skills` `prompt_templates` `no_skills` `no_prompt_templates` `no_themes` `system_prompt` `append_system_prompt` `no_context_files` `shell` | `tools`/`exclude_tools` 被 `-t`/`-xt` 替换，其余列表追加 |
+| 权限 | `allow_hosts` `allow_private` `allow_any` `allow_risk` `allow_dirs` `listen_any` `net_probe` `proxies` `proxy_file` `component_limits` `approve` | `--allow-host` / `--allow-dir` / `--proxy` 追加到配置列表 |
+| 会话 | `workdir` `session_dir` `no_session` `mode` | `workdir` 是 `-C/--cwd` 的默认值 |
+| 界面 | `theme` `font_size` `color` `verbose` | `color: false` 等同 `--no-color` |
+
+完整字段、类型与默认值见 [docs/configuration.md](docs/configuration.md#settingsjson)，或运行 `wind-pi config keys`。
 
 ```json
 {
-  "model": "gpt-4o-mini",
-  "provider": null,
-  "base_url": "https://api.openai.com/v1",
+  "model": "deepseek-chat",
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com/v1",
   "api_key": "sk-...",
-  "max_tokens": null,
-  "temperature": null,
-  "thinking": null,
-  "max_turns": 0,
-  "context_tokens": null,
-  "compaction": {
-    "enabled": true,
-    "reserve_tokens": 16384,
-    "keep_recent_tokens": 20000
-  }
+  "workdir": "D:////github////my-project",
+  "allow_hosts": ["example.com", "*.internal"],
+  "allow_risk": "high",
+  "no_mcp": true,
+  "compaction": { "enabled": true, "reserve_tokens": 16384, "keep_recent_tokens": 20000 }
 }
 ```
 
-面板里 `Tab` / `↑` / `↓` 切换字段，直接输入编辑，`Backspace` 删除，`Enter` 保存，`Esc` 取消。
+`wind-pi config set <参数名> <值>` 改单项并保存，`wind-pi config keys` 看全部键。
+
+设置面板（`/config`）分 5 页（模型 / 工具 / 权限 / 会话 / 界面）：`Tab` / `Shift-Tab` 切页，`↑` / `↓` 选字段，`Enter` 保存，`Esc` 取消。
 
 ### 环境变量
 
@@ -205,13 +218,18 @@ wind-pi --session <id>  # 指定会话
 | `WIND_PI_BASE_URL` / `OPENAI_BASE_URL` | 接口地址 |
 | `WIND_PI_MODEL` | 模型 id |
 | `WIND_PI_PROVIDER` | provider |
+| `WIND_PI_WORKDIR` | 默认工作目录（未给 `-C/--cwd` 时） |
 | `WIND_PI_THINKING` | 思考等级 |
 | `WIND_PI_MAX_TURNS` | 工具轮数上限 |
 | `WIND_PI_CONTEXT_TOKENS` | token 预算，0 关闭 |
 | `WIND_PI_SHELL` | `bash` 工具使用的 shell |
 | `WIND_PI_COMPONENTS` | WASM 组件目录 |
+| `WIND_PI_ALLOW_RISK` | 组件风险上限 |
+| `WIND_PI_ALLOW_HOST` | 允许的目标主机，逗号分隔 |
+| `WIND_PI_ALLOW_DIR` | 文件读取授权根，逗号分隔 |
+| `WIND_PI_MODE` | 输出模式 |
 | `WIND_PI_THEME` / `WIND_PI_FONT_SIZE` | 主题 / Windows 控制台字号 |
-| `WIND_PI_HOME` | 配置目录 |
+| `WIND_PI_HOME` | 配置目录（默认 exe 所在目录） |
 | `NO_COLOR` | 关闭 ANSI 颜色 |
 | `GITHUB_TOKEN` / `GH_TOKEN` | `/share` 的 gist 凭据 |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` | Bedrock 凭据与区域 |
@@ -229,10 +247,10 @@ wind-pi auth logout                   # 清除保存的 key（不影响环境变
 
 ## 会话
 
-会话是 JSONL 文件，首行是 `session` 头，之后每条 entry 带 `id` / `parentId` 组成树，消息、工具结果逐条追加。默认路径：
+会话是 JSONL 文件，首行是 `session` 头，之后每条 entry 带 `id` / `parentId` 组成树，消息、工具结果逐条追加。默认路径（文件名为本机时间 + 会话 id）：
 
 ```
-~/.wind-pi/sessions/--<项目路径>--/<timestamp>_<session-id>.jsonl
+<程序目录>/sessions/--<项目路径>--/20261205-140312-a1b2c3d4.jsonl
 ```
 
 ```bash

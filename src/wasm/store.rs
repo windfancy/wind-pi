@@ -1,6 +1,8 @@
 //! Local information, knowledge lookup, raw storage, and component kv.
 
 use std::net::UdpSocket;
+
+use base64::Engine;
 use std::path::PathBuf;
 
 use serde_json::{json, Map, Value};
@@ -32,9 +34,10 @@ fn sanitize_name(name: &str) -> String {
     }
 }
 
-fn local_ip() -> Option<String> {
+fn local_ip(probe: Option<&str>) -> Option<String> {
+    let probe = probe?;
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
+    socket.connect(probe).ok()?;
     socket.local_addr().ok().map(|addr| addr.ip().to_string())
 }
 
@@ -42,7 +45,7 @@ impl HostState {
     pub fn op_sysinfo(&mut self, value: &Value) -> Result<String, HostError> {
         let what = value.get("what").and_then(Value::as_str).unwrap_or("host");
         if what == "net" {
-            let ip = local_ip().unwrap_or_default();
+            let ip = local_ip(self.scope.net_probe.as_deref()).unwrap_or_default();
             let interfaces = if ip.is_empty() {
                 json!([])
             } else {
@@ -60,7 +63,11 @@ impl HostState {
                 "interfaces": interfaces,
                 "primary_ip": ip,
                 "degraded": true,
-                "note": "only the primary interface is exposed",
+                "note": if self.scope.net_probe.is_some() {
+                    "only the primary interface is exposed"
+                } else {
+                    "no --net-probe configured; interface table unavailable"
+                },
             })
             .to_string());
         }
@@ -132,6 +139,34 @@ impl HostState {
         Ok(json!({
             "path": path.to_string_lossy(),
             "bytes": content.len(),
+            "mime": mime,
+        })
+        .to_string())
+    }
+
+    pub fn op_raw_store_bytes(&mut self, value: &Value) -> Result<String, HostError> {
+        let name = sanitize_name(&required_str(value, "name")?);
+        let content = value
+            .get("content_b64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HostError::Invalid("missing content_b64".into()))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(content)
+            .map_err(|error| HostError::Invalid(format!("bad content_b64: {error}")))?;
+        let mime = value
+            .get("mime")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        let path = self.data_dir.join("raw").join(&name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| HostError::Runtime(format!("create dir failed: {error}")))?;
+        }
+        std::fs::write(&path, &bytes)
+            .map_err(|error| HostError::Runtime(format!("write failed: {error}")))?;
+        Ok(json!({
+            "path": path.to_string_lossy(),
+            "bytes": bytes.len(),
             "mime": mime,
         })
         .to_string())

@@ -1,5 +1,6 @@
 //! Command-line configuration. Persistent agent settings live in `settings`.
 
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 
@@ -16,8 +17,13 @@ Usage:
   wind-pi [options] [prompt]
 
 With a prompt, wind-pi answers once and exits. Without one, it starts the TUI.
-Press /config there to set the model, base URL, and API key; settings are saved
-to ~/.wind-pi/config.json.
+The first start asks for a domestic model vendor, an API key, and a work dir;
+`wind-pi config` shows and changes those settings later.
+
+Every option below can also be saved in the settings file, so it does not have
+to be repeated on the command line. `wind-pi config keys` lists the names and
+current values; `wind-pi config set <option> <value>` writes one. Precedence is
+command line > environment > settings file > built-in default.
 
 Sessions:
   --continue, -c          Continue the most recent session in this directory
@@ -32,7 +38,10 @@ Options:
   -m, --model <id>        Override the configured model
       --base-url <url>    Override the configured OpenAI-compatible base URL
       --api-key <key>     Override the configured API key
-      --provider <name>   auto, openai, anthropic, google, or bedrock (default: auto)
+      --provider <name>   auto, a domestic preset (deepseek, dashscope, zhipu,
+                          moonshot, volcengine, hunyuan, qianfan, spark,
+                          siliconflow, minimax, stepfun), openai, anthropic,
+                          google, or bedrock (default: auto)
       --max-tokens <n>    Override the configured output token limit
       --temperature <t>   Override the configured sampling temperature
       --thinking <level>  off, minimal, low, medium, high, xhigh, or max
@@ -66,11 +75,17 @@ Options:
       --components <dir>  wasm directory (default: ./Component, ./components, then config)
       --no-components     Do not load .wasm components
       --no-mcp            Do not start MCP servers
-      --allow-host <host> Allow host or *.suffix (repeatable; default: loopback)
-      --allow-private     Allow private IPv4 targets
+      --allow-host <host> Allow host, *.suffix, or CIDR (repeatable; default: loopback)
+      --allow-private     Allow private IPv4/IPv6 targets
       --allow-any         Allow any target (testing only)
       --allow-risk <level> Highest component risk: none/low/medium/high/critical (default: medium)
-  -C, --cwd <dir>         Working directory
+      --proxy <url>       HTTP/SOCKS proxy (repeatable; http, https, socks4, socks5)
+      --proxy-file <file> Read proxies from a file, one per line
+      --allow-dir <dir>    Allow generic fs_list/fs_read/wordlist access under this directory (repeatable)
+      --listen-any         Allow generic listener_open to bind non-loopback addresses
+      --net-probe <addr>   Optional host:port used only to discover the primary interface
+      --component-limit <id>:<instances>:<memory_mb>  Generic per-component resource policy
+  -C, --cwd <dir>         Working directory (default: the saved work dir)
       --verbose           Print full tool results in one-shot mode
       --no-color          Disable ANSI colors
   -h, --help              Show this help
@@ -80,16 +95,25 @@ Options:
 Subcommands:
   auth login|logout|check|status
                           Manage the saved API key
+  config [show|path|keys|list|get|set|setup]
+                          Show or change any saved option, the vendor, the key,
+                          and the work dir
 
 Environment (override the config file):
   WIND_PI_API_KEY / OPENAI_API_KEY
   WIND_PI_BASE_URL / OPENAI_BASE_URL
   WIND_PI_MODEL
+  WIND_PI_PROVIDER
+  WIND_PI_WORKDIR         Working directory when -C/--cwd is absent
   WIND_PI_MAX_TURNS
   WIND_PI_CONTEXT_TOKENS   Request token window (0 disables pruning)
+  WIND_PI_ALLOW_RISK      Highest component risk (none/low/medium/high/critical)
+  WIND_PI_ALLOW_HOST      Comma-separated allowed hosts
+  WIND_PI_ALLOW_DIR       Comma-separated read roots
+  WIND_PI_MODE            Output mode (text, json, rpc)
   WIND_PI_SHELL           Shell used by the bash tool
   WIND_PI_COMPONENTS      Directory of windtoolkit .wasm components
-  WIND_PI_HOME            Configuration directory (default: ~/.wind-pi)
+  WIND_PI_HOME            Configuration directory (default: the exe's directory)
   NO_COLOR                Disable ANSI colors
 ";
 
@@ -165,6 +189,9 @@ impl Overrides {
 pub struct Config {
     pub overrides: Overrides,
     pub cwd: PathBuf,
+    /// Whether `-C/--cwd` was given. When it was not, the saved `workdir`
+    /// setting decides the working directory.
+    pub cwd_explicit: bool,
     pub verbose: bool,
     pub color: bool,
     /// When set, answer once and exit instead of starting the TUI.
@@ -198,6 +225,11 @@ pub struct Config {
     pub allow_private: bool,
     pub allow_any: bool,
     pub allow_risk: RiskLevel,
+    pub proxies: Vec<String>,
+    pub read_roots: Vec<PathBuf>,
+    pub listen_any: bool,
+    pub net_probe: Option<String>,
+    pub component_limits: HashMap<String, crate::wasm::ComponentLimit>,
 }
 
 /// How output is produced.
@@ -218,40 +250,128 @@ pub enum SessionChoice {
     None,
 }
 
-/// Parses arguments into an invocation.
+/// Parses arguments into an invocation using built-in defaults.
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation> {
+    parse_with_settings(args, &Settings::default())
+}
+
+/// Parses arguments with `settings` as the default for every option.
+///
+/// Precedence is command line > environment > settings file > built-in default:
+/// the caller loads the file and applies `WIND_PI_*` first, so an option saved
+/// with `wind-pi config set` behaves exactly like the matching flag.
+///
+/// List options that accumulate (`--allow-host`, `--allow-dir`, `--proxy`,
+/// `--skill`, `--prompt-template`, `--append-system-prompt`) append to the
+/// configured list; the tool selectors replace it, because mixing two pattern
+/// sets has no predictable meaning.
+pub fn parse_with_settings<I: IntoIterator<Item = String>>(
+    args: I,
+    settings: &Settings,
+) -> Result<Invocation> {
     let mut overrides = Overrides::default();
     let mut cwd = env::current_dir().context("could not determine the working directory")?;
-    let mut verbose = false;
-    let mut color = env::var_os("NO_COLOR").is_none();
+    let mut cwd_explicit = false;
+    let mut verbose = settings.verbose.unwrap_or(false);
+    let mut color = settings.color.unwrap_or(true) && env::var_os("NO_COLOR").is_none();
     let mut prompt_parts: Vec<String> = Vec::new();
-    let mut session = SessionChoice::New;
+    let mut session = if settings.no_session.unwrap_or(false) {
+        SessionChoice::None
+    } else {
+        SessionChoice::New
+    };
     let mut session_explicit = false;
-    let mut session_dir = None;
+    let mut session_dir = settings.session_dir.clone().map(PathBuf::from);
     let mut session_name = None;
     let mut fork = None;
     let mut print = false;
-    let mut mode = Mode::Text;
-    let mut tool_entries: Vec<String> = Vec::new();
-    let mut no_tools = false;
-    let mut no_builtin_tools = false;
-    let mut components_dir =
-        env::var_os("WIND_PI_COMPONENTS").or_else(|| env::var_os("PI_RUST_COMPONENTS")).map(PathBuf::from);
-    let mut no_components = false;
-    let mut no_mcp = false;
-    let mut system_prompt = None;
-    let mut append_system_prompt = Vec::new();
-    let mut no_context_files = false;
-    let mut skill_paths = Vec::new();
-    let mut template_paths = Vec::new();
-    let mut no_skills = false;
-    let mut no_prompt_templates = false;
-    let mut no_themes = false;
-    let mut approve = None;
-    let mut allow_hosts = Vec::new();
-    let mut allow_private = false;
-    let mut allow_any = false;
-    let mut allow_risk = RiskLevel::Medium;
+    let mut mode = settings
+        .mode
+        .as_deref()
+        .map(parse_mode)
+        .transpose()?
+        .unwrap_or(Mode::Text);
+    let mut cli_tools: Vec<String> = Vec::new();
+    let mut cli_excludes: Vec<String> = Vec::new();
+    let mut no_tools = settings.no_tools.unwrap_or(false);
+    let mut no_builtin_tools = settings.no_builtin_tools.unwrap_or(false);
+    let mut components_dir = settings.components.clone().map(PathBuf::from).or_else(|| {
+        env::var_os("WIND_PI_COMPONENTS")
+            .or_else(|| env::var_os("PI_RUST_COMPONENTS"))
+            .map(PathBuf::from)
+    });
+    let mut no_components = settings.no_components.unwrap_or(false);
+    let mut no_mcp = settings.no_mcp.unwrap_or(false);
+    let mut system_prompt = settings.system_prompt.clone();
+    let mut append_system_prompt = settings.append_system_prompt.clone().unwrap_or_default();
+    let mut no_context_files = settings.no_context_files.unwrap_or(false);
+    let mut skill_paths: Vec<PathBuf> = settings
+        .skills
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let mut template_paths: Vec<PathBuf> = settings
+        .prompt_templates
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let mut no_skills = settings.no_skills.unwrap_or(false);
+    let mut no_prompt_templates = settings.no_prompt_templates.unwrap_or(false);
+    let mut no_themes = settings.no_themes.unwrap_or(false);
+    let mut approve = settings.approve;
+    let mut allow_hosts = settings.allow_hosts.clone().unwrap_or_default();
+    let mut allow_private = settings.allow_private.unwrap_or(false);
+    let mut allow_any = settings.allow_any.unwrap_or(false);
+    let mut allow_risk = match settings.allow_risk.as_deref() {
+        Some(value) => RiskLevel::parse(value).ok_or_else(|| {
+            anyhow::anyhow!("settings allow_risk expects none/low/medium/high/critical")
+        })?,
+        None => RiskLevel::Medium,
+    };
+    let mut proxies = settings.proxies.clone().unwrap_or_default();
+    // A configured proxy file is a convenience, not a requirement: a missing or
+    // unreadable file must not stop startup.
+    if let Some(path) = settings.proxy_file.as_deref() {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines() {
+                let line = line.trim();
+                if !line.is_empty() && !line.starts_with('#') {
+                    proxies.push(line.to_string());
+                }
+            }
+        }
+    }
+    let mut read_roots: Vec<PathBuf> = settings
+        .allow_dirs
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let mut listen_any = settings.listen_any.unwrap_or(false);
+    let mut net_probe = settings.net_probe.clone();
+    let mut component_limits: HashMap<String, crate::wasm::ComponentLimit> = settings
+        .component_limits
+        .as_ref()
+        .map(|limits| {
+            limits
+                .iter()
+                .map(|(id, limit)| {
+                    (
+                        id.clone(),
+                        crate::wasm::ComponentLimit {
+                            instances: limit.instances.unwrap_or(1),
+                            memory_mb: limit.memory_mb.map(|value| value as u64).unwrap_or(512),
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -283,7 +403,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation> {
             "--context-tokens" => {
                 overrides.context_tokens = Some(parse_number(&next_value(&mut args, &arg)?, &arg)?);
             }
-            "-C" | "--cwd" => cwd = PathBuf::from(next_value(&mut args, &arg)?),
+            "-C" | "--cwd" => {
+                cwd = PathBuf::from(next_value(&mut args, &arg)?);
+                cwd_explicit = true;
+            }
             "-c" | "--continue" => {
                 set_session(&mut session, &mut session_explicit, SessionChoice::Continue)?;
             }
@@ -305,21 +428,12 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation> {
             "--name" => session_name = Some(next_value(&mut args, &arg)?),
             "--fork" => fork = Some(next_value(&mut args, &arg)?),
             "-p" | "--print" => print = true,
-            "--mode" => {
-                mode = match next_value(&mut args, &arg)?.as_str() {
-                    "text" => Mode::Text,
-                    "json" => Mode::Json,
-                    "rpc" => Mode::Rpc,
-                    other => bail!("unknown mode: {other}. Use text, json, or rpc."),
-                };
-            }
+            "--mode" => mode = parse_mode(&next_value(&mut args, &arg)?)?,
             "-t" | "--tools" => {
-                tool_entries.extend(parse_list(&next_value(&mut args, &arg)?));
+                cli_tools.extend(parse_list(&next_value(&mut args, &arg)?));
             }
             "-xt" | "--exclude-tools" => {
-                for name in parse_list(&next_value(&mut args, &arg)?) {
-                    tool_entries.push(format!("-{name}"));
-                }
+                cli_excludes.extend(parse_list(&next_value(&mut args, &arg)?));
             }
             "-nt" | "--no-tools" => no_tools = true,
             "-nbt" | "--no-builtin-tools" => no_builtin_tools = true,
@@ -336,6 +450,37 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation> {
                 let value = next_value(&mut args, &arg)?;
                 allow_risk = RiskLevel::parse(&value)
                     .ok_or_else(|| anyhow::anyhow!("--allow-risk expects none/low/medium/high/critical"))?;
+            }
+            "--proxy" => proxies.push(next_value(&mut args, &arg)?),
+            "--proxy-file" => {
+                let path = next_value(&mut args, &arg)?;
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("could not read proxy file {path}"))?;
+                for line in text.lines() {
+                    let line = line.trim();
+                    if !line.is_empty() && !line.starts_with('#') {
+                        proxies.push(line.to_string());
+                    }
+                }
+            }
+            "--allow-dir" => read_roots.push(PathBuf::from(next_value(&mut args, &arg)?)),
+            "--listen-any" => listen_any = true,
+            "--net-probe" => net_probe = Some(next_value(&mut args, &arg)?),
+            "--component-limit" => {
+                let raw = next_value(&mut args, &arg)?;
+                let mut parts = raw.split(':');
+                let id = parts.next().unwrap_or("").trim();
+                let instances = parts.next().unwrap_or("").parse::<usize>().ok();
+                let memory_mb = parts.next().unwrap_or("").parse::<u64>().ok();
+                match (id.is_empty(), instances, memory_mb) {
+                    (false, Some(instances), Some(memory_mb)) => {
+                        component_limits.insert(
+                            id.to_string(),
+                            crate::wasm::ComponentLimit { instances, memory_mb },
+                        );
+                    }
+                    _ => return Err(anyhow::anyhow!("invalid --component-limit: {raw}")),
+                }
             }
             "--verbose" => verbose = true,
             "--no-color" => color = false,
@@ -356,9 +501,26 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation> {
         Some(prompt_parts.join(" "))
     };
 
+    // Command-line tool selectors replace the configured ones; configured
+    // excludes still apply so `-t` cannot re-enable a blocked tool by accident.
+    let mut tool_entries = if cli_tools.is_empty() {
+        settings.tools.clone().unwrap_or_default()
+    } else {
+        cli_tools
+    };
+    let excludes = if cli_excludes.is_empty() {
+        settings.exclude_tools.clone().unwrap_or_default()
+    } else {
+        cli_excludes
+    };
+    for name in excludes {
+        tool_entries.push(format!("-{name}"));
+    }
+
     Ok(Invocation::Run(Box::new(Config {
         overrides,
         cwd,
+        cwd_explicit,
         verbose,
         color,
         prompt,
@@ -387,7 +549,21 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation> {
         allow_private,
         allow_any,
         allow_risk,
+        proxies,
+        read_roots,
+        listen_any,
+        net_probe,
+        component_limits,
     })))
+}
+
+fn parse_mode(value: &str) -> Result<Mode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "text" => Ok(Mode::Text),
+        "json" => Ok(Mode::Json),
+        "rpc" => Ok(Mode::Rpc),
+        other => bail!("unknown mode: {other}. Use text, json, or rpc."),
+    }
 }
 
 fn set_session(
@@ -449,6 +625,41 @@ mod tests {
     }
 
     #[test]
+    fn parses_generic_resource_options() {
+        let invocation = parse(vec![
+            "--component-limit".to_string(),
+            "wt.cve:2:768".to_string(),
+            "--net-probe".to_string(),
+            "1.1.1.1:80".to_string(),
+        ])
+        .unwrap();
+        let Invocation::Run(config) = invocation else {
+            panic!("expected a run invocation");
+        };
+        let limit = config.component_limits.get("wt.cve").unwrap();
+        assert_eq!(limit.instances, 2);
+        assert_eq!(limit.memory_mb, 768);
+        assert_eq!(config.net_probe.as_deref(), Some("1.1.1.1:80"));
+    }
+
+    #[test]
+    fn tracks_an_explicit_working_directory() {
+        let Invocation::Run(config) = parse(vec![
+            "-C".to_string(),
+            ".".to_string(),
+            "hi".to_string(),
+        ])
+        .unwrap() else {
+            panic!("expected a run invocation");
+        };
+        assert!(config.cwd_explicit);
+        let Invocation::Run(config) = parse(vec!["hi".to_string()]).unwrap() else {
+            panic!("expected a run invocation");
+        };
+        assert!(!config.cwd_explicit);
+    }
+
+    #[test]
     fn rejects_unknown_options() {
         let error = parse(vec!["--nope".to_string()]).unwrap_err();
         assert!(error.to_string().contains("unknown option"));
@@ -472,6 +683,91 @@ mod tests {
         assert_eq!(settings.model, "other");
         assert_eq!(settings.max_turns, 7);
         assert_eq!(settings.base_url, Settings::default().base_url);
+    }
+
+    fn run_with(args: &[&str], settings: &Settings) -> Config {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        match parse_with_settings(args, settings).unwrap() {
+            Invocation::Run(config) => *config,
+            other => panic!("expected a run invocation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_supply_defaults_for_every_option() {
+        let settings = Settings {
+            no_mcp: Some(true),
+            allow_risk: Some("high".to_string()),
+            allow_hosts: Some(vec!["example.com".to_string()]),
+            allow_dirs: Some(vec!["D:////db".to_string()]),
+            mode: Some("json".to_string()),
+            session_dir: Some("D:////sessions".to_string()),
+            no_session: Some(true),
+            verbose: Some(true),
+            color: Some(false),
+            system_prompt: Some("be terse".to_string()),
+            components: Some("D:////components".to_string()),
+            tools: Some(vec!["read".to_string()]),
+            ..Settings::default()
+        };
+        let config = run_with(&[], &settings);
+        assert!(config.no_mcp);
+        assert_eq!(config.allow_risk, RiskLevel::High);
+        assert_eq!(config.allow_hosts, vec!["example.com".to_string()]);
+        assert_eq!(config.read_roots, vec![PathBuf::from("D:////db")]);
+        assert_eq!(config.mode, Mode::Json);
+        assert_eq!(config.session_dir, Some(PathBuf::from("D:////sessions")));
+        assert_eq!(config.session, SessionChoice::None);
+        assert!(config.verbose);
+        assert!(!config.color);
+        assert_eq!(config.system_prompt.as_deref(), Some("be terse"));
+        assert_eq!(config.components_dir, Some(PathBuf::from("D:////components")));
+    }
+
+    #[test]
+    fn command_line_overrides_scalars_and_appends_lists() {
+        let settings = Settings {
+            allow_hosts: Some(vec!["a.example".to_string()]),
+            allow_risk: Some("low".to_string()),
+            ..Settings::default()
+        };
+        let config = run_with(&["--allow-host", "b.example", "--allow-risk", "high"], &settings);
+        assert_eq!(
+            config.allow_hosts,
+            vec!["a.example".to_string(), "b.example".to_string()]
+        );
+        assert_eq!(config.allow_risk, RiskLevel::High);
+    }
+
+    #[test]
+    fn tool_selectors_replace_the_configured_list() {
+        let settings = Settings {
+            tools: Some(vec!["read".to_string(), "grep".to_string()]),
+            exclude_tools: Some(vec!["bash".to_string()]),
+            ..Settings::default()
+        };
+        let config = run_with(&["-t", "find"], &settings);
+        // `-t` replaces the configured set; a configured exclusion still holds.
+        assert_eq!(
+            config.tools,
+            ToolSelection::classify(vec!["find".to_string(), "-bash".to_string()])
+        );
+    }
+
+    #[test]
+    fn invalid_settings_values_are_reported() {
+        let settings = Settings {
+            allow_risk: Some("extreme".to_string()),
+            ..Settings::default()
+        };
+        let error = parse_with_settings(Vec::<String>::new(), &settings).unwrap_err();
+        assert!(error.to_string().contains("allow_risk"));
+        let settings = Settings {
+            mode: Some("xml".to_string()),
+            ..Settings::default()
+        };
+        let error = parse_with_settings(Vec::<String>::new(), &settings).unwrap_err();
+        assert!(error.to_string().contains("unknown mode"));
     }
 }
 

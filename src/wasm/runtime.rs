@@ -17,6 +17,7 @@ use crate::wasm::bindings::wt::Plugin;
 use crate::wasm::bindings::wt::windtoolkit::wt::types::{
     DetailBody, ToolError, ToolRequest,
 };
+use crate::wasm::shared::SharedHost;
 use crate::wasm::state::HostState;
 use crate::wasm::tool::{WasmTool, provider_name};
 
@@ -68,6 +69,7 @@ pub struct WasmComponent {
     component_id: String,
     data_dir: PathBuf,
     scope: Scope,
+    shared: Arc<SharedHost>,
     capabilities: HashSet<String>,
     tool_capabilities: HashMap<String, HashSet<String>>,
     pub manifest_id: String,
@@ -105,6 +107,7 @@ impl WasmComponent {
             .and_then(|stem| stem.to_str())
             .unwrap_or("component");
         let probe_dir = data_dir_base.join(sanitize_id(probe_id));
+        let shared = Arc::new(SharedHost::from_scope(scope));
         let probe = build_inner(
             engine,
             &component,
@@ -112,6 +115,7 @@ impl WasmComponent {
             probe_id,
             &probe_dir,
             scope,
+            shared.clone(),
             HashSet::new(),
             HashMap::new(),
         )?;
@@ -139,6 +143,7 @@ impl WasmComponent {
             &manifest.id,
             &data_dir,
             scope,
+            shared.clone(),
             capabilities.clone(),
             HashMap::new(),
         )?;
@@ -164,6 +169,7 @@ impl WasmComponent {
             &manifest.id,
             &data_dir,
             scope,
+            shared.clone(),
             capabilities.clone(),
             tool_capabilities.clone(),
         )?;
@@ -181,10 +187,11 @@ impl WasmComponent {
                 store,
                 instance,
                 poisoned,
-            }, pool_size(&manifest.id, &capabilities)),
+            }, pool_size(&manifest.id, &capabilities, &scope)),
             component_id: manifest.id.clone(),
             data_dir,
             scope: scope.clone(),
+            shared,
             capabilities,
             tool_capabilities,
             manifest_id: manifest.id,
@@ -247,6 +254,7 @@ impl WasmComponent {
             &self.component_id,
             &self.data_dir,
             &self.scope,
+            self.shared.clone(),
             self.capabilities.clone(),
             self.tool_capabilities.clone(),
         )
@@ -297,9 +305,11 @@ impl WasmComponent {
     }
 }
 
-fn pool_size(component_id: &str, capabilities: &HashSet<String>) -> usize {
-    if component_id == "wt.cve"
-        || capabilities.contains("session")
+fn pool_size(component_id: &str, capabilities: &HashSet<String>, scope: &Scope) -> usize {
+    if let Some(limit) = scope.component_limits.get(component_id) {
+        return limit.instances.max(1);
+    }
+    if capabilities.contains("session")
         || capabilities.contains("store")
         || capabilities.contains("kv")
     {
@@ -318,6 +328,7 @@ fn build_inner(
     component_id: &str,
     data_dir: &Path,
     scope: &Scope,
+    shared: Arc<SharedHost>,
     capabilities: HashSet<String>,
     tool_capabilities: HashMap<String, HashSet<String>>,
 ) -> Result<Inner> {
@@ -327,6 +338,7 @@ fn build_inner(
         scope.clone(),
         capabilities,
         tool_capabilities,
+        shared,
     );
     let mut store = Store::new(engine, state);
     store.limiter(|state| &mut state.limits);

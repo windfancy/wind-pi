@@ -3,11 +3,15 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use serde_json::{json, Map, Value};
 
+use crate::wasm::Scope;
 use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
+use crate::wasm::proxy::ProxyConfig;
 use crate::wasm::state::HostState;
 
 #[derive(Debug, Clone, Default)]
@@ -17,7 +21,7 @@ pub struct Session {
 }
 
 #[derive(Debug, Clone, Default)]
-struct HttpReq {
+pub(crate) struct HttpReq {
     method: String,
     url: String,
     headers: Vec<(String, String)>,
@@ -25,9 +29,11 @@ struct HttpReq {
     timeout_ms: u64,
     follow: bool,
     max_bytes: Option<u64>,
+    binary: bool,
+    tls_identity: Option<String>,
 }
 
-fn parse_req(value: &Value) -> Result<HttpReq, HostError> {
+pub(crate) fn parse_req(value: &Value) -> Result<HttpReq, HostError> {
     let url = value
         .get("url")
         .and_then(Value::as_str)
@@ -56,29 +62,69 @@ fn parse_req(value: &Value) -> Result<HttpReq, HostError> {
             .clamp(1_000, 300_000),
         follow: value.get("follow").and_then(Value::as_bool).unwrap_or(true),
         max_bytes: value.get("max_bytes").and_then(Value::as_u64),
+        binary: value.get("binary").and_then(Value::as_bool).unwrap_or(false),
+        tls_identity: value
+            .get("tls_identity")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
-struct RawResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: String,
-    final_url: String,
-    elapsed_ms: u64,
-    redirects: u32,
-    truncated: bool,
+pub(crate) struct RawResponse {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: String,
+    pub(crate) body_bytes: Vec<u8>,
+    pub(crate) final_url: String,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) redirects: u32,
+    pub(crate) truncated: bool,
 }
 
-impl HostState {
-    fn send_once(&self, req: &HttpReq, cookie: Option<&str>) -> Result<RawResponse, HostError> {
-        self.check_url(&req.url)?;
-        let client = Client::builder()
+fn parse_url(scope: &Scope, value: &str) -> Result<url::Url, HostError> {
+    let parsed =
+        url::Url::parse(value).map_err(|error| HostError::Invalid(format!("invalid URL: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(HostError::Invalid("only http/https URLs are allowed".into()));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| HostError::Invalid("URL has no host".into()))?;
+    if !scope.allows(host) {
+        return Err(HostError::Denied(format!(
+            "target {host} is not in the authorized scope; use --allow-host or --allow-any"
+        )));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn send_request(
+    scope: &Scope,
+    proxy: Option<&ProxyConfig>,
+    req: &HttpReq,
+    cookie: Option<&str>,
+    identity_pem: Option<(&[u8], &[u8])>,
+) -> Result<RawResponse, HostError> {
+        parse_url(scope, &req.url)?;
+        let mut builder = Client::builder()
             .timeout(Duration::from_millis(req.timeout_ms))
             .redirect(if req.follow {
                 Policy::limited(10)
             } else {
                 Policy::none()
-            })
+            });
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy.reqwest_url())
+                    .map_err(|error| HostError::Runtime(format!("HTTP proxy: {error}")))?,
+            );
+        }
+        if let Some(pem) = identity_pem {
+            let identity = reqwest::Identity::from_pkcs8_pem(pem.0, pem.1)
+                .map_err(|error| HostError::Runtime(format!("TLS identity: {error}")))?;
+            builder = builder.identity(identity);
+        }
+        let client = builder
             .build()
             .map_err(|error| HostError::Runtime(format!("HTTP client: {error}")))?;
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
@@ -109,14 +155,17 @@ impl HostState {
                 )
             })
             .collect();
-        let mut body = response
-            .text()
-            .map_err(|error| HostError::Network(format!("read body failed: {error}")))?;
-        let truncated = truncate_chars(&mut body, req.max_bytes);
+        let mut body_bytes = response
+            .bytes()
+            .map_err(|error| HostError::Network(format!("read body failed: {error}")))?
+            .to_vec();
+        let truncated = truncate_bytes(&mut body_bytes, req.max_bytes);
+        let body = String::from_utf8_lossy(&body_bytes).to_string();
         Ok(RawResponse {
             status,
             headers,
             body,
+            body_bytes,
             final_url,
             elapsed_ms: started.elapsed().as_millis() as u64,
             redirects: 0,
@@ -124,10 +173,21 @@ impl HostState {
         })
     }
 
+impl HostState {
     pub fn op_http(&mut self, value: &Value) -> Result<String, HostError> {
         let req = parse_req(value)?;
-        let response = self.send_once(&req, None)?;
-        Ok(response_json(&response))
+        let identity = req
+            .tls_identity
+            .as_deref()
+            .and_then(|name| self.tls_identity(name));
+        let response = send_request(
+            &self.scope,
+            self.shared.proxy(),
+            &req,
+            None,
+            identity.as_ref().map(|id| (id.cert.as_slice(), id.key.as_slice())),
+        )?;
+        Ok(response_json(&response, req.binary))
     }
 
     pub fn op_http_batch(&mut self, value: &Value) -> Result<String, HostError> {
@@ -137,13 +197,25 @@ impl HostState {
             .ok_or_else(|| HostError::Invalid("missing requests".into()))?;
         let mut results = Vec::new();
         for item in requests {
-            match parse_req(item).and_then(|req| self.send_once(&req, None)) {
+            match parse_req(item).and_then(|req| {
+                let identity = req
+                    .tls_identity
+                    .as_deref()
+                    .and_then(|name| self.tls_identity(name));
+                send_request(
+                    &self.scope,
+                    self.shared.proxy(),
+                    &req,
+                    None,
+                    identity.as_ref().map(|id| (id.cert.as_slice(), id.key.as_slice())),
+                )
+            }) {
                 Ok(response) => results.push(json!({
                     "ok": true,
                     "status": response.status,
                     "headers": headers_object(&response.headers),
                     "body": response.body,
-                    "bytes": response.body.len(),
+                    "bytes": response.body_bytes.len(),
                     "final_url": response.final_url,
                     "elapsed_ms": response.elapsed_ms,
                     "redirects": response.redirects,
@@ -177,7 +249,7 @@ impl HostState {
         let mut req = parse_req(value)?;
         req.follow = false;
         let response = self.session_follow(&session, &req)?;
-        Ok(response_json(&response))
+        Ok(response_json(&response, req.binary))
     }
 
     pub fn op_session_form(&mut self, value: &Value) -> Result<String, HostError> {
@@ -207,9 +279,11 @@ impl HostState {
             timeout_ms: 20_000,
             follow: false,
             max_bytes: None,
+            binary: false,
+            tls_identity: None,
         };
         let response = self.session_follow(&session, &req)?;
-        Ok(response_json(&response))
+        Ok(response_json(&response, false))
     }
 
     pub fn op_session_cookies(&mut self, value: &Value) -> Result<String, HostError> {
@@ -262,7 +336,14 @@ impl HostState {
                 .get(name)
                 .map(cookie_header)
                 .unwrap_or_default();
-            let response = self.send_once(&current, Some(&cookie))?;
+            let response =
+                send_request(
+                    &self.scope,
+                    self.shared.proxy(),
+                    &current,
+                    Some(&cookie),
+                    None,
+                )?;
             if let Some(session) = self.sessions.get_mut(name) {
                 for (header, value) in &response.headers {
                     if header.eq_ignore_ascii_case("set-cookie")
@@ -333,32 +414,57 @@ fn headers_object(headers: &[(String, String)]) -> Value {
     Value::Object(map)
 }
 
-fn response_json(response: &RawResponse) -> String {
-    json!({
+fn response_json(response: &RawResponse, include_b64: bool) -> String {
+    let mut value = json!({
         "status": response.status,
         "headers": headers_object(&response.headers),
         "body": &response.body,
-        "bytes": response.body.len(),
+        "bytes": response.body_bytes.len(),
         "final_url": &response.final_url,
         "elapsed_ms": response.elapsed_ms,
         "redirects": response.redirects,
         "truncated": response.truncated,
-    })
-    .to_string()
+    });
+    if include_b64 {
+        value["body_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(&response.body_bytes));
+    }
+    value.to_string()
 }
 
-fn truncate_chars(text: &mut String, max: Option<u64>) -> bool {
+/// One HTTP request for the host-side job runner.
+pub fn run_request(
+    scope: &Scope,
+    proxy: Option<&ProxyConfig>,
+    value: &Value,
+    identity_pem: Option<(&[u8], &[u8])>,
+) -> Result<Value, String> {
+    let req = parse_req(value).map_err(|error| err_text(&error))?;
+    let response = send_request(scope, proxy, &req, None, identity_pem)
+        .map_err(|error| err_text(&error))?;
+    let mut value = json!({
+        "status": response.status,
+        "headers": headers_object(&response.headers),
+        "body": response.body,
+        "bytes": response.body_bytes.len(),
+        "final_url": response.final_url,
+        "elapsed_ms": response.elapsed_ms,
+        "redirects": response.redirects,
+        "truncated": response.truncated,
+    });
+    if req.binary {
+        value["body_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(&response.body_bytes));
+    }
+    Ok(value)
+}
+
+fn truncate_bytes(bytes: &mut Vec<u8>, max: Option<u64>) -> bool {
     let Some(max) = max else {
         return false;
     };
-    if (text.len() as u64) <= max {
+    if (bytes.len() as u64) <= max {
         return false;
     }
-    let mut end = max as usize;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
+    bytes.truncate(max as usize);
     true
 }
 
@@ -369,5 +475,38 @@ pub fn err_text(error: &HostError) -> String {
         HostError::Network(message) => format!("network: {message}"),
         HostError::Timeout => "timeout".to_string(),
         HostError::Runtime(message) => format!("runtime: {message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wasm::proxy::ProxyConfig;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn http_request_uses_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let read = stream.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]);
+            assert!(request.starts_with("GET http://127.0.0.1:1/ HTTP/1.1"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nproxied")
+                .unwrap();
+        });
+        let proxy = ProxyConfig::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let value = run_request(
+            &Scope::default(),
+            Some(&proxy),
+            &json!({ "url": "http://127.0.0.1:1/" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(value["body"], "proxied");
     }
 }

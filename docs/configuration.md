@@ -5,15 +5,16 @@
 解析顺序（`Settings::default_path`）：
 
 1. `WIND_PI_HOME`（直接作为目录，配置为 `<dir>/config.json`）
-2. `~/.wind-pi`
-3. `%APPDATA%\wind-pi`（Windows）
-4. 当前目录的 `.wind-pi`
-5. 旧版目录 `~/.pi-rust`、`%APPDATA%\pi-rust`、`.pi-rust`（改名前的兼容回退，仅在新目录不可写时使用）
+2. **exe 所在目录**：发布布局，`config.json`、`skills/`、`prompt-templates/`、`components/`、`sessions/` 全部与程序同级，整个目录拷走就是一份完整安装。`cargo run` / `cargo test` 的构建目录（`target\debug`、`target\release`、`target\debug\deps`）不参与，否则配置会被写进构建产物、`cargo clean` 后静默丢配置
+3. `~/.wind-pi`
+4. `%APPDATA%\wind-pi`（Windows）
+5. 当前目录的 `.wind-pi`
+6. 旧版目录 `~/.pi-rust`、`%APPDATA%\pi-rust`、`.pi-rust`（改名前的兼容回退，仅在新目录不可写时使用）
 
 启动时探测第一个可创建的候选目录。模型目录、会话、配置都从这里派生：
 
 ```
-<config_dir>/
+<config_dir>/      # 默认是 exe 所在目录
   config.json      # 全局 settings
   models.json      # 可选：模型元数据覆盖
   sessions/        # 会话 JSONL（--session-dir 可覆盖）
@@ -23,49 +24,124 @@
 
 ## settings.json
 
+命令行上的**每一个**行为参数都能存到 `config.json`，不必每次重复敲。保存后优先级仍然是
+命令行 > 环境变量 > 项目 settings > 全局 settings > 内置默认，所以临时改一项加个 flag 即可。
+
+精简示例（只写要改的，其余留空）：
+
 ```json
 {
-  "provider": null,
-  "theme": null,
-  "model": "gpt-4o-mini",
-  "base_url": "https://api.openai.com/v1",
+  "provider": "deepseek",
+  "model": "deepseek-chat",
+  "base_url": "https://api.deepseek.com/v1",
   "api_key": "sk-...",
-  "max_tokens": null,
-  "temperature": null,
-  "thinking": null,
-  "font_size": null,
-  "scoped_models": null,
-  "max_turns": 0,
-  "context_tokens": null,
-  "compaction": {
-    "enabled": true,
-    "reserve_tokens": 16384,
-    "keep_recent_tokens": 20000
-  }
+  "workdir": "D:////github////my-project",
+  "allow_hosts": ["example.com", "*.internal"],
+  "allow_dirs": ["D:////wind_app////wind-pi////db"],
+  "allow_risk": "high",
+  "tools": ["read", "grep", "find", "ls"],
+  "no_mcp": true,
+  "compaction": { "reserve_tokens": 32000 }
 }
 ```
 
-| 字段 | 类型 | 默认 | 说明 |
+`settings.json` 用 `#[serde(default)]`，缺省字段使用默认值；`null` 与省略等价。
+
+### 模型与上下文
+
+| 字段 | 类型 | 默认 | 对应参数 |
 | --- | --- | --- | --- |
-| `provider` | string/null | null（auto） | `auto`/`openai`/`anthropic`/`google`/`bedrock` |
-| `theme` | string/null | null（dark） | TUI 主题：`dark`/`light`/`none` |
-| `model` | string | `gpt-4o-mini` | 模型 ID |
-| `base_url` | string | `https://api.openai.com/v1` | 端点；Bedrock 可给 `https://bedrock-runtime.<region>.amazonaws.com` |
-| `api_key` | string | 空 | API key；保存到文件，Unix 下权限 0600 |
-| `max_tokens` | number/null | null | 输出上限；Anthropic 默认 4096 |
-| `temperature` | number/null | null | 采样温度 |
-| `thinking` | string/null | null | thinking level；`null` 表示不发送 |
-| `font_size` | number/null | null | 经典 Windows 控制台字体高度（px）；Windows Terminal 由终端管理 |
-| `scoped_models` | array/null | null | Ctrl+P 模型循环范围；null 表示全部 |
-| `max_turns` | number | 0 | 单个 prompt 的最大工具轮数；0 = 不限制 |
-| `context_tokens` | number/null | null | 请求 token 窗口；`0` 关闭裁剪与压缩；`null` 用模型目录窗口，目录里没有该模型时同样关闭裁剪与压缩 |
-| `compaction.enabled` | bool | true | 自动压缩开关 |
-| `compaction.reserve_tokens` | number | 16384 | 触发压缩时预留的 token |
-| `compaction.keep_recent_tokens` | number | 20000 | 压缩后保留的最近消息 token |
+| `provider` | string | null（auto） | `--provider` |
+| `model` | string | `deepseek-chat` | `-m/--model` |
+| `base_url` | string | `https://api.deepseek.com/v1` | `--base-url` |
+| `api_key` | string | 空 | `--api-key` |
+| `max_tokens` | number | null（端点默认） | `--max-tokens` |
+| `temperature` | number | null（端点默认） | `--temperature` |
+| `thinking` | `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` | null（不发送） | `--thinking` |
+| `context_tokens` | number | null（用模型窗口） | `--context-tokens` |
+| `max_turns` | number | 0（不限） | `--max-turns` |
+| `scoped_models` | string[] | null（全部） | `--models` |
+| `compaction.enabled` | bool | true | — |
+| `compaction.reserve_tokens` | number | 16384 | — |
+| `compaction.keep_recent_tokens` | number | 20000 | — |
 
-`settings.json` 用 `#[serde(default)]`，缺省字段使用默认值。
+### 工具与扩展
 
-WASM 组件目录不放在 `settings.json` 里：用 CLI `--components`、`--no-components` 或环境变量 `WIND_PI_COMPONENTS`。目标授权与风险 gate 也在 CLI：`--allow-host`、`--allow-private`、`--allow-any`、`--allow-risk`。
+| 字段 | 类型 | 默认 | 对应参数 |
+| --- | --- | --- | --- |
+| `tools` | string[] | null（默认集） | `-t/--tools`（**替换**） |
+| `exclude_tools` | string[] | null | `-xt/--exclude-tools`（**替换**） |
+| `no_tools` | bool | false | `-nt/--no-tools` |
+| `no_builtin_tools` | bool | false | `-nbt/--no-builtin-tools` |
+| `components` | path | null（自动探测） | `--components` |
+| `no_components` | bool | false | `--no-components` |
+| `no_mcp` | bool | false | `--no-mcp` |
+| `skills` | path[] | null | `--skill`（**追加**） |
+| `prompt_templates` | path[] | null | `--prompt-template`（**追加**） |
+| `no_skills` | bool | false | `--no-skills` |
+| `no_prompt_templates` | bool | false | `--no-prompt-templates` |
+| `no_themes` | bool | false | `--no-themes` |
+| `system_prompt` | string | null | `--system-prompt` |
+| `append_system_prompt` | string[] | null | `--append-system-prompt`（**追加**） |
+| `no_context_files` | bool | false | `-nc/--no-context-files` |
+| `shell` | string | null（`WIND_PI_SHELL`） | — |
+
+### 权限与范围
+
+| 字段 | 类型 | 默认 | 对应参数 |
+| --- | --- | --- | --- |
+| `allow_hosts` | string[] | 仅 loopback | `--allow-host`（**追加**） |
+| `allow_private` | bool | false | `--allow-private` |
+| `allow_any` | bool | false | `--allow-any` |
+| `allow_risk` | `none`/`low`/`medium`/`high`/`critical` | `medium` | `--allow-risk` |
+| `allow_dirs` | path[] | 无 | `--allow-dir`（**追加**） |
+| `listen_any` | bool | false | `--listen-any` |
+| `net_probe` | `host:port` | null | `--net-probe` |
+| `proxies` | string[] | null | `--proxy`（**追加**） |
+| `proxy_file` | path | null | `--proxy-file` |
+| `component_limits` | object | null | `--component-limit` |
+| `approve` | bool | null（询问） | `--approve` / `--no-approve` |
+
+`component_limits` 在文件里是对象，在命令行与面板里用 `id:instances:memory_mb` 的逗号列表：
+
+```json
+{ "component_limits": { "wt.sqlmap": { "instances": 2, "memory_mb": 256 } } }
+```
+
+```bash
+wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
+```
+
+省略的数字表示沿用宿主默认（`instances` 1、`memory_mb` 512）。
+
+### 会话与输出
+
+| 字段 | 类型 | 默认 | 对应参数 |
+| --- | --- | --- | --- |
+| `workdir` | path | null（启动目录） | `-C/--cwd` 的默认值 |
+| `session_dir` | path | null（`<config>/sessions`） | `--session-dir` |
+| `no_session` | bool | false | `--no-session` |
+| `mode` | `text`/`json`/`rpc` | `text` | `--mode` |
+
+### 界面
+
+| 字段 | 类型 | 默认 | 对应参数 |
+| --- | --- | --- | --- |
+| `theme` | `dark`/`light`/`none`/主题名 | null（dark） | `--theme` |
+| `font_size` | number | null | `--font-size` |
+| `color` | bool | true | `--no-color`（设 false） |
+| `verbose` | bool | false | `--verbose` |
+
+### 不进 settings 的参数
+
+`--help`、`--version`、prompt 正文、`-p/--print`、`-c/--continue`、`--resume`、`--session`、`--fork`、`--name`、`--list-models`
+描述的是"这一次运行做什么"，不是持久配置，因此只存在于命令行。
+
+### 列表合并规则
+
+可叠加的列表（`allow_hosts`、`allow_dirs`、`proxies`、`skills`、`prompt_templates`、`append_system_prompt`）
+命令行值**追加**在配置之后；工具选择器（`tools`、`exclude_tools`）命令行**替换**配置，因为两套模式混在一起没有可预测的语义。
+配置里的 `exclude_tools` 始终生效，`-t` 不能意外把被排除的工具加回来。
 
 ## 项目 settings
 
@@ -79,11 +155,15 @@ WASM 组件目录不放在 `settings.json` 里：用 CLI `--components`、`--no-
 }
 ```
 
+项目 settings 只在该目录**已被信任**时加载（`--approve` 或 `/trust` 记录），与项目里的其他资源一致；环境变量标签 `WIND_PI_*` 同样优先于文件。
+
 ## 优先级
 
 ```
 内置默认 < 全局 config.json < 项目 .wind-pi/settings.json < 环境变量 < 命令行参数
 ```
+
+工作目录单独一条链：`-C/--cwd` > `WIND_PI_WORKDIR` > `config.json.workdir` > 启动目录。生效时会切换进程目录，让工具相对路径与项目配置发现一致。
 
 环境变量见 [cli.md](cli.md#环境变量)。
 
@@ -109,26 +189,48 @@ WASM 组件目录不放在 `settings.json` 里：用 CLI `--components`、`--no-
 - TUI `/models` 列出已知模型与窗口。
 - `provider` 字段仅供展示（provider 选择仍由 `provider`/base URL/模型名决定）。
 
-内置模型：gpt-4o-mini、gpt-4o、gpt-4.1、gpt-4.1-mini、o3、o4-mini、deepseek-chat、deepseek-reasoner、claude-sonnet-4-5、claude-opus-4-1、gemini-2.5-pro、gemini-2.5-flash。
+内置模型：来自 `src/providers.rs` 的 11 家国内预设，共 30 余个模型——DeepSeek（`deepseek-chat`/`deepseek-reasoner`）、百炼（`qwen-max`/`plus`/`turbo`/`long`）、智谱（`glm-4.6`/`glm-4.5`/`glm-4-plus`/`glm-4-flash`）、月之暗面（`kimi-k2-0905-preview`/`moonshot-v1-*`）、火山方舟（`doubao-*`）、混元、千帆（`ernie-*`）、星火、硅基流动、MiniMax、阶跃星辰。`wind-pi --list-models` 可查完整列表。
+
+单价字段是 USD，国内厂商按 CNY 计价，内置条目不填价格（`cost_*` 为 0，UI 不估算费用）；需要计价时在 `models.json` 里覆盖对应模型的 `cost_input` / `cost_output`。
+
+## 首次配置与 `wind-pi config`
+
+首次启动（缺少 API Key 或工作目录）时，交互终端会先走一遍向导：选服务商 → 选模型 → 填 Key（回车可读该厂商的环境变量）→ 填工作目录 → 保存。非交互场景（`--mode json|rpc`、管道、脚本）不会弹向导，只打印提示。
+
+```bash
+wind-pi config                     # 按组显示已设置的值 + 配置/会话路径
+wind-pi config path                # 配置文件路径
+wind-pi config keys [group]        # 列出全部键：类型 / 当前值 / 默认值
+wind-pi config list                # 11 家预设及其模型、端点、Key 环境变量
+wind-pi config get <key>           # 取单个设置
+wind-pi config set <key> <value>   # 改单个设置并保存
+wind-pi config setup               # 重走向导
+```
+
+- 键名与命令行参数一致（`allow-risk`、`no-mcp`、`session-dir`…）；列表型用逗号分隔，`allow_hosts` 这类复数键也接受单数写法（`allow-host`、`proxy`、`skill`、`prompt-template`）。
+- 空值表示清除并回到默认：`wind-pi config set allow-any ""`；数字型键也接受 `none`。
+- `provider` 接受预设 id 或别名（`qwen`/`kimi`/`glm`/`doubao`/`ernie`/`sf`…），切换后端点跟着换；当前模型不在新厂商名下时自动换成该厂商的第一个模型。
+- `workdir` 必须是已存在的目录，否则拒绝写入；`model`、`base-url` 不接受空值。
+- `config set` 只写全局 `config.json`；项目级配置请编辑 `<cwd>/.wind-pi/settings.json`。
+
+分组名：`model`、`tools`、`scope`、`session`、`interface`，例如 `wind-pi config keys scope`。
 
 ## TUI 设置面板
 
-`/config` 或首次启动自动打开，可编辑：
+`/config` 打开，共 5 页，与 `settings.json` 的分组一一对应：
 
-| 字段 | 说明 |
+| 页 | 内容 |
 | --- | --- |
-| Model | 模型 ID |
-| Base URL | 端点 |
-| API Key | 密钥（非当前字段时掩码显示） |
-| Max tokens / Temperature | 留空用端点默认 |
-| Max turns | 0 表示不限制 |
-| Context tokens | 留空用模型目录窗口（未收录的模型不裁剪）；0 关闭 |
+| Model | 模型、厂商、端点、Key、token/温度、思考等级、上下文、轮数、压缩参数、场景模型 |
+| Tools & extensions | 工具选择、组件目录、MCP、技能/模板开关、系统提示、shell |
+| Scope & permission | 允许主机/目录、私有网段、allow-any、风险上限、代理、监听、组件限额、项目信任 |
+| Session & output | 工作目录、会话目录、不落盘、输出模式 |
+| Interface | 主题、字号、颜色、verbose |
 
-资源与信任相关的文件和目录见 [resources.md](resources.md) 与 [mcp.md](mcp.md)。
-| Thinking | 空或 `off` 不发送 |
-| Font size (px) | 经典 Windows 控制台字体高度；Windows Terminal 会提示由终端管理 |
+键位：`Tab` / `Shift-Tab` 切页，`↑` / `↓` 选字段，`Enter` 保存，`Esc` 取消。空字段以灰色显示期望取值（`true / false`、`comma-separated` 等）。
 
-`Tab`/`↑`/`↓` 切换，`Enter` 保存并写入配置，`Esc` 取消。`/model <id>` 与 `/thinking <level>` 可直接修改并保存。
+保存只重写面板可见的字段：`proxies`、`component_limits` 这类只能在 `config set` 里改的项保持原值。
+面板与 `config set` 共用同一张字段表（`src/settings/spec.rs`），不存在两处口径不一致。
 
 ## 密钥存储
 
@@ -139,4 +241,4 @@ WASM 组件目录不放在 `settings.json` 里：用 CLI `--components`、`--no-
 
 ## 配置目录不可写时
 
-`WIND_PI_HOME` 指向的目录若不可写，程序会在启动探测阶段回退到 `%APPDATA%\wind-pi` 或当前目录 `.wind-pi`；`auth`/保存设置时错误会提示可写目录。Git Bash 中设置 `WIND_PI_HOME=/tmp/...` 会被 Rust 当作当前盘的 `\tmp`，请使用 Windows 绝对路径。
+目录按上面的顺序探测，第一个可创建、可写入的胜出：exe 目录在 `C://Program Files` 之类位置不可写时，会回退到 `~/.wind-pi`、`%APPDATA%\wind-pi` 或当前目录 `.wind-pi`；`auth`/保存设置时错误会提示可写目录。Git Bash 中设置 `WIND_PI_HOME=/tmp/...` 会被 Rust 当作当前盘的 `\tmp`，请使用 Windows 绝对路径。

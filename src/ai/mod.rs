@@ -66,6 +66,10 @@ impl AnyProvider {
             "google" | "google-generative-ai" => Kind::Google,
             "bedrock" | "bedrock-converse-stream" => Kind::Bedrock,
             "openai" | "openai-completions" | "openai-compatible" => Kind::OpenAi,
+            // Every domestic preset (DeepSeek, DashScope, GLM, Moonshot, Ark,
+            // Hunyuan, Qianfan, Spark, SiliconFlow, MiniMax, StepFun) speaks the
+            // OpenAI-compatible chat API, so the vendor id only picks metadata.
+            name if crate::providers::find(name).is_some() => Kind::OpenAi,
             _ => {
                 let base = base_url.to_ascii_lowercase();
                 let model = model.to_ascii_lowercase();

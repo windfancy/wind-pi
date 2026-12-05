@@ -4,7 +4,6 @@
 //! list what is known. Unknown model IDs fall back to defaults.
 
 use std::collections::HashMap;
-use std::env;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -91,12 +90,24 @@ impl ModelCatalog {
         &self.models
     }
 
-    /// Looks up a model by ID or `provider/model`.
+    /// Looks up a model by exact ID, then by the last segment of a
+    /// `vendor/model` or `provider/model` reference. The exact match runs first
+    /// so aggregated catalogs (`deepseek-ai/DeepSeek-R1`) stay addressable.
     pub fn find(&self, id: &str) -> Option<&ModelInfo> {
-        let id = id.rsplit('/').next().unwrap_or(id);
-        self.models
+        if let Some(model) = self
+            .models
             .iter()
             .find(|model| model.id.eq_ignore_ascii_case(id))
+        {
+            return Some(model);
+        }
+        let tail = id.rsplit('/').next().unwrap_or(id);
+        if tail.eq_ignore_ascii_case(id) {
+            return None;
+        }
+        self.models
+            .iter()
+            .find(|model| model.id.eq_ignore_ascii_case(tail))
     }
 
     pub fn context_window(&self, id: &str) -> Option<u32> {
@@ -133,44 +144,28 @@ fn user_models() -> Vec<ModelInfo> {
     serde_json::from_str::<Vec<ModelInfo>>(&text).unwrap_or_default()
 }
 
+/// `models.json` lives beside the config file, so the executable directory
+/// (release layout) and `WIND_PI_HOME` both work without a second rule.
 fn user_models_path() -> Option<PathBuf> {
-    if let Some(dir) = env::var_os("WIND_PI_HOME").or_else(|| env::var_os("PI_RUST_HOME")) {
-        return Some(PathBuf::from(dir).join("models.json"));
-    }
-    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
-    let models = PathBuf::from(home).join(".wind-pi").join("models.json");
+    let config = crate::settings::Settings::default_path();
+    let dir = config.parent()?;
+    let models = dir.join("models.json");
     if models.exists() {
         return Some(models);
     }
-    let legacy = PathBuf::from(env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?)
-        .join(".pi-rust")
-        .join("models.json");
-    Some(if legacy.exists() { legacy } else { models })
-}
-
-/// Generated metadata plus a few stable IDs kept for existing configurations.
-fn builtin_models() -> Vec<ModelInfo> {
-    let mut models = crate::models_data::builtin();
-    let curated = [
-        ModelInfo::new("gpt-4o-mini", "openai", 128_000, 16_384, false, 0.15, 0.6, 0.075),
-        ModelInfo::new("gpt-4o", "openai", 128_000, 16_384, false, 2.5, 10.0, 1.25),
-        ModelInfo::new("gpt-4.1", "openai", 1_047_576, 32_768, false, 2.0, 8.0, 0.5),
-        ModelInfo::new("gpt-4.1-mini", "openai", 1_047_576, 32_768, false, 0.4, 1.6, 0.1),
-        ModelInfo::new("o3", "openai", 200_000, 100_000, true, 2.0, 8.0, 0.5),
-        ModelInfo::new("o4-mini", "openai", 200_000, 100_000, true, 1.1, 4.4, 0.275),
-        ModelInfo::new("deepseek-chat", "deepseek", 128_000, 8_192, false, 0.27, 1.1, 0.07),
-        ModelInfo::new("deepseek-reasoner", "deepseek", 128_000, 64_000, true, 0.55, 2.19, 0.14),
-        ModelInfo::new("claude-sonnet-4-5", "anthropic", 200_000, 64_000, true, 3.0, 15.0, 0.3),
-        ModelInfo::new("claude-opus-4-1", "anthropic", 200_000, 32_000, true, 15.0, 75.0, 1.5),
-        ModelInfo::new("gemini-2.5-pro", "google", 1_048_576, 65_536, true, 1.25, 10.0, 0.31),
-        ModelInfo::new("gemini-2.5-flash", "google", 1_048_576, 65_536, true, 0.3, 2.5, 0.075),
-    ];
-    for model in curated {
-        if !models.iter().any(|known| known.id == model.id) {
-            models.push(model);
+    // Pre-rename layout: `~/.pi-rust/models.json` next to `~/.wind-pi`.
+    if dir.file_name().and_then(|name| name.to_str()) == Some(".wind-pi") {
+        let legacy = dir.with_file_name(".pi-rust").join("models.json");
+        if legacy.exists() {
+            return Some(legacy);
         }
     }
-    models
+    Some(models)
+}
+
+/// Built-in metadata: the domestic provider presets in `providers`.
+fn builtin_models() -> Vec<ModelInfo> {
+    crate::providers::catalog()
 }
 
 #[cfg(test)]

@@ -35,9 +35,17 @@ payload.reverse-shell  -> payload_reverse_shell
 |---|---|---|
 | `http` / `http_batch` | `http` | reqwest blocking，重定向/超时/截断 |
 | `session_*` | `session` | 命名 Cookie 罐，手动跟随 302 |
-| `tcp` / `tcp_batch` | `tcp` | 单次连接 + payload + banner |
+| `tcp` / `tcp_batch` | `tcp` | 单次连接 + payload + banner（可走代理） |
+| `tcp_open` / `tcp_step` / `tcp_close` | `tcp_stream` | 宿主持有 TcpStream/TLS，多轮收发，不透明句柄 + TTL |
+| `job_start` / `job_poll` / `job_cancel` | `job` | 宿主批处理（http_batch/tcp_batch），绕过 30s 工具超时 |
+| `wordlist_open` / `wordlist_next` / `wordlist_seek` / `wordlist_close` | `wordlist` | 宿主持有字典，按目录白名单读取并分批下发 |
+| `fs_list` | `fs` | 在 `--allow-dir` 根下递归列文件，按扩展名/路径过滤 |
+| `fs_read` | `fs` | 读取 `--allow-dir` 根下文件；文本/二进制统一返回 |
+| `listener_open` / `listener_poll` / `listener_close` | `listen` | 通用 TCP/TLS 监听；默认 loopback，`--listen-any` 放开 bind |
+| `tls_identity_set` / `tls_identity_close` | `tls_identity` | 命名 TLS identity；组件读 PEM 后注册，宿主不读文件 |
+| `job_resume` | `job` | 从 data-dir/jobs checkpoint 恢复未完成 job |
 | `udp` | `udp` | 单包探测 |
-| `dns` | `dns` | 系统解析 |
+| `dns` / `dns_query` | `dns` | 系统解析 / A、AAAA、CNAME、NS、MX、SRV、TXT、PTR（可指定 resolver） |
 | `sysinfo` | `sysinfo` | 主机名/用户/主 IP |
 | `kb_search` | `kb` | `<component-data>/kb.json` |
 | `raw_store` / `raw_stat` | `store` | `<component-data>/raw`，路径规范化 |
@@ -54,8 +62,12 @@ payload.reverse-shell  -> payload_reverse_shell
 ```powershell
 wind-pi --components <dir> --allow-host example.com "..."
 wind-pi --components <dir> --allow-host "*.example.com" "..."
+wind-pi --components <dir> --allow-host "192.168.1.0/24" "..."
+wind-pi --components <dir> --allow-host "2001:db8::/32" "..."
 wind-pi --components <dir> --allow-private "..."
 wind-pi --components <dir> --allow-any "..."   # 仅测试
+wind-pi --components <dir> --proxy socks5://127.0.0.1:1080 "..."
+wind-pi --components <dir> --wordlist-dir D:\wordlists "..."
 ```
 
 `10.0.0.1`、`192.168.x.x`、公网域名默认返回 `permission denied`。
@@ -118,3 +130,9 @@ fn execute(...) -> ToolFuture;          // spawn_blocking + core.call
 - 不实现 pi 的 TypeScript/jiti 进程内扩展。
 - 不执行任意原生代码。
 - 不提供无限制的文件系统或 socket 访问。
+
+## 通用资源策略
+
+- `--component-limit <id>:<instances>:<memory_mb>` 为任意组件配置实例池与内存上限；宿主不再为单个组件写特判；
+- `--net-probe <host:port>` 仅用于 `sysinfo.net` 选择主网卡，未配置时返回 degraded；
+- 相对路径（如 `cve/cve_index.json.gz`）在第一个 `--allow-dir` 根下解析。

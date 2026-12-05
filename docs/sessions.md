@@ -3,11 +3,12 @@
 ## 存储布局
 
 ```
-<session_dir>/--<path>--/<unix_ms>_<session_id>.jsonl
+<session_dir>/--<path>--/<YYYYMMDD>-<HHMMSS>-<session_id>.jsonl
 ```
 
 - `<path>`：会话创建时的工作目录，去掉开头分隔符后把 `/`、`\`、`:` 替换为 `-`。例如 `D:\github\app` → `--D--github-app--`。
-- `<session_id>`：UUID v4。
+- `<YYYYMMDD>-<HHMMSS>`：创建时刻的本机本地时间（文件头的时间戳仍是 UTC ISO 8601，保持 pi 兼容）。
+- `<session_id>`：UUID v4，文件名里取前 8 位十六进制。
 - 默认 `<session_dir>` 为 `<配置目录>/sessions`，可用 `--session-dir` 覆盖。
 - 会话目录生成后不随 `cwd` 变化；同一目录的会话放在一起。
 

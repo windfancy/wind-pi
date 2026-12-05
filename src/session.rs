@@ -165,7 +165,7 @@ impl SessionManager {
             .with_context(|| format!("could not create {}", dir.display()))?;
         let id = session_id();
         let timestamp = ms_to_iso(now_millis());
-        let path = dir.join(format!("{}_{}.jsonl", now_millis(), slug(&id)));
+        let path = dir.join(format!("{}-{}.jsonl", file_stamp(), slug(&id)));
         let header = SessionHeader {
             kind: "session".to_string(),
             version: SESSION_VERSION,
@@ -790,6 +790,75 @@ fn session_id() -> String {
     )
 }
 
+/// `YYYYMMDD-HHMMSS` in the machine's local time zone, used as the session file
+/// name prefix so a directory listing reads as a timeline.
+///
+/// The header timestamp stays UTC ISO 8601 (pi compatibility); only the file
+/// name follows the user's clock.
+fn file_stamp() -> String {
+    let (year, month, day, hour, minute, second) = local_parts().unwrap_or_else(utc_parts);
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+/// Local wall clock on Windows.
+#[cfg(windows)]
+fn local_parts() -> Option<(i64, u32, u32, u32, u32, u32)> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut time: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut time) };
+    Some((
+        time.wYear as i64,
+        time.wMonth as u32,
+        time.wDay as u32,
+        time.wHour as u32,
+        time.wMinute as u32,
+        time.wSecond as u32,
+    ))
+}
+
+/// Local wall clock elsewhere.
+#[cfg(unix)]
+fn local_parts() -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs() as libc::time_t;
+    let mut time: libc::tm = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::localtime_r(&seconds, &mut time) };
+    if result.is_null() {
+        return None;
+    }
+    Some((
+        time.tm_year as i64 + 1900,
+        time.tm_mon as u32 + 1,
+        time.tm_mday as u32,
+        time.tm_hour as u32,
+        time.tm_min as u32,
+        time.tm_sec as u32,
+    ))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_parts() -> Option<(i64, u32, u32, u32, u32, u32)> {
+    None
+}
+
+/// UTC fallback when the platform clock is unavailable.
+fn utc_parts() -> (i64, u32, u32, u32, u32, u32) {
+    let seconds = now_millis().div_euclid(1000);
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    (
+        year,
+        month,
+        day,
+        (seconds_of_day / 3600) as u32,
+        ((seconds_of_day % 3600) / 60) as u32,
+        (seconds_of_day % 60) as u32,
+    )
+}
+
 /// Formats Unix milliseconds as pi's ISO 8601 UTC timestamp.
 fn ms_to_iso(milliseconds: i64) -> String {
     let seconds = milliseconds.div_euclid(1000);
@@ -909,6 +978,29 @@ mod tests {
             dir_name_for(Path::new(r"D:\github\wind-pi")),
             "--D--github-wind-pi--"
         );
+    }
+
+    #[test]
+    fn session_files_are_named_by_date_time_and_id() {
+        let dir = temp_dir("session-name");
+        let session = SessionManager::create(Path::new("/work"), &dir, None).unwrap();
+        let name = session
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        // 20261205-140312-1a2b3c4d.jsonl
+        assert!(name.ends_with(".jsonl"), "{name}");
+        let stamp = name.trim_end_matches(".jsonl");
+        let (time, id) = stamp.rsplit_once('-').expect("name has an id suffix");
+        assert_eq!(time.len(), 15, "date-time part: {time}");
+        assert_eq!(&time[8..9], "-", "date-time part: {time}");
+        assert!(time[..8].chars().all(|c| c.is_ascii_digit()), "{time}");
+        assert!(time[9..].chars().all(|c| c.is_ascii_digit()), "{time}");
+        assert_eq!(id.len(), 8);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

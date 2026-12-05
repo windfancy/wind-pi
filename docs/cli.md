@@ -10,6 +10,14 @@ wind-pi [options] [prompt]
 - 无 `prompt`：启动 TUI（需要交互式终端；非 TTY 会报错）。
 - `-p/--print` 保留为兼容别名；当前提供 prompt 即进入一次性模式。
 
+下面列出的每个行为参数都可以先存进 `config.json`（`wind-pi config set <参数名> <值>`），
+之后不带该参数启动也生效。命令行仍然最优先，所以临时改一项加个 flag 即可。
+`wind-pi config keys` 列出全部键、类型、当前值与默认值。
+
+注意列表型参数的合并方式：`--allow-host`、`--allow-dir`、`--proxy`、`--skill`、
+`--prompt-template`、`--append-system-prompt` 追加到配置的列表；`-t/--tools` 与
+`-xt/--exclude-tools` 替换配置的选择器，而配置里的排除项始终生效。
+
 ## 输出模式
 
 | 模式 | 命令 | 说明 |
@@ -29,7 +37,7 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `-m, --model <id>` | 覆盖模型 ID |
 | `--base-url <url>` | 覆盖端点（OpenAI 兼容 base URL；Anthropic/Google/Bedrock 使用其各自约定） |
 | `--api-key <key>` | 覆盖 API key |
-| `--provider <name>` | `auto`（默认）、`openai`、`anthropic`、`google`、`bedrock` |
+| `--provider <name>` | `auto`（默认）或国内预设：`deepseek` `dashscope` `zhipu` `moonshot` `volcengine` `hunyuan` `qianfan` `spark` `siliconflow` `minimax` `stepfun`；也接受 `openai` / `anthropic` / `google` / `bedrock` |
 | `--max-tokens <n>` | 输出 token 上限 |
 | `--temperature <t>` | 采样温度 |
 | `--thinking <level>` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
@@ -91,7 +99,7 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 
 | 参数 | 说明 |
 | --- | --- |
-| `-C, --cwd <dir>` | 工作目录（必须存在） |
+| `-C, --cwd <dir>` | 工作目录（必须存在）；不给时用配置里的 `workdir`，再退到启动目录 |
 | `--verbose` | 一次性模式打印完整工具输出 |
 | `--no-color` | 禁用 ANSI 颜色（也受 `NO_COLOR` 影响） |
 | `-h, --help` | 帮助 |
@@ -135,6 +143,27 @@ wind-pi auth status [--json]
 - `check`：是否已配置；未配置时退出码 1。`--json` 输出结构化结果。
 - `status`：provider/model/base URL/掩码 key/配置路径。
 
+## config 子命令
+
+```
+wind-pi config                      # 同 show
+wind-pi config show
+wind-pi config path
+wind-pi config keys [group]         # 全部键 + 类型 + 当前值 + 默认值
+wind-pi config list
+wind-pi config get <key>
+wind-pi config set <key> <value>    # 值写 "" 表示清除
+wind-pi config setup
+```
+
+- `show`：按 5 组显示已设置的值，另附配置文件与会话目录。
+- `keys`：列出 48 个可设置键；`group` 取 `model`、`tools`、`scope`、`session`、`interface`。
+- `list`：11 家国内预设、端点、Key 环境变量与各自模型。
+- `get|set` 的键名就是上面的参数名（`allow-risk`、`no-mcp`、`session-dir`…），列表用逗号分隔；复数键接受单数写法（`allow-host`、`proxy`、`skill`）。数值类写 `none` 表示未设置。
+- `set provider` 会同步切换 `base_url`，并在当前模型不属于该厂商时换成其默认模型。
+- `set workdir` 校验目录存在；`-C/--cwd` 优先于它。
+- `setup`：交互向导（选服务商/模型/Key/工作目录）。首次启动在交互终端里会自动进入。
+
 ## 环境变量
 
 | 变量 | 作用 |
@@ -143,12 +172,17 @@ wind-pi auth status [--json]
 | `WIND_PI_BASE_URL` / `OPENAI_BASE_URL` | 端点 |
 | `WIND_PI_MODEL` | 模型 |
 | `WIND_PI_PROVIDER` | provider |
+| `WIND_PI_WORKDIR` | 默认工作目录（未给 `-C/--cwd` 时） |
 | `WIND_PI_THINKING` | thinking level |
 | `WIND_PI_FONT_SIZE` | 经典 Windows 控制台字体高度 |
 | `WIND_PI_THEME` | TUI 主题 |
 | `WIND_PI_MAX_TURNS` | 最大工具轮数 |
 | `WIND_PI_CONTEXT_TOKENS` | 请求 token 窗口；`0` 关闭裁剪 |
-| `WIND_PI_HOME` | 配置目录 |
+| `WIND_PI_HOME` | 配置目录（默认 exe 所在目录） |
+| `WIND_PI_ALLOW_RISK` | 组件风险上限（`none`/`low`/`medium`/`high`/`critical`） |
+| `WIND_PI_ALLOW_HOST` | 允许的目标主机，逗号分隔 |
+| `WIND_PI_ALLOW_DIR` | 通用文件读取授权根，逗号分隔 |
+| `WIND_PI_MODE` | 输出模式（`text`/`json`/`rpc`） |
 | `WIND_PI_SHELL` | bash 工具使用的 shell |
 | `WIND_PI_COMPONENTS` | wasm 组件目录 |
 | `NO_COLOR` | 禁用颜色 |

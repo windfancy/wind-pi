@@ -20,7 +20,6 @@ pub enum Action {
     ModelForward,
     ModelBackward,
     ThinkingCycle,
-    MouseToggle,
     TranscriptClear,
     ScrollPageUp,
     ScrollPageDown,
@@ -39,7 +38,6 @@ impl Action {
             Self::ModelForward => "app.model.cycleForward",
             Self::ModelBackward => "app.model.cycleBackward",
             Self::ThinkingCycle => "app.thinking.cycle",
-            Self::MouseToggle => "app.mouse.toggle",
             Self::TranscriptClear => "app.transcript.clear",
             Self::ScrollPageUp => "app.scroll.pageUp",
             Self::ScrollPageDown => "app.scroll.pageDown",
@@ -50,14 +48,13 @@ impl Action {
     }
 
     fn parse(id: &str) -> Option<Self> {
-        const ALL: [Action; 13] = [
+        const ALL: [Action; 12] = [
             Action::Interrupt,
             Action::Quit,
             Action::ToolsExpand,
             Action::ModelForward,
             Action::ModelBackward,
             Action::ThinkingCycle,
-            Action::MouseToggle,
             Action::TranscriptClear,
             Action::ScrollPageUp,
             Action::ScrollPageDown,
@@ -191,9 +188,6 @@ impl KeyBindings {
         map.insert(Action::ModelForward, vec![parse("ctrl+p")]);
         map.insert(Action::ModelBackward, vec![parse("ctrl+shift+p")]);
         map.insert(Action::ThinkingCycle, vec![parse("shift+tab")]);
-        // F4 rather than Ctrl+T: Ctrl+T is shell history handling in some
-        // terminals and is easy to hit while typing.
-        map.insert(Action::MouseToggle, vec![parse("f4")]);
         map.insert(Action::TranscriptClear, vec![parse("ctrl+l")]);
         map.insert(Action::ScrollPageUp, vec![parse("pageup")]);
         map.insert(Action::ScrollPageDown, vec![parse("pagedown")]);
@@ -302,25 +296,6 @@ fn normalize(key: &KeyEvent) -> (KeyCode, KeyModifiers) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mouse_toggle_defaults_to_f4() {
-        let bindings = KeyBindings::defaults();
-        assert!(bindings.matches(
-            Action::MouseToggle,
-            &KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)
-        ));
-        assert!(!bindings.matches(
-            Action::MouseToggle,
-            &KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)
-        ));
-        let described = bindings
-            .describe()
-            .into_iter()
-            .find(|line| line.contains("app.mouse.toggle"))
-            .expect("mouse toggle listed");
-        assert!(described.contains("f4"), "{described}");
-    }
 
     #[test]
     fn parses_function_keys() {

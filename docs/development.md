@@ -13,7 +13,7 @@ cargo build            # 调试构建
 cargo build --release  # 发布二进制：target/release/wind-pi
 cargo test             # 全部测试
 cargo clippy --all-targets
-node scripts/gen-models.mjs --pi ../pi   # 重新生成 src/models_data.rs
+# 模型目录手写在 src/providers.rs：新增厂商或模型直接改这张表，没有生成脚本
 scripts/dist.sh                          # 打开发布包到 dist/ + SHA256SUMS
 ```
 
@@ -48,7 +48,7 @@ cargo test --lib tui::app -- --nocapture
 ## 本地调试
 
 ```bash
-# 隔离配置与会话（不要污染真实配置目录）
+# 隔离配置与会话：cargo 构建目录已自动跳过，显式指定可确保调试不碰 ~/.wind-pi
 WIND_PI_HOME=D:/github/wind-pi/target/dev-home cargo run -- --help
 
 # 观察 JSON 事件（需要可用的 key/端点）

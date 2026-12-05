@@ -10,7 +10,7 @@ use ratatui::widgets::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::settings::SETTINGS_FIELDS;
+use crate::settings::{Group, SettingKey};
 use crate::tools::ApprovalRequest;
 use crate::tui::app::App;
 
@@ -289,22 +289,12 @@ fn compact_tokens(tokens: usize) -> String {
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, area);
-    // The mouse toggle is pinned to the left edge and shown in both states:
-    // this line is one row, so anything at the right end is the first thing a
-    // narrow terminal truncates. Paint the state that drives the terminal,
-    // never a copy of it.
-    let (mouse_label, mouse_style) = if app.mouse {
-        ("mouse on  F4", Style::new().fg(app.theme.accent))
-    } else {
-        ("mouse off  F4", Style::new().fg(app.theme.dim))
-    };
-    let mut spans = vec![
-        Span::styled(mouse_label, mouse_style),
-        Span::styled("  | ", Style::new().fg(app.theme.dim)),
-    ];
+    // This line is one row, so anything at the right end is the first thing a
+    // narrow terminal truncates; the state that matters most goes first.
+    let mut spans = Vec::new();
     if app.settings_open {
         spans.push(Span::styled(
-            " settings: Enter save, Esc cancel ",
+            "settings: Enter save, Esc cancel ",
             Style::new().fg(app.theme.accent),
         ));
     } else if app.running {
@@ -312,7 +302,7 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             .run_started
             .map_or(0.0, |started| started.elapsed().as_secs_f64());
         spans.push(Span::styled(
-            format!(" running {elapsed:.1}s "),
+            format!("running {elapsed:.1}s "),
             Style::new().fg(app.theme.accent),
         ));
         spans.push(Span::styled(
@@ -325,7 +315,7 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         ));
     } else {
         spans.push(Span::styled(
-            " Enter send",
+            "Enter send",
             Style::new().fg(app.theme.dim),
         ));
         spans.push(Span::styled("  /help", Style::new().fg(app.theme.dim)));
@@ -595,40 +585,52 @@ fn render_question(
 
 /// A centered settings panel drawn over the transcript.
 fn render_settings(frame: &mut Frame, app: &App) {
-    let area = centered_rect(frame.area(), 76, 20);
+    let group = Group::ALL[app.settings_group.min(Group::ALL.len() - 1)];
+    let keys = SettingKey::in_group(group);
+    // One row per field, the hint line, and room for a validation error.
+    let height = (keys.len() as u16 + 4).min(frame.area().height.max(4));
+    let area = centered_rect(frame.area(), 78, height);
     frame.render_widget(Clear, area);
     let block = Block::bordered()
-        .title(" settings ")
+        .title(format!(
+            " settings · {} ({}/{}) ",
+            group.title(),
+            app.settings_group + 1,
+            Group::ALL.len()
+        ))
         .border_style(Style::new().fg(app.theme.accent));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (index, label) in SETTINGS_FIELDS.iter().enumerate() {
-        let style = if index == app.settings_field {
+    for key in &keys {
+        let index = key.index();
+        let selected = index == app.settings_field;
+        let style = if selected {
             Style::new().fg(Color::Black).bg(app.theme.accent)
         } else {
             Style::new()
         };
         let raw = app.settings_draft.field(index);
         // Mask the key except while it is being edited.
-        let value = if index == 2 && index != app.settings_field {
+        let value = if *key == SettingKey::ApiKey && !selected {
             mask_key(raw)
         } else {
             raw.to_string()
         };
-        lines.push(Line::styled(
-            format!(" {:<11} {value}", format!("{label}:")),
-            style,
-        ));
+        let label = format!(" {:<16} ", format!("{}:", key.label()));
+        if value.is_empty() && !selected {
+            // Show what the field expects instead of a blank row.
+            lines.push(Line::from(vec![
+                Span::styled(label, Style::new().fg(app.theme.dim)),
+                Span::styled(key.kind().hint(), Style::new().fg(app.theme.dim)),
+            ]));
+        } else {
+            lines.push(Line::styled(format!("{label}{value}"), style));
+        }
     }
-    lines.push(Line::default());
     lines.push(Line::styled(
-        format!(" saved to {}", app.settings_path.display()),
-        Style::new().fg(app.theme.dim),
-    ));
-    lines.push(Line::styled(
-        " Tab/Up/Down move  Enter save  Esc cancel",
+        " Tab/Shift-Tab group  Up/Down field  Enter save  Esc cancel",
         Style::new().fg(app.theme.dim),
     ));
     if let Some(error) = &app.settings_error {

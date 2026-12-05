@@ -5,7 +5,7 @@
 ## 目录
 
 ```text
-<配置目录>/
+<配置目录>/          # 默认是 exe 所在目录
   skills/<name>/SKILL.md          或 skills/<name>.md
   prompt-templates/<name>.md
   themes/<name>.json
@@ -87,9 +87,10 @@ Commit the staged changes in {cwd}. Extra instructions: {args}
 - 未知动作、无法解析的键会打印 warning，默认键保留。
 - `/hotkeys` 显示当前生效的键。
 - 可用动作：`app.interrupt`、`app.quit`、`app.tools.expand`、`app.model.cycleForward`、
-  `app.model.cycleBackward`、`app.thinking.cycle`、`app.mouse.toggle`、
+  `app.model.cycleBackward`、`app.thinking.cycle`、
   `app.transcript.clear`、`app.scroll.pageUp`、`app.scroll.pageDown`、
   `app.scroll.lineUp`、`app.scroll.lineDown`、`app.queue.takeBack`。
+- 旧配置里的 `app.mouse.toggle` 已移除，保留该键只会得到一条未知动作 warning，不影响启动。
 
 键名：单字符、`esc`、`enter`、`tab`、`backspace`、`delete`、方向键、`home`、`end`、
 `pageup`、`pagedown`，前缀 `ctrl+`、`alt+`、`shift+`。

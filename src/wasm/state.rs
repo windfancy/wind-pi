@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -11,6 +12,9 @@ use wasmtime::{StoreLimits, StoreLimitsBuilder};
 use crate::wasm::bindings::wt::windtoolkit::wt::host::{Host, Level};
 use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
 use crate::wasm::scope::Scope;
+
+const DEFAULT_COMPONENT_MEMORY_MB: usize = 512;
+use crate::wasm::shared::SharedHost;
 
 /// Timer resource used by `wasi:clocks` + `wasi:io/poll`.
 pub struct Pollable {
@@ -45,6 +49,8 @@ pub struct HostState {
     pub current_tool: Option<String>,
     pub component_id: String,
     pub sessions: HashMap<String, crate::wasm::http::Session>,
+    pub listeners: HashMap<String, crate::wasm::listener::Listener>,
+    pub shared: Arc<SharedHost>,
 }
 
 impl HostState {
@@ -54,12 +60,18 @@ impl HostState {
         scope: Scope,
         capabilities: HashSet<String>,
         tool_capabilities: HashMap<String, HashSet<String>>,
+        shared: Arc<SharedHost>,
     ) -> Self {
         Self {
             table: ResourceTable::new(),
             limits: StoreLimitsBuilder::new()
-                // wt.cve parses a ~100 MB JSON index; give it room.
-                .memory_size(2048 * 1024 * 1024)
+                .memory_size(
+                    scope
+                        .component_limits
+                        .get(&component_id)
+                        .map(|limit| limit.memory_mb.saturating_mul(1024 * 1024) as usize)
+                        .unwrap_or(DEFAULT_COMPONENT_MEMORY_MB * 1024 * 1024),
+                )
                 .build(),
             data_dir,
             monotonic_start: Instant::now(),
@@ -69,6 +81,8 @@ impl HostState {
             current_tool: None,
             component_id,
             sessions: HashMap::new(),
+            listeners: HashMap::new(),
+            shared,
         }
     }
 
@@ -110,23 +124,6 @@ impl HostState {
         {
             let _ = writeln!(file, "{line}");
         }
-    }
-
-    pub fn check_url(&self, url: &str) -> Result<url::Url, HostError> {
-        let parsed =
-            url::Url::parse(url).map_err(|error| HostError::Invalid(format!("invalid URL: {error}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(HostError::Invalid("only http/https URLs are allowed".into()));
-        }
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| HostError::Invalid("URL has no host".into()))?;
-        if !self.scope.allows(host) {
-            return Err(HostError::Denied(format!(
-                "target {host} is not in the authorized scope; use --allow-host or --allow-any"
-            )));
-        }
-        Ok(parsed)
     }
 
     pub fn check_host(&self, host: &str) -> Result<(), HostError> {
@@ -175,12 +172,32 @@ impl Host for HostState {
             "session_close" => self.op_session_close(&value),
             "tcp" => self.op_tcp(&value),
             "tcp_batch" => self.op_tcp_batch(&value),
+            "tcp_open" => self.op_tcp_open(&value),
+            "tcp_step" => self.op_tcp_step(&value),
+            "tcp_close" => self.op_tcp_close(&value),
+            "job_start" => self.op_job_start(&value),
+            "job_resume" => self.op_job_resume(&value),
+            "job_poll" => self.op_job_poll(&value),
+            "job_cancel" => self.op_job_cancel(&value),
+            "wordlist_open" => self.op_wordlist_open(&value),
+            "wordlist_next" => self.op_wordlist_next(&value),
+            "wordlist_seek" => self.op_wordlist_seek(&value),
+            "wordlist_close" => self.op_wordlist_close(&value),
             "udp" => self.op_udp(&value),
             "dns" => self.op_dns(&value),
+            "dns_query" => crate::wasm::dns::op_dns_query(self, &value),
             "tls_cert" => self.op_tls_cert(&value),
             "sysinfo" => self.op_sysinfo(&value),
             "kb_search" => self.op_kb_search(&value),
+            "tls_identity_set" => self.op_tls_identity_set(&value),
+            "tls_identity_close" => self.op_tls_identity_close(&value),
+            "listener_open" => self.op_listener_open(&value),
+            "listener_poll" => self.op_listener_poll(&value),
+            "listener_close" => self.op_listener_close(&value),
+            "fs_list" => self.op_fs_list(&value),
+            "fs_read" => self.op_fs_read(&value),
             "raw_store" => self.op_raw_store(&value),
+            "raw_store_bytes" => self.op_raw_store_bytes(&value),
             "raw_stat" => self.op_raw_stat(&value),
             "kv_get" => self.op_kv_get(&value),
             "kv_put" => self.op_kv_put(&value),
@@ -202,12 +219,18 @@ fn capability_for(method: &str) -> Option<&'static str> {
         "session_open" | "session_request" | "session_form" | "session_cookies"
         | "session_close" => Some("session"),
         "tcp" | "tcp_batch" => Some("tcp"),
+        "tcp_open" | "tcp_step" | "tcp_close" => Some("tcp_stream"),
+        "job_start" | "job_resume" | "job_poll" | "job_cancel" => Some("job"),
+        "wordlist_open" | "wordlist_next" | "wordlist_seek" | "wordlist_close" => Some("wordlist"),
         "udp" => Some("udp"),
-        "dns" => Some("dns"),
+        "dns" | "dns_query" => Some("dns"),
         "tls_cert" => Some("tls"),
         "sysinfo" => Some("sysinfo"),
         "kb_search" => Some("kb"),
-        "raw_store" | "raw_stat" => Some("store"),
+        "raw_store" | "raw_store_bytes" | "raw_stat" => Some("store"),
+        "fs_list" | "fs_read" => Some("fs"),
+        "listener_open" | "listener_poll" | "listener_close" => Some("listen"),
+        "tls_identity_set" | "tls_identity_close" => Some("tls_identity"),
         "kv_get" | "kv_put" => Some("kv"),
         "audit" => Some("audit"),
         _ => None,
@@ -229,6 +252,7 @@ mod tests {
                 "tool.a".to_string(),
                 HashSet::from(["tcp".to_string()]),
             )]),
+            Arc::new(SharedHost::default()),
         );
         state.current_tool = Some("tool.a".to_string());
         assert!(state.require("tcp").is_ok());
@@ -242,6 +266,10 @@ mod tests {
         assert_eq!(capability_for("http"), Some("http"));
         assert_eq!(capability_for("session_form"), Some("session"));
         assert_eq!(capability_for("raw_store"), Some("store"));
+        assert_eq!(capability_for("tcp_open"), Some("tcp_stream"));
+        assert_eq!(capability_for("job_poll"), Some("job"));
+        assert_eq!(capability_for("wordlist_next"), Some("wordlist"));
+        assert_eq!(capability_for("dns_query"), Some("dns"));
         assert_eq!(capability_for("nope"), None);
     }
 }

@@ -71,7 +71,7 @@
 | `src/mcp.rs` | MCP stdio 客户端与工具包装 | `load`、`McpTool`、`Client` |
 | `src/trust.rs` | 项目信任决定与资源清单 | `Trust`、`project_resources` |
 | `src/agent/queue.rs` | steering / follow-up 队列 | `MessageQueue` |
-| `src/models_data.rs` | 由 `scripts/gen-models.mjs` 生成的模型目录 | `builtin` |
+| `src/providers.rs` | 国内模型服务商与模型预设（手写维护的模型目录） | `catalog` |
 
 ## 一次请求的数据流
 

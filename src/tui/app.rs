@@ -17,7 +17,7 @@ use crate::ai::types::{Message, Usage, now_millis};
 use crate::session::SessionSummary;
 use crate::keybindings::{Action as KeyAction, KeyBindings};
 use crate::resources::Resources;
-use crate::settings::{SETTINGS_FIELDS, Settings, SettingsDraft};
+use crate::settings::{Group, SettingKey, Settings, SettingsDraft};
 use crate::tools::{ApprovalRequest, QuestionRequest};
 
 use super::markdown;
@@ -45,7 +45,7 @@ Commands:
   /fork    fork from the latest user message
   /scoped-models [patterns]  limit Ctrl+P model cycling
   /settings open the settings panel (same as /config)
-  /config  edit model, base URL, and API key (/settings is an alias)
+  /config  edit model, base URL, API key, and work dir (/settings is an alias)
   /model   open the searchable model picker (/model <id> switches directly)
   /models  same picker, optionally prefiltered (/models <text>)
   /thinking set the thinking level (/thinking <level>)
@@ -67,7 +67,7 @@ Commands:
   /share   upload the session as a secret GitHub gist
   /skills  list loaded skills and prompt templates
   /mcp     list MCP servers, their tool counts, and errors
-  /skill:<name>  load a skill from ~/.wind-pi/skills or .wind-pi/skills
+  /skill:<name>  load a skill from <exe>/skills or .wind-pi/skills
   /<template> [args]  expand a prompt template (prompt-templates/*.md)
   !command run a shell command and add its output to the context
   /clear   clear the transcript (Ctrl+L)
@@ -76,11 +76,7 @@ Commands:
 Keys:
   Enter send or steer the running turn, Esc abort a running turn
   Alt+Enter queue a follow-up, Alt+Up take the newest queued message back
-  PageUp/PageDown or the mouse wheel scroll the transcript
-  Ctrl+Home jumps to the top, Ctrl+End back to the bottom
-  F4 toggles mouse capture: off keeps native selection, on adds the wheel
-    (while on, Shift+drag still selects in most terminals, not in conhost)
-    the current state is always shown at the bottom left
+  PageUp/PageDown scroll the transcript, Ctrl+Home/End jump to either end
   Pasting multi-line text joins it with spaces
   Ctrl+Up / Ctrl+Down scroll the transcript
   Ctrl+O toggles full tool output, Tab expands the transcript tools
@@ -95,9 +91,8 @@ const HOTKEYS: &str = "Keys:
   Ctrl+Shift+P previous model
   Shift+Tab next thinking level
   Ctrl+Up / Ctrl+Down scroll
-  PageUp/PageDown or wheel scroll
+  PageUp/PageDown scroll
   Ctrl+Home / Ctrl+End top / bottom
-  F4 toggle mouse wheel scrolling (off: native drag-select)
   Ctrl+L clear transcript
   Ctrl+C abort / clear / quit";
 
@@ -247,7 +242,6 @@ pub enum Action {
     Reload,
     Fork,
     ForkAt(String),
-    ToggleMouse,
     TrustState,
     SetTrust(bool),
     ListTools,
@@ -325,6 +319,9 @@ pub struct App {
     pub theme: Theme,
     pub settings_path: PathBuf,
     pub settings_open: bool,
+    /// Which page of the settings panel is open.
+    pub settings_group: usize,
+    /// Index into [`SettingKey::ALL`], not a row on the page.
     pub settings_field: usize,
     pub settings_draft: SettingsDraft,
     pub settings_error: Option<String>,
@@ -334,10 +331,6 @@ pub struct App {
     pub running: bool,
     pub follow: bool,
     pub scroll: u16,
-    /// Whether the terminal should report mouse events (needed for wheel
-    /// scrolling). This is the single source of truth: the main loop applies it
-    /// to the terminal once per iteration and nothing else writes that state.
-    pub mouse: bool,
     pub usage: Usage,
     pub run_started: Option<Instant>,
     pub should_quit: bool,
@@ -383,6 +376,7 @@ impl App {
             theme,
             settings_path,
             settings_open: false,
+            settings_group: 0,
             settings_field: 0,
             settings_error: None,
             cwd,
@@ -391,9 +385,6 @@ impl App {
             running: false,
             follow: true,
             scroll: 0,
-            // Capture stays off until asked for: with it on, the terminal gives
-            // up its own drag-select, so the default has to be "native".
-            mouse: false,
             usage: Usage::default(),
             run_started: None,
             should_quit: false,
@@ -542,7 +533,6 @@ impl App {
                 self.mark_dirty();
                 Action::None
             }
-            _ if self.keys.matches(KeyAction::MouseToggle, &key) => self.toggle_mouse(),
             KeyCode::Tab => {
                 self.expand_tools = !self.expand_tools;
                 self.mark_dirty();
@@ -1381,9 +1371,46 @@ impl App {
     /// Opens the settings panel on a copy of the current settings.
     pub fn open_settings(&mut self) {
         self.settings_draft = SettingsDraft::from(&self.settings);
-        self.settings_field = 0;
         self.settings_error = None;
         self.settings_open = true;
+        // Keep the page, but never leave the cursor on a field the page hides.
+        self.settings_group = self.settings_group.min(Group::ALL.len() - 1);
+        let keys = SettingKey::in_group(Group::ALL[self.settings_group]);
+        if !keys.iter().any(|key| key.index() == self.settings_field) {
+            self.settings_field = keys.first().map(|key| key.index()).unwrap_or(0);
+        }
+    }
+
+    /// Moves the cursor inside the open page.
+    fn move_settings_field(&mut self, forward: bool) {
+        let keys = SettingKey::in_group(Group::ALL[self.settings_group]);
+        if keys.is_empty() {
+            return;
+        }
+        let position = keys
+            .iter()
+            .position(|key| key.index() == self.settings_field)
+            .unwrap_or(0);
+        let next = if forward {
+            (position + 1) % keys.len()
+        } else {
+            (position + keys.len() - 1) % keys.len()
+        };
+        self.settings_field = keys[next].index();
+    }
+
+    /// Pages through the groups, landing on the first field of each.
+    fn switch_settings_group(&mut self, forward: bool) {
+        let count = Group::ALL.len();
+        self.settings_group = if forward {
+            (self.settings_group + 1) % count
+        } else {
+            (self.settings_group + count - 1) % count
+        };
+        let keys = SettingKey::in_group(Group::ALL[self.settings_group]);
+        if let Some(first) = keys.first() {
+            self.settings_field = first.index();
+        }
     }
 
     fn cancel_settings(&mut self) {
@@ -1395,15 +1422,17 @@ impl App {
     fn switch_model(&mut self, model: &str) {
         if model.is_empty() {
             self.open_settings();
-            self.settings_field = 0;
+            self.settings_group = 0;
+            self.settings_field = SettingKey::Model.index();
             return;
         }
         self.settings_draft = SettingsDraft::from(&self.settings);
-        *self.settings_draft.field_mut(0) = model.to_string();
+        *self.settings_draft.field_mut(SettingKey::Model.index()) = model.to_string();
         self.save_settings();
         if self.settings_error.is_some() {
             self.settings_open = true;
-            self.settings_field = 0;
+            self.settings_group = 0;
+            self.settings_field = SettingKey::Model.index();
         }
     }
 
@@ -1669,13 +1698,10 @@ impl App {
             KeyCode::Char('c') | KeyCode::Char('C') if control => self.cancel_settings(),
             KeyCode::Enter => self.save_settings(),
             KeyCode::Char('s') | KeyCode::Char('S') if control => self.save_settings(),
-            KeyCode::Tab | KeyCode::Down => {
-                self.settings_field = (self.settings_field + 1) % SETTINGS_FIELDS.len();
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                self.settings_field =
-                    (self.settings_field + SETTINGS_FIELDS.len() - 1) % SETTINGS_FIELDS.len();
-            }
+            KeyCode::Tab => self.switch_settings_group(true),
+            KeyCode::BackTab => self.switch_settings_group(false),
+            KeyCode::Down => self.move_settings_field(true),
+            KeyCode::Up => self.move_settings_field(false),
             KeyCode::Backspace => {
                 self.settings_draft.field_mut(self.settings_field).pop();
             }
@@ -1910,41 +1936,6 @@ impl App {
 
     pub fn scroll_down(&mut self, lines: u16) {
         self.scroll = self.scroll.saturating_add(lines);
-    }
-
-    /// Flips mouse capture and returns the action the main loop reacts to.
-    ///
-    /// The flip happens here and nowhere else: the loop only applies
-    /// `self.mouse` to the terminal, so no second place can reverse it again.
-    pub fn toggle_mouse(&mut self) -> Action {
-        self.mouse = !self.mouse;
-        let message = if self.mouse {
-            "mouse on (F4): wheel scrolls, Shift+drag selects"
-        } else {
-            "mouse off (F4): the terminal handles drag selection"
-        };
-        self.push_notice(message.to_string());
-        self.mark_dirty();
-        Action::ToggleMouse
-    }
-
-    /// Scrolls the transcript from the mouse wheel. Modals own the screen, so
-    /// the wheel is ignored while one is open.
-    pub fn scroll_mouse(&mut self, up: bool) {
-        if self.settings_open
-            || self.resume.is_some()
-            || self.approval.is_some()
-            || self.question.is_some()
-            || self.model_picker.is_some()
-            || self.tree.is_some()
-        {
-            return;
-        }
-        if up {
-            self.scroll_up(3);
-        } else {
-            self.scroll_down(3);
-        }
     }
 
     pub fn scroll_to_top(&mut self) {
@@ -2408,55 +2399,6 @@ mod tests {
     }
 
     #[test]
-    fn mouse_capture_starts_off() {
-        // On means the terminal stops doing its own drag-select; that must be
-        // an explicit choice, not the startup state.
-        assert!(!new_app().mouse);
-    }
-
-    #[test]
-    fn f4_toggles_mouse_exactly_once() {
-        let mut app = new_app();
-        let f4 = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
-
-        assert_eq!(app.handle_key(f4), Action::ToggleMouse);
-        assert!(app.mouse, "first press enables capture");
-        assert_eq!(app.handle_key(f4), Action::ToggleMouse);
-        assert!(!app.mouse, "second press disables it");
-        assert_eq!(app.handle_key(f4), Action::ToggleMouse);
-        assert!(app.mouse, "third press enables it again");
-    }
-
-    #[test]
-    fn ctrl_t_no_longer_toggles_the_mouse() {
-        // Ctrl+T used to own the toggle; it must not reach the transcript as a
-        // stray character either, so it uses the interrupt-free plain branch.
-        let mut app = new_app();
-        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-        assert!(!app.mouse, "ctrl+t must not toggle after the F4 rebind");
-    }
-
-    #[test]
-    fn rebinding_mouse_toggle_replaces_the_default() {
-        let dir = crate::test_support::temp_dir("mouse-keys");
-        let path = dir.join("keybindings.json");
-        std::fs::write(&path, r#"{"app.mouse.toggle": "alt+m"}"#).unwrap();
-        let (keys, warnings) = KeyBindings::load(&path);
-        assert!(warnings.is_empty(), "{warnings:?}");
-
-        let mut app = new_app();
-        app.set_keybindings(keys);
-
-        app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
-        assert!(!app.mouse, "f4 must stop toggling once rebound");
-        assert_eq!(
-            app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)),
-            Action::ToggleMouse
-        );
-        assert!(app.mouse);
-    }
-
-    #[test]
     fn edits_text_at_the_cursor() {
         let mut input = Input::default();
         input.insert_str("abc");
@@ -2574,6 +2516,31 @@ mod tests {
     }
 
     #[test]
+    fn settings_panel_pages_between_groups() {
+        let mut app = new_app();
+        app.open_settings();
+        assert_eq!(Group::ALL[app.settings_group], Group::Model);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(Group::ALL[app.settings_group], Group::Tools);
+        assert_eq!(app.settings_field, SettingKey::Tools.index());
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(Group::ALL[app.settings_group], Group::Model);
+        // Up/Down stay inside the page and wrap.
+        app.handle_key(key(KeyCode::Up));
+        let keys = SettingKey::in_group(Group::Model);
+        assert_eq!(app.settings_field, keys.last().unwrap().index());
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.settings_field, keys.first().unwrap().index());
+        // Paging forward from the last page wraps to the first.
+        for _ in 0..Group::ALL.len() - 1 {
+            app.handle_key(key(KeyCode::Tab));
+        }
+        assert_eq!(Group::ALL[app.settings_group], Group::Interface);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(Group::ALL[app.settings_group], Group::Model);
+    }
+
+    #[test]
     fn settings_panel_edits_and_saves() {
         let dir = crate::test_support::temp_dir("app-settings");
         let path = dir.join("config.json");
@@ -2586,8 +2553,10 @@ mod tests {
         for character in "deepseek-chat".chars() {
             app.handle_key(key(KeyCode::Char(character)));
         }
-        app.handle_key(key(KeyCode::Tab));
-        app.handle_key(key(KeyCode::Tab));
+        // Model -> Provider -> Base URL -> API Key, all on the first page.
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
         for character in "sk-test".chars() {
             app.handle_key(key(KeyCode::Char(character)));
         }
@@ -2640,9 +2609,9 @@ mod tests {
             PathBuf::from("/work/config.json"),
         );
         app.open_settings();
-        app.settings_field = 2;
+        app.settings_field = SettingKey::ApiKey.index();
         app.handle_paste("sk-pasted\r\n");
-        assert_eq!(app.settings_draft.field(2), "sk-pasted");
+        assert_eq!(app.settings_draft.field(SettingKey::ApiKey.index()), "sk-pasted");
         assert!(app.input.is_empty());
         app.settings_open = false;
         app.handle_paste("hello");
@@ -2655,7 +2624,7 @@ mod tests {
         let path = dir.join("config.json");
         let mut app = App::new(Settings::default(), PathBuf::from("/work"), path.clone());
         app.open_settings();
-        app.settings_field = 2;
+        app.settings_field = SettingKey::ApiKey.index();
         app.handle_paste("sk-pasted-key");
         app.handle_key(key(KeyCode::Enter));
         assert!(!app.settings_open);
@@ -3297,7 +3266,7 @@ mod completion_tests {
         assert_eq!(app.input.text(), "/theme dark");
 
         let mut app = new_app();
-        type_text(&mut app, "/model gpt-4o");
+        type_text(&mut app, "/model deepseek");
         assert!(app.completion.is_some());
     }
 
@@ -3356,10 +3325,10 @@ mod completion_tests {
             dir.clone(),
             dir.join("config.json"),
         );
-        type_text(&mut app, "/scoped-models gpt-4.1");
+        type_text(&mut app, "/scoped-models qwen");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
-        assert_eq!(app.settings.model, "gpt-4.1");
+        assert_eq!(app.settings.model, "qwen-max");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

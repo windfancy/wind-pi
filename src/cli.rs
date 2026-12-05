@@ -20,7 +20,7 @@ use crate::settings::Settings;
 use crate::tools::{ToolOutput, ToolRegistry};
 
 /// Runs the configured invocation.
-pub async fn run(config: Config) -> Result<()> {
+pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
     let mut trust = crate::trust::Trust::load();
     let project_resources = crate::trust::project_resources(&config.cwd);
     let trusted = match config.approve {
@@ -38,19 +38,8 @@ pub async fn run(config: Config) -> Result<()> {
             project_resources.len()
         );
     }
-    let loaded = if trusted {
-        Settings::load_layered(&config.cwd)
-    } else {
-        Settings::load()
-    };
-    let mut settings = match loaded {
-        Ok(settings) => settings,
-        Err(error) => {
-            eprintln!("wind-pi: warning: {error:#}; using defaults");
-            Settings::default()
-        }
-    };
-    settings.apply_env();
+    // `main` loaded the settings the trust decision allows and applied the
+    // environment; only this run's flags are layered on top.
     config.overrides.apply(&mut settings);
 
     let sessions_dir = match config.session_dir.clone() {
@@ -83,6 +72,11 @@ pub async fn run(config: Config) -> Result<()> {
                 allow_any: config.allow_any,
                 allow_private: config.allow_private,
                 allow_hosts: config.allow_hosts.clone(),
+                proxies: config.proxies.clone(),
+                read_roots: config.read_roots.clone(),
+                listen_any: config.listen_any,
+                net_probe: config.net_probe.clone(),
+                component_limits: config.component_limits.clone(),
             };
             let (wasm_tools, components) = crate::wasm::load_components_many_with_report(
                 &dirs,
@@ -374,7 +368,7 @@ async fn run_once(
     }
     if settings.api_key.trim().is_empty() {
         bail!(
-            "missing API key: set WIND_PI_API_KEY, pass --api-key, or run the TUI and use /config"
+            "missing API key: run `wind-pi config set api-key <key>`, set WIND_PI_API_KEY, or pass --api-key"
         );
     }
     let input = crate::input::expand(&config.cwd, &prompt);
@@ -502,7 +496,7 @@ async fn run_json(
     };
     if settings.api_key.trim().is_empty() {
         bail!(
-            "missing API key: set WIND_PI_API_KEY, pass --api-key, or run the TUI and use /config"
+            "missing API key: run `wind-pi config set api-key <key>`, set WIND_PI_API_KEY, or pass --api-key"
         );
     }
     let session = session.map(Mutex::new);
@@ -589,7 +583,7 @@ async fn run_rpc(
     } = context;
     if settings.api_key.trim().is_empty() {
         bail!(
-            "missing API key: set WIND_PI_API_KEY, pass --api-key, or run the TUI and use /config"
+            "missing API key: run `wind-pi config set api-key <key>`, set WIND_PI_API_KEY, or pass --api-key"
         );
     }
     let session = session.map(|session| Arc::new(Mutex::new(session)));

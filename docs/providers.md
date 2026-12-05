@@ -2,9 +2,13 @@
 
 ## 模型目录
 
-`src/models_data.rs` 由 `node scripts/gen-models.mjs --pi <pi 仓库>` 从 pi 的 provider 元数据生成，
-包含上下文窗口、输出上限、reasoning 标记与每百万 token 价格（输入/输出/缓存读）。
-`~/.wind-pi/models.json` 可覆盖或新增条目。`/session` 与 TUI footer 用这些价格估算费用。
+`src/providers.rs` 是手写维护的唯一来源：11 家国内预设（DeepSeek、百炼、智谱、月之暗面、火山方舟、
+混元、千帆、星火、硅基流动、MiniMax、阶跃星辰），每家列出模型 ID、上下文窗口、输出上限与 reasoning 标记。
+所有预设都走 OpenAI 兼容的 `/chat/completions`，所以只有一份 provider 实现，预设只提供端点、Key 环境变量名与元数据。
+
+单价字段（`cost_input` / `cost_output` / `cost_cache_read`，单位为 USD/百万 token）内置一律为 0：
+国内厂商按 CNY 计价，换算成 USD 只会给出误导性估算，因此 UI 不显示费用。
+需要在 `<程序目录>\models.json` 里覆盖对应模型并填价格后，`/session` 与 footer 才会估算费用。
 
 ## 选择
 
@@ -12,11 +16,12 @@
 
 | 值 | 协议 |
 | --- | --- |
-| `auto`（默认） | 按 base URL 与模型名推断 |
-| `openai` / `openai-completions` | OpenAI Chat Completions（兼容端点） |
-| `anthropic` / `anthropic-messages` | Anthropic Messages |
-| `google` / `google-generative-ai` | Google Generative AI |
-| `bedrock` / `bedrock-converse-stream` | Amazon Bedrock Converse |
+| `auto`（默认） | 按 base URL 与模型名推断，国内预设与自建端点都落到 OpenAI 兼容 |
+| `deepseek` `dashscope` `zhipu` `moonshot` `volcengine` `hunyuan` `qianfan` `spark` `siliconflow` `minimax` `stepfun` | 国内预设，协议全部是 OpenAI Chat Completions，别名见 `src/providers.rs` |
+| `openai` / `openai-completions` | 任意 OpenAI Chat Completions 兼容端点（自建 vLLM / LM Studio 等） |
+| `anthropic` / `anthropic-messages` | Anthropic Messages（保留实现） |
+| `google` / `google-generative-ai` | Google Generative AI（保留实现） |
+| `bedrock` / `bedrock-converse-stream` | Amazon Bedrock Converse（保留实现） |
 
 `auto` 规则（按顺序）：
 

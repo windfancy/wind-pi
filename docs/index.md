@@ -12,7 +12,7 @@ wind-pi 是用 Rust 复刻 pi 核心功能的极简编码智能体。本文档�
 | [sessions.md](sessions.md) | JSONL 会话格式、树、恢复、压缩、导入导出、分享 |
 | [tools.md](tools.md) | read / write / edit / bash / grep / find / ls / powershell |
 | [providers.md](providers.md) | OpenAI 兼容、Anthropic、Google、Bedrock、thinking、重试 |
-| [tui.md](tui.md) | 布局、键位、命令、主题、补全、鼠标、中止 |
+| [tui.md](tui.md) | 布局、键位、命令、主题、补全、复制、中止 |
 | [resources.md](resources.md) | skills、prompt templates、主题文件、keybindings.json |
 | [mcp.md](mcp.md) | MCP 服务器与项目信任 |
 | [extensions.md](extensions.md) | WASM 组件工具（Phase 2：网络/存储能力） |
@@ -22,7 +22,7 @@ wind-pi 是用 Rust 复刻 pi 核心功能的极简编码智能体。本文档�
 ## 快速约定
 
 - 二进制名：`wind-pi`。
-- 配置目录：默认 `~/.wind-pi`，可被 `WIND_PI_HOME` 覆盖；不可写时回退到 `%APPDATA%\wind-pi` 或当前目录的 `.wind-pi`。
+- 配置目录：默认 **exe 所在目录**（`config.json`、`skills/`、`components/` 与程序同级），可被 `WIND_PI_HOME` 覆盖；不可写时回退到 `~/.wind-pi`、`%APPDATA%\wind-pi` 或当前目录的 `.wind-pi`。
 - 交互界面：TUI（默认）；`--mode json|rpc` 用于自动化。
 - 消息、会话、事件格式尽量对齐 pi（camelCase、content blocks、`toolResult` 角色、JSONL 树）。
 - 项目资源（settings、MCP、组件、skills）需要信任后才加载。

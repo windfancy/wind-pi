@@ -1,45 +1,39 @@
 //! Persistent agent settings: defaults, config file, environment overrides,
 //! and the editable draft used by the TUI settings panel.
 
+use std::collections::BTreeMap;
 use std::env;
 
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::ai::types::Model;
 use crate::compaction::CompactionSettings;
 
-pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
+pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
+pub const DEFAULT_MODEL: &str = "deepseek-chat";
 pub const DEFAULT_MAX_TURNS: usize = 0;
 
-/// Fields shown in the settings panel, in order.
-pub const SETTINGS_FIELDS: [&str; 15] = [
-    "Model",
-    "Base URL",
-    "API Key",
-    "Max tokens",
-    "Temperature",
-    "Max turns",
-    "Context tokens",
-    "Thinking",
-    "Font size (px)",
-    "Provider",
-    "Theme",
-    "Compaction",
-    "Reserve tokens",
-    "Keep recent",
-    "Scoped models",
-];
+mod spec;
+pub use spec::{Group, Kind, SettingKey};
+
+/// Splits a comma- or semicolon-separated list, trimming blanks.
+pub(crate) fn split_list(text: &str) -> Vec<String> {
+    text.split([',', ';'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 /// Everything the agent needs to talk to a provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// `auto`, `openai`, `anthropic`, `google`, or `bedrock`.
+    /// A domestic preset id (`deepseek`, `dashscope`, `zhipu`, ...), `openai`,
+    /// `anthropic`, `google`, `bedrock`, or `auto`.
     pub provider: Option<String>,
     /// TUI theme name (`dark`, `light`, `none`).
     pub theme: Option<String>,
@@ -51,6 +45,9 @@ pub struct Settings {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    /// Working directory used when `-C/--cwd` is not given. `None` keeps the
+    /// directory wind-pi was started in.
+    pub workdir: Option<String>,
     /// Empty means the provider default.
     pub max_tokens: Option<u32>,
     /// Empty means the provider default.
@@ -62,6 +59,66 @@ pub struct Settings {
     /// 0 disables pruning and compaction.
     pub context_tokens: Option<u32>,
     pub compaction: CompactionSettings,
+    // --- agent behaviour (mirrors the matching command-line options) ---
+    /// Tool patterns from `-t/--tools`. Command-line values replace this list.
+    pub tools: Option<Vec<String>>,
+    /// Tool patterns from `-xt/--exclude-tools`.
+    pub exclude_tools: Option<Vec<String>>,
+    pub no_tools: Option<bool>,
+    pub no_builtin_tools: Option<bool>,
+    /// WASM component directory (`--components`).
+    pub components: Option<String>,
+    pub no_components: Option<bool>,
+    pub no_mcp: Option<bool>,
+    /// Extra skill file/directory (`--skill`).
+    pub skills: Option<Vec<String>>,
+    /// Extra prompt template file/directory (`--prompt-template`).
+    pub prompt_templates: Option<Vec<String>>,
+    pub no_skills: Option<bool>,
+    pub no_prompt_templates: Option<bool>,
+    pub no_themes: Option<bool>,
+    pub system_prompt: Option<String>,
+    pub append_system_prompt: Option<Vec<String>>,
+    pub no_context_files: Option<bool>,
+    /// Shell used by the bash tool (also `WIND_PI_SHELL`).
+    pub shell: Option<String>,
+    // --- scope and permission ---
+    /// Allowed hosts, `*.suffix`, or CIDR (`--allow-host`).
+    pub allow_hosts: Option<Vec<String>>,
+    pub allow_private: Option<bool>,
+    pub allow_any: Option<bool>,
+    /// `none` / `low` / `medium` / `high` / `critical` (`--allow-risk`).
+    pub allow_risk: Option<String>,
+    /// Directories generic file access is allowed under (`--allow-dir`).
+    pub allow_dirs: Option<Vec<String>>,
+    pub listen_any: Option<bool>,
+    pub net_probe: Option<String>,
+    pub proxies: Option<Vec<String>>,
+    pub proxy_file: Option<String>,
+    /// Per-component resource policy keyed by component id.
+    pub component_limits: Option<BTreeMap<String, ComponentLimitSetting>>,
+    /// Whether this project is trusted without asking (`--approve`).
+    pub approve: Option<bool>,
+    // --- session and output ---
+    /// Session storage directory (`--session-dir`).
+    pub session_dir: Option<String>,
+    pub no_session: Option<bool>,
+    /// `text` / `json` / `rpc` (`--mode`).
+    pub mode: Option<String>,
+    // --- interface ---
+    pub verbose: Option<bool>,
+    /// ANSI colours; `false` matches `--no-color` and `NO_COLOR`.
+    pub color: Option<bool>,
+}
+
+/// One entry of `component_limits`, as stored in the config file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComponentLimitSetting {
+    /// How many instances of this component may run at once.
+    pub instances: Option<usize>,
+    /// Memory ceiling per instance.
+    pub memory_mb: Option<usize>,
 }
 
 impl Default for Settings {
@@ -74,12 +131,45 @@ impl Default for Settings {
             model: DEFAULT_MODEL.to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
             api_key: String::new(),
+            workdir: None,
             max_tokens: None,
             temperature: None,
             thinking: None,
             max_turns: DEFAULT_MAX_TURNS,
             context_tokens: None,
             compaction: CompactionSettings::default(),
+            tools: None,
+            exclude_tools: None,
+            no_tools: None,
+            no_builtin_tools: None,
+            components: None,
+            no_components: None,
+            no_mcp: None,
+            skills: None,
+            prompt_templates: None,
+            no_skills: None,
+            no_prompt_templates: None,
+            no_themes: None,
+            system_prompt: None,
+            append_system_prompt: None,
+            no_context_files: None,
+            shell: None,
+            allow_hosts: None,
+            allow_private: None,
+            allow_any: None,
+            allow_risk: None,
+            allow_dirs: None,
+            listen_any: None,
+            net_probe: None,
+            proxies: None,
+            proxy_file: None,
+            component_limits: None,
+            approve: None,
+            session_dir: None,
+            no_session: None,
+            mode: None,
+            verbose: None,
+            color: None,
         }
     }
 }
@@ -153,9 +243,12 @@ impl Settings {
     /// The config file path.
     ///
     /// `WIND_PI_HOME` (or the legacy `PI_RUST_HOME`) names the directory
-    /// directly. Otherwise the first writable candidate wins (`~/.wind-pi`,
-    /// then `%APPDATA%\wind-pi` on Windows, then the working directory), so a
-    /// sandbox that blocks the home directory still finds a place to save.
+    /// directly. Otherwise the first writable candidate wins: the directory
+    /// holding the executable (the release layout — `config.json`, `skills/`,
+    /// `components/`, `sessions/` all sit beside the binary), then
+    /// `~/.wind-pi`, then `%APPDATA%\wind-pi` on Windows, then the working
+    /// directory — so a sandbox that blocks the home directory still finds a
+    /// place to save.
     pub fn default_path() -> PathBuf {
         if let Some(home) = env::var_os("WIND_PI_HOME").or_else(|| env::var_os("PI_RUST_HOME")) {
             return PathBuf::from(home).join("config.json");
@@ -207,6 +300,31 @@ impl Settings {
             .and_then(|value| value.parse().ok())
         {
             self.context_tokens = Some(value);
+        }
+        if let Some(value) = env_value(&["WIND_PI_WORKDIR", "PI_RUST_WORKDIR"]) {
+            self.workdir = Some(value);
+        }
+        if let Some(value) = env_value(&["WIND_PI_COMPONENTS", "PI_RUST_COMPONENTS"]) {
+            self.components = Some(value);
+        }
+        if let Some(value) = env_value(&["WIND_PI_SHELL", "PI_RUST_SHELL"]) {
+            self.shell = Some(value);
+        }
+        if let Some(value) = env_value(&["WIND_PI_ALLOW_RISK", "PI_RUST_ALLOW_RISK"]) {
+            self.allow_risk = Some(value);
+        }
+        if let Some(value) = env_value(&["WIND_PI_ALLOW_HOST", "PI_RUST_ALLOW_HOST"]) {
+            self.allow_hosts = Some(split_list(&value));
+        }
+        if let Some(value) = env_value(&["WIND_PI_ALLOW_DIR", "PI_RUST_ALLOW_DIR"]) {
+            self.allow_dirs = Some(split_list(&value));
+        }
+        if let Some(value) = env_value(&["WIND_PI_MODE", "PI_RUST_MODE"]) {
+            self.mode = Some(value);
+        }
+        // `NO_COLOR` is a cross-tool convention: any value means "no colour".
+        if env::var_os("NO_COLOR").is_some() {
+            self.color = Some(false);
         }
     }
 
@@ -276,28 +394,93 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Candidate config directories, preferred first. The pre-rename `.pi-rust`
-/// locations are appended so an existing setup keeps working (the new
-/// `.wind-pi` locations are always tried first).
+/// Candidate config directories, preferred first.
+///
+/// The executable's own directory comes first so a deployed copy is
+/// self-contained: `config.json`, `skills/`, `prompt-templates/`,
+/// `components/` and `sessions/` are all resolved relative to the directory
+/// returned here. The per-user locations follow as fallbacks, and the
+/// pre-rename `.pi-rust` ones are appended so an existing setup keeps working
+/// (the new `.wind-pi` locations are always tried first).
 fn config_dirs() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let app_data = env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let app_data = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    config_dirs_for(
+        exe_dir(),
+        home_dir(),
+        app_data,
+        env::current_dir().ok(),
+    )
+}
+
+/// The order and legacy mapping of [`config_dirs`], with every input explicit
+/// so the precedence is testable without touching the real environment.
+fn config_dirs_for(
+    exe: Option<PathBuf>,
+    home: Option<PathBuf>,
+    app_data: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = home_dir() {
+    if let Some(dir) = exe {
+        dirs.push(dir);
+    }
+    if let Some(home) = home {
         dirs.push(home.join(".wind-pi"));
     }
-    #[cfg(windows)]
-    if let Some(appdata) = env::var_os("APPDATA") {
-        dirs.push(PathBuf::from(appdata).join("wind-pi"));
+    if let Some(app_data) = app_data {
+        // Both `%APPDATA%\wind-pi` and `$XDG_CONFIG_HOME/wind-pi` use the
+        // same leaf name.
+        dirs.push(app_data.join("wind-pi"));
     }
-    #[cfg(not(windows))]
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
-        dirs.push(PathBuf::from(xdg).join("wind-pi"));
-    }
-    if let Ok(cwd) = env::current_dir() {
+    if let Some(cwd) = cwd {
         dirs.push(cwd.join(".wind-pi"));
     }
-    let current = dirs.clone();
-    dirs.extend(current.into_iter().map(|dir| legacy_dir(&dir)));
+    // Only the dotted `.wind-pi` entries have a `.pi-rust` predecessor; the
+    // executable directory is never renamed.
+    let legacy: Vec<PathBuf> = dirs
+        .iter()
+        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some(".wind-pi"))
+        .map(|dir| legacy_dir(dir))
+        .collect();
+    dirs.extend(legacy);
     dirs
+}
+
+/// The directory of the running executable, home of the release layout.
+///
+/// `cargo run` and `cargo test` place the executable under `target/<profile>/`
+/// (or `target/<profile>/deps/`). Adopting that directory would write config,
+/// sessions and probes into build output, where `cargo clean` removes them and
+/// the next build silently starts from defaults, so build directories are
+/// skipped and the per-user candidates below take over. A release binary
+/// dropped in `target/` on purpose still counts as a build directory — put it
+/// beside the data instead.
+fn exe_dir() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    if is_cargo_build_dir(&dir) {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Matches `…/target/debug`, `…/target/release`, `…/target/debug/deps` and the
+/// other profile directories Cargo creates.
+fn is_cargo_build_dir(dir: &Path) -> bool {
+    fn name(path: &Path) -> Option<&str> {
+        path.file_name().and_then(|value| value.to_str())
+    }
+    match name(dir) {
+        Some("debug" | "release") => dir.parent().and_then(name) == Some("target"),
+        Some("deps") => dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(name) == Some("target"),
+        _ => false,
+    }
 }
 
 /// Maps `<root>/.wind-pi` to `<root>/.pi-rust` (the pre-rename directory).
@@ -326,35 +509,22 @@ fn env_value(names: &[&str]) -> Option<String> {
         .find(|value| !value.trim().is_empty())
 }
 
-/// A text buffer per settings field while the panel is open.
+/// A text buffer per setting while the panel is open.
+///
+/// `base` is the settings the panel opened with: saving rewrites only the
+/// fields the panel exposes, so options edited through `wind-pi config set`
+/// survive a trip through the TUI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsDraft {
-    values: [String; SETTINGS_FIELDS.len()],
-    compaction: CompactionSettings,
+    values: Vec<String>,
+    base: Settings,
 }
 
 impl From<&Settings> for SettingsDraft {
     fn from(settings: &Settings) -> Self {
-        let optional = |value: Option<String>| value.unwrap_or_default();
         Self {
-            values: [
-                settings.model.clone(),
-                settings.base_url.clone(),
-                settings.api_key.clone(),
-                optional(settings.max_tokens.map(|value| value.to_string())),
-                optional(settings.temperature.map(|value| value.to_string())),
-                settings.max_turns.to_string(),
-                optional(settings.context_tokens.map(|value| value.to_string())),
-                settings.thinking.clone().unwrap_or_default(),
-                optional(settings.font_size.map(|size| size.to_string())),
-                settings.provider.clone().unwrap_or_default(),
-                settings.theme.clone().unwrap_or_default(),
-                if settings.compaction.enabled { "true".into() } else { "false".into() },
-                settings.compaction.reserve_tokens.to_string(),
-                settings.compaction.keep_recent_tokens.to_string(),
-                settings.scoped_models.as_ref().map(|models| models.join(",")).unwrap_or_default(),
-            ],
-            compaction: settings.compaction.clone(),
+            values: SettingKey::ALL.iter().map(|key| key.get(settings)).collect(),
+            base: settings.clone(),
         }
     }
 }
@@ -370,101 +540,16 @@ impl SettingsDraft {
             .expect("settings field index is in range")
     }
 
-    /// Validates the draft and builds settings; empty numeric fields mean unset.
+    /// Validates every field and rebuilds the settings, keeping the values the
+    /// panel does not show.
     pub fn to_settings(&self) -> Result<Settings> {
-        if self.values[0].trim().is_empty() {
-            bail!("model must not be empty");
+        let mut settings = self.base.clone();
+        for (index, key) in SettingKey::ALL.iter().enumerate() {
+            let raw = self.values.get(index).map_or("", String::as_str);
+            key.set(&mut settings, raw)?;
         }
-        if self.values[1].trim().is_empty() {
-            bail!("base URL must not be empty");
-        }
-        let max_tokens = parse_optional(&self.values[3], "max tokens")?;
-        let temperature = parse_optional(&self.values[4], "temperature")?;
-        let max_turns = match self.values[5].trim() {
-            "" => DEFAULT_MAX_TURNS,
-            value => value
-                .parse()
-                .context("max turns must be a whole number")?,
-        };
-        let context_tokens = parse_optional(&self.values[6], "context tokens")?;
-        let font_size = parse_optional::<u16>(&self.values[8], "font size")?.filter(|size| *size > 0);
-        let provider = match self.values[9].trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => None,
-            value @ ("openai" | "anthropic" | "google" | "bedrock") => Some(value.to_string()),
-            _ => bail!("provider must be auto, openai, anthropic, google, or bedrock"),
-        };
-        let theme = match self.values[10].trim() {
-            "" => None,
-            value => Some(value.to_string()),
-        };
-        let compaction_enabled = match self.values[11].trim().to_ascii_lowercase().as_str() {
-            "" | "true" | "1" | "yes" | "on" => true,
-            "false" | "0" | "no" | "off" => false,
-            _ => bail!("compaction must be true or false"),
-        };
-        let reserve_tokens = match self.values[12].trim() {
-            "" => self.compaction.reserve_tokens,
-            value => value.parse().context("reserve tokens must be a whole number")?,
-        };
-        let keep_recent_tokens = match self.values[13].trim() {
-            "" => self.compaction.keep_recent_tokens,
-            value => value.parse().context("keep recent tokens must be a whole number")?,
-        };
-        let scoped_models = match self.values[14].trim() {
-            "" | "all" => None,
-            value => Some(
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-            ),
-        };
-        let thinking = match self.values[7].trim() {
-            "" => None,
-            value => {
-                const LEVELS: [&str; 7] = [
-                    "off", "minimal", "low", "medium", "high", "xhigh", "max",
-                ];
-                if !LEVELS.contains(&value) {
-                    bail!(
-                        "thinking must be one of off, minimal, low, medium, high, xhigh, max"
-                    );
-                }
-                Some(value.to_string())
-            }
-        };
-        Ok(Settings {
-            model: self.values[0].trim().to_string(),
-            base_url: self.values[1].trim().to_string(),
-            api_key: self.values[2].trim().to_string(),
-            max_tokens,
-            temperature,
-            thinking,
-            max_turns,
-            context_tokens,
-            font_size,
-            compaction: CompactionSettings {
-                enabled: compaction_enabled,
-                reserve_tokens,
-                keep_recent_tokens,
-            },
-            provider,
-            theme,
-            scoped_models,
-        })
+        Ok(settings)
     }
-}
-
-fn parse_optional<T: FromStr>(text: &str, label: &str) -> Result<Option<T>> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    text.parse()
-        .map(Some)
-        .map_err(|_| anyhow::anyhow!("{label} must be a number"))
 }
 
 /// Recursively overlays JSON objects; scalars and arrays replace the base.
@@ -488,12 +573,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_executable_directory_comes_before_the_per_user_ones() {
+        let dirs = config_dirs_for(
+            Some(PathBuf::from("/app/wind-pi")),
+            Some(PathBuf::from("/home/u")),
+            Some(PathBuf::from("/home/u/.config")),
+            Some(PathBuf::from("/work")),
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/app/wind-pi"),
+                PathBuf::from("/home/u/.wind-pi"),
+                PathBuf::from("/home/u/.config/wind-pi"),
+                PathBuf::from("/work/.wind-pi"),
+                // Only the dotted entries have a pre-rename predecessor; the
+                // executable directory would otherwise map to its parent.
+                PathBuf::from("/home/u/.pi-rust"),
+                PathBuf::from("/work/.pi-rust"),
+            ]
+        );
+    }
+
+    #[test]
+    fn cargo_build_directories_are_not_adopted() {
+        assert!(is_cargo_build_dir(Path::new("/p/target/debug")));
+        assert!(is_cargo_build_dir(Path::new("/p/target/release")));
+        assert!(is_cargo_build_dir(Path::new("/p/target/debug/deps")));
+        assert!(!is_cargo_build_dir(Path::new("/p/wind-pi")));
+        assert!(!is_cargo_build_dir(Path::new("/p/target/thing/debug")));
+        // `debug` on its own is an ordinary directory name.
+        assert!(!is_cargo_build_dir(Path::new("/p/debug")));
+    }
+
+    fn draft_with(values: &[(SettingKey, &str)]) -> SettingsDraft {
+        let mut draft = SettingsDraft::from(&Settings::default());
+        for (key, value) in values {
+            *draft.field_mut(key.index()) = (*value).to_string();
+        }
+        draft
+    }
+
+    #[test]
     fn saves_and_loads_a_config_file() {
         let dir = crate::test_support::temp_dir("settings");
         let path = dir.join("config.json");
         let settings = Settings {
-            provider: None,
-            theme: None,
             model: "deepseek-chat".to_string(),
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: "sk-test".to_string(),
@@ -501,10 +626,19 @@ mod tests {
             temperature: Some(0.2),
             thinking: Some("high".to_string()),
             font_size: Some(16),
-            scoped_models: None,
+            workdir: Some("D:////work".to_string()),
             max_turns: 12,
             context_tokens: Some(64_000),
-            compaction: CompactionSettings::default(),
+            allow_hosts: Some(vec!["example.com".to_string()]),
+            allow_risk: Some("high".to_string()),
+            component_limits: Some(std::collections::BTreeMap::from([(
+                "wt.cve".to_string(),
+                ComponentLimitSetting {
+                    instances: Some(1),
+                    memory_mb: Some(512),
+                },
+            )])),
+            ..Settings::default()
         };
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), settings);
@@ -522,8 +656,6 @@ mod tests {
     #[test]
     fn draft_round_trips_settings() {
         let settings = Settings {
-            provider: None,
-            theme: None,
             model: "m".to_string(),
             base_url: "http://localhost:8000/v1".to_string(),
             api_key: "k".to_string(),
@@ -531,26 +663,41 @@ mod tests {
             temperature: Some(0.5),
             thinking: Some("low".to_string()),
             font_size: Some(15),
-            scoped_models: None,
             max_turns: 3,
             context_tokens: Some(32_000),
-            compaction: CompactionSettings::default(),
+            tools: Some(vec!["read".to_string(), "grep".to_string()]),
+            allow_dirs: Some(vec!["D:////db".to_string()]),
+            ..Settings::default()
         };
         let draft = SettingsDraft::from(&settings);
         assert_eq!(draft.to_settings().unwrap(), settings);
     }
 
     #[test]
-    fn draft_rejects_invalid_numbers() {
-        let mut draft = SettingsDraft {
-            values: std::array::from_fn(|_| String::new()),
-            compaction: CompactionSettings::default(),
+    fn draft_keeps_options_the_panel_does_not_show() {
+        // Saving the panel must not reset values set through `config set`.
+        let settings = Settings {
+            proxies: Some(vec!["socks5://127.0.0.1:1080".to_string()]),
+            no_mcp: Some(true),
+            session_dir: Some("D:////sessions".to_string()),
+            ..Settings::default()
         };
-        draft.values[0] = "m".into();
-        draft.values[1] = "u".into();
-        draft.values[3] = "many".into();
-        draft.values[5] = "5".into();
-        draft.values[6] = "8".into();
+        let mut draft = SettingsDraft::from(&settings);
+        *draft.field_mut(SettingKey::Model.index()) = "other-model".into();
+        let saved = draft.to_settings().unwrap();
+        assert_eq!(saved.model, "other-model");
+        assert_eq!(saved.proxies, settings.proxies);
+        assert_eq!(saved.no_mcp, Some(true));
+        assert_eq!(saved.session_dir, settings.session_dir);
+    }
+
+    #[test]
+    fn draft_rejects_invalid_numbers() {
+        let draft = draft_with(&[
+            (SettingKey::Model, "m"),
+            (SettingKey::BaseUrl, "u"),
+            (SettingKey::MaxTokens, "many"),
+        ]);
         assert!(
             draft
                 .to_settings()
@@ -562,13 +709,11 @@ mod tests {
 
     #[test]
     fn empty_numeric_fields_mean_provider_defaults() {
-        let mut draft = SettingsDraft {
-            values: std::array::from_fn(|_| String::new()),
-            compaction: CompactionSettings::default(),
-        };
-        draft.values[0] = "m".into();
-        draft.values[1] = "u".into();
-        draft.values[4] = "  ".into();
+        let draft = draft_with(&[
+            (SettingKey::Model, "m"),
+            (SettingKey::BaseUrl, "u"),
+            (SettingKey::Temperature, "  "),
+        ]);
         let settings = draft.to_settings().unwrap();
         assert_eq!(settings.max_tokens, None);
         assert_eq!(settings.temperature, None);
@@ -579,7 +724,8 @@ mod tests {
     #[test]
     fn context_budget_defaults_and_disables() {
         let mut settings = Settings::default();
-        // gpt-4o-mini is in the built-in catalog, so its window applies.
+        // The default model (deepseek-chat) is in the built-in catalog, so its
+        // window applies.
         assert_eq!(settings.context_budget(), 128_000);
         settings.context_tokens = Some(0);
         assert_eq!(settings.context_budget(), 0);
@@ -590,6 +736,37 @@ mod tests {
         settings.model = "some-unlisted-model".to_string();
         assert_eq!(settings.context_budget(), 0);
         assert!(settings.model_window_unknown());
+    }
+
+    #[test]
+    fn defaults_track_the_first_domestic_preset() {
+        let preset = crate::providers::default_preset();
+        assert_eq!(DEFAULT_BASE_URL, preset.base_url);
+        assert_eq!(DEFAULT_MODEL, crate::providers::default_model(preset));
+        assert!(crate::models::ModelCatalog::from_models(crate::providers::catalog())
+            .find(DEFAULT_MODEL)
+            .is_some());
+    }
+
+    #[test]
+    fn draft_maps_provider_aliases_to_preset_ids() {
+        let draft = draft_with(&[
+            (SettingKey::Model, "qwen-plus"),
+            (SettingKey::BaseUrl, "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            (SettingKey::Provider, "qwen"),
+            (SettingKey::Workdir, "D:////src"),
+        ]);
+        let settings = draft.to_settings().unwrap();
+        assert_eq!(settings.provider.as_deref(), Some("dashscope"));
+        assert_eq!(settings.workdir.as_deref(), Some("D:////src"));
+        let bogus = draft_with(&[(SettingKey::Provider, "bogus-vendor")]);
+        assert!(
+            bogus
+                .to_settings()
+                .unwrap_err()
+                .to_string()
+                .contains("provider must be")
+        );
     }
 
     #[test]

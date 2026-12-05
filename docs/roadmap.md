@@ -29,7 +29,7 @@
 - 运行时控制：`/tools on|off`、`/components`、`/mcp reload`、`/trust on|off`、`/cd`、`/theme <path>`。
 - MCP stdio 客户端：`tools/list` 自动注册，工具名 `mcp__<server>__<tool>`。
 - 项目信任：`--approve` / `--no-approve` / `/trust`，未信任时跳过项目 settings、MCP、组件与 skills。
-- 模型目录由 pi 元数据生成（`scripts/gen-models.mjs`），含单价与费用估算。
+- 模型目录手写在 `src/providers.rs`（国内 11 家预设）；单价按 USD 字段留空，需要时在 `models.json` 覆盖。
 
 ### 会话与配置
 
@@ -54,7 +54,7 @@
 | 项目信任（trust） | 有 | 有（settings/MCP/组件/skills） | 完成 |
 | 图片剪贴板粘贴/终端内渲染 | 有 | 仅 `@图片` 与 read 图片 | 中 |
 | TUI markdown/diff | 有 | 有（基础） | — |
-| TUI 主题/鼠标 | 有 | 有（基础） | — |
+| TUI 主题/鼠标 | 有 | 主题有；不捕获鼠标（键盘滚动） | — |
 | 多行编辑器/补全 | 有 | 有（基础） | — |
 | 会话选择器搜索/重命名/删除 | 有 | 有 | — |
 | `/tree` 交互式树导航 | 有 | 有（过滤/移动/checkout） | 完成 |
