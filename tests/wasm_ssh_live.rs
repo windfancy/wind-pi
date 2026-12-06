@@ -38,25 +38,26 @@ async fn ssh_batch_attempt_reaches_auth_decision_on_live_target() {
     let mut scope = Scope::default();
     scope.allow_hosts.push(host.clone());
 
+    let fp = std::env::var("SSH_TEST_FP").ok();
     let tools = load_components(&component_dir(), data_dir(), &scope, RiskLevel::High);
     let registry = ToolRegistry::new(tools);
+    let mut args = json!({
+        "host": host,
+        "port": 22,
+        "credentials": [{ "user": user, "pass": pass }],
+        "timeout_secs": 2,
+        "segment": 0
+    });
+    if let Some(fp) = &fp {
+        args["host_key_fingerprint"] = json!(fp);
+    }
     let output = registry
-        .execute(
-            "auth_ssh",
-            &json!({
-                "host": host,
-                "port": 22,
-                "credentials": [{ "user": user, "pass": pass }],
-                "timeout_secs": 2,
-                "segment": 0
-            }),
-            &ToolContext::new("."),
-        )
+        .execute("auth_ssh", &args, &ToolContext::new("."))
         .await;
 
-    assert!(!output.is_error, "tool error: {}", output.text);
     println!("SSH LIVE OUTPUT: {}", output.text);
     println!("SSH LIVE DETAIL: {:?}", output.details);
+    assert!(!output.is_error, "tool error: {}", output.text);
 
     let hit_ok = output
         .details

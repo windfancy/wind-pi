@@ -101,6 +101,21 @@ impl io::poll::Host for HostState {
     }
 }
 
+impl random::random::Host for HostState {
+    fn get_random_bytes(&mut self, len: u64) -> Result<Vec<u8>, wasmtime::Error> {
+        let n = usize::try_from(len).map_err(|_| wasmtime::Error::msg("random length too large"))?;
+        let mut buf = vec![0u8; n];
+        getrandom::getrandom(&mut buf).map_err(|e| wasmtime::Error::msg(format!("getrandom: {e}")))?;
+        Ok(buf)
+    }
+
+    fn get_random_u64(&mut self) -> Result<u64, wasmtime::Error> {
+        let mut buf = [0u8; 8];
+        getrandom::getrandom(&mut buf).map_err(|e| wasmtime::Error::msg(format!("getrandom: {e}")))?;
+        Ok(u64::from_le_bytes(buf))
+    }
+}
+
 impl random::insecure_seed::Host for HostState {
     fn insecure_seed(&mut self) -> Result<(u64, u64), wasmtime::Error> {
         // 只用于 HashMap 的 DoS 防护，不要求密码学安全。

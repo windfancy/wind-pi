@@ -725,6 +725,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     add!(io::error);
     add!(io::poll);
     add!(io::streams);
+    // 密码学安全随机：getrandom / SSH 临时密钥等需要 wasi:random/random。
+    add!(random::random);
     add!(random::insecure_seed);
     add!(cli::environment);
     add!(cli::exit);

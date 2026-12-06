@@ -34,6 +34,7 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "process
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 unicode-width = "=0.2.3"
 native-tls = "=0.2.18"
+getrandom = "=0.2.17"
 x509-parser = "=0.16.0"
 url = "=2.5.9"
 wasmparser = "=0.247.0"
