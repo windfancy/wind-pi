@@ -5,14 +5,14 @@ mod markdown;
 mod theme;
 mod ui;
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
@@ -23,8 +23,10 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
-    CONSOLE_FONT_INFOEX, COORD, GetConsoleCP, GetConsoleOutputCP, GetCurrentConsoleFontEx,
-    GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleOutputCP, SetCurrentConsoleFontEx,
+    CONSOLE_FONT_INFOEX, COORD, ENABLE_EXTENDED_FLAGS, ENABLE_MOUSE_INPUT, ENABLE_QUICK_EDIT_MODE,
+    GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, GetCurrentConsoleFontEx, GetStdHandle,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
+    SetCurrentConsoleFontEx,
 };
 
 use crate::agent::summary::summarize_call;
@@ -48,6 +50,7 @@ pub struct TuiSession {
     pub system_prompt: String,
     pub messages: Vec<Message>,
     pub resources: crate::resources::Resources,
+    pub memory: crate::memory::Memory,
     pub trusted: bool,
     pub mcp: Vec<crate::mcp::ServerReport>,
     pub components: Vec<crate::wasm::ComponentReport>,
@@ -64,6 +67,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         system_prompt,
         messages,
         resources,
+        memory,
         trusted,
         mcp,
         components,
@@ -93,6 +97,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
     let initial_font = settings.font_size;
     let mut app = App::new(settings, config.cwd.clone(), Settings::default_path());
     app.set_resources(resources);
+    app.set_memory(memory);
     app.mcp = mcp;
     app.components = components;
     let keybindings_path = Settings::default_path().with_file_name("keybindings.json");
@@ -148,7 +153,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         tokio::select! {
             key_event = key_rx.recv() => {
                 let Some(key_event) = key_event else { break };
-                redraw = true;
+                redraw = repaints(&key_event);
                 match key_event {
                     Event::Key(key) => match app.handle_key(key) {
                         Action::None => {}
@@ -171,6 +176,9 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 lines.push(format!("  [{mark}] {name}"));
                             }
                             lines.push("  toggle with /tools on|off <names>".to_string());
+                            if let Some(grants) = app.grants.summary() {
+                                lines.push(format!("  approved this session: {grants}"));
+                            }
                             app.push_notice(lines.join("\n"));
                         }
                         Action::SetTools { enabled, names } => {
@@ -203,10 +211,19 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 );
                             }
                             for component in &app.components {
+                                // The prompt-section flag matters at a glance: a
+                                // component that injects text can change how the
+                                // model behaves even before its tools are called.
+                                let prompt = if component.prompt_section.is_some() {
+                                    ", adds system prompt"
+                                } else {
+                                    ""
+                                };
                                 lines.push(format!(
-                                    "  {}  ({} tool(s))",
+                                    "  {}  ({} tool(s){})",
                                     component.id,
-                                    component.tools.len()
+                                    component.tools.len(),
+                                    prompt
                                 ));
                                 for tool in &component.tools {
                                     lines.push(format!(
@@ -217,6 +234,74 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 }
                             }
                             app.push_notice(lines.join("\n"));
+                        }
+                        Action::Remember(text) => {
+                            match app.memory.remember(
+                                &text,
+                                Vec::new(),
+                                "user",
+                                crate::memory::MemoryScope::Project,
+                            ) {
+                                Ok(entry) => {
+                                    rebuild_prompt(&mut app, &mut session_state, &config);
+                                    app.push_notice(format!(
+                                        "remembered [{}] {}",
+                                        entry.id, entry.text
+                                    ));
+                                }
+                                Err(error) => app.push_error(format!("memory: {error:#}")),
+                            }
+                        }
+                        Action::MemoryAccept(id) => {
+                            let result = if id == "all" {
+                                app.memory.accept_all().map(|accepted| accepted.len())
+                            } else {
+                                app.memory
+                                    .accept(&id)
+                                    .map(|entry| usize::from(entry.is_some()))
+                            };
+                            match result {
+                                Ok(0) => app.push_notice("nothing to accept"),
+                                Ok(count) => {
+                                    // The prompt is regenerated, not appended to:
+                                    // a second accept must not stack a second
+                                    // `<memory>` block.
+                                    rebuild_prompt(&mut app, &mut session_state, &config);
+                                    app.push_notice(format!("accepted {count} memory entr(y/ies)"));
+                                }
+                                Err(error) => app.push_error(format!("memory: {error:#}")),
+                            }
+                        }
+                        Action::MemoryReject(id) => {
+                            let rejected = if id == "all" {
+                                let ids: Vec<String> = app
+                                    .memory
+                                    .pending()
+                                    .iter()
+                                    .map(|entry| entry.id.clone())
+                                    .collect();
+                                ids.into_iter()
+                                    .filter(|id| app.memory.reject(id).unwrap_or(false))
+                                    .count()
+                            } else {
+                                usize::from(app.memory.reject(&id).unwrap_or(false))
+                            };
+                            if rejected == 0 {
+                                app.push_notice("nothing to reject");
+                            } else {
+                                app.push_notice(format!("rejected {rejected} candidate(s)"));
+                            }
+                            app.mark_dirty();
+                        }
+                        Action::MemoryForget(id) => {
+                            match app.memory.forget(&id) {
+                                Ok(false) => app.push_notice(format!("no memory entry {id}")),
+                                Ok(true) => {
+                                    rebuild_prompt(&mut app, &mut session_state, &config);
+                                    app.push_notice(format!("forgot {id}"));
+                                }
+                                Err(error) => app.push_error(format!("memory: {error:#}")),
+                            }
                         }
                         Action::McpReload => {
                             let config_dir = Settings::default_path()
@@ -265,6 +350,10 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                         ),
                                     );
                                     app.set_resources(resources);
+                                    // Project memory belongs to the directory,
+                                    // so moving to another checkout loads that
+                                    // checkout's facts.
+                                    app.set_memory(load_memory(&config, &dir));
                                     let context_files = if config.no_context_files {
                                         Vec::new()
                                     } else {
@@ -281,10 +370,14 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                         prompt.push_str("\n\n");
                                         prompt.push_str(extra);
                                     }
-                                    if let Some(section) = app.resources.prompt_section() {
-                                        prompt.push_str("\n\n");
-                                        prompt.push_str(&section);
-                                    }
+                                    crate::prompt::append_sections(
+                                        &mut prompt,
+                                        [
+                                            app.resources.prompt_section(),
+                                            session_state.tools.prompt_section(),
+                                            app.memory_section(),
+                                        ],
+                                    );
                                     session_state.system_prompt = prompt;
                                     app.push_notice(format!(
                                         "working directory: {} (the session keeps its original folder)",
@@ -357,6 +450,12 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                         }
                         Action::NewSession => {
+                            // The session is ending, which is the moment memory
+                            // is for: ask what is worth keeping before the
+                            // transcript is dropped. It runs in the background
+                            // and only stages candidates.
+                            let ending = session_state.context.lock().await.messages.clone();
+                            spawn_memory_extraction(&app, &session_state, ending, memory_source(&app));
                             if let Some(session) = &session_state.session {
                                 let sessions_dir = config
                                     .session_dir
@@ -386,6 +485,11 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             let session = session_state.session.clone();
                             let compaction = app.settings.compaction.clone();
                             let ui_tx = session_state.ui_tx.clone();
+                            // Compaction is the second natural boundary: the
+                            // older turns are about to become a summary, and the
+                            // summary loses exactly what memory should keep.
+                            let extract = !app.memory.is_disabled() && app.settings.memory.extract;
+                            let source = memory_source(&app);
                             tokio::spawn(async move {
                                 let mut guard = context.lock().await;
                                 let result = crate::compaction::compact_now(
@@ -404,7 +508,25 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                         )
                                     })
                                     .map_err(|error| format!("{error:#}"));
+                                // The transcript is needed for the extraction,
+                                // but the lock is not: holding it through a
+                                // provider call would stall the next prompt.
+                                let compacted = guard.messages.clone();
+                                drop(guard);
                                 let _ = ui_tx.send(UiEvent::CompactionDone(message));
+                                if extract {
+                                    let candidates = crate::memory::extract(
+                                        &*provider,
+                                        &model,
+                                        &compacted,
+                                        &source,
+                                        crate::memory::MemoryScope::Project,
+                                    )
+                                    .await;
+                                    let _ = ui_tx.send(UiEvent::MemoryExtracted(
+                                        candidates.map_err(|error| format!("{error:#}")),
+                                    ));
+                                }
                             });
                         }
                         Action::Shell(command) => {
@@ -531,7 +653,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                     Ok(manager) => {
                                         let messages = manager.messages();
                                         let name = manager.name();
-                                        let system_prompt =
+                                        let mut system_prompt =
                                             manager.system_prompt().unwrap_or_else(|| {
                                                 let context_files =
                                                     crate::prompt::load_context_files(&app.cwd);
@@ -541,6 +663,16 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                                     &context_files,
                                                 )
                                             });
+                                        // A session file predating the sections
+                                        // would otherwise resume without them.
+                                        crate::prompt::append_sections(
+                                            &mut system_prompt,
+                                            [
+                                                app.resources.prompt_section(),
+                                                session_state.tools.prompt_section(),
+                                                app.memory_section(),
+                                            ],
+                                        );
                                         *session.lock().expect("session lock") = manager;
                                         *session_state.context.lock().await =
                                             AgentContext {
@@ -548,6 +680,8 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                             };
                                         session_state.system_prompt = system_prompt;
                                         app.restore_transcript(&messages);
+                                        // Approvals belong to the session being left.
+                                        app.grants.clear();
                                         app.session_path = Some(path);
                                         app.session_name = name;
                                         app.push_notice("resumed session");
@@ -572,7 +706,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                     let path = manager.path().to_path_buf();
                                     let messages = manager.messages();
                                     let name = manager.name();
-                                    let system_prompt =
+                                    let mut system_prompt =
                                         manager.system_prompt().unwrap_or_else(|| {
                                             let context_files =
                                                 crate::prompt::load_context_files(&app.cwd);
@@ -582,6 +716,14 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                                 &context_files,
                                             )
                                         });
+                                    crate::prompt::append_sections(
+                                        &mut system_prompt,
+                                        [
+                                            app.resources.prompt_section(),
+                                            session_state.tools.prompt_section(),
+                                            app.memory_section(),
+                                        ],
+                                    );
                                     if let Some(session) = &session_state.session {
                                         *session.lock().expect("session lock") = manager;
                                     }
@@ -764,6 +906,10 @@ struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     #[cfg(windows)]
     _utf8: Utf8Console,
+    /// Restored after `Drop` runs, so the console keeps no mouse or quick-edit
+    /// state from this run.
+    #[cfg(windows)]
+    _console: Option<ConsoleInputGuard>,
     font_size: Option<u16>,
     font_warning: Option<&'static str>,
     #[cfg(windows)]
@@ -774,18 +920,28 @@ impl TerminalSession {
     fn new(font_size: Option<u16>) -> Result<Self> {
         #[cfg(windows)]
         let utf8 = Utf8Console::enable();
+        // Captured before raw mode so restoring it also undoes raw mode's
+        // keyboard flags.
+        #[cfg(windows)]
+        let console = ConsoleInputGuard::disable();
         enable_raw_mode().context("failed to enable raw mode")?;
         let mut stdout = io::stdout();
         if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
             let _ = disable_raw_mode();
             return Err(error).context("failed to enter the alternate screen");
         }
+        // Any earlier build could have left the terminal reporting the mouse;
+        // that state survives the process, so it is cleared on entry too.
+        let _ = stdout.write_all(MOUSE_REPORTING_OFF.as_bytes());
+        let _ = stdout.flush();
         let terminal =
             Terminal::new(CrosstermBackend::new(stdout)).context("failed to create the terminal")?;
         let mut session = Self {
             terminal,
             #[cfg(windows)]
             _utf8: utf8,
+            #[cfg(windows)]
+            _console: console,
             font_size: None,
             font_warning: None,
             #[cfg(windows)]
@@ -877,12 +1033,91 @@ impl Drop for TerminalSession {
             let _ = self.restore_console_font();
         }
         let _ = disable_raw_mode();
+        let _ = self
+            .terminal
+            .backend_mut()
+            .write_all(MOUSE_REPORTING_OFF.as_bytes());
         let _ = execute!(
             self.terminal.backend_mut(),
             DisableBracketedPaste,
             LeaveAlternateScreen
         );
         let _ = self.terminal.show_cursor();
+    }
+}
+
+/// Turns every mouse-reporting mode off: `?1000` press, `?1002` drag, `?1003`
+/// any motion, `?1006` SGR encoding, `?1015` urxvt encoding.
+///
+/// This interface has no pointer handling at all, but the reporting state lives
+/// in the terminal and survives the process. A build that enabled it and exited
+/// without undoing it (panic, killed window) leaves the next run flooded with
+/// pointer events, which costs a redraw each and makes typing look broken. So
+/// the disables are written on entry as well as on exit.
+const MOUSE_REPORTING_OFF: &str =
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l";
+
+/// Whether an input event can change what is on screen.
+///
+/// Mouse, focus, and key-release reports repaint nothing here: the pointer is
+/// not used, and repainting per report is what turned a stale mouse-reporting
+/// mode into a client that ignored keys.
+fn repaints(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => key.kind != KeyEventKind::Release,
+        Event::Paste(_) | Event::Resize(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Clears the console's own mouse handling while the TUI owns the console.
+///
+/// `ENABLE_MOUSE_INPUT` hands pointer records to the process, and
+/// `ENABLE_QUICK_EDIT_MODE` makes a click start a text selection that swallows
+/// every keystroke until Esc. Both bits are console state, shared by every
+/// process attached to the window, so clearing them also repairs a mode an
+/// older build left behind. `ENABLE_EXTENDED_FLAGS` is required for the
+/// quick-edit bit to take effect. `ENABLE_WINDOW_INPUT` stays as it is: crossterm
+/// relies on it to deliver the resize events that trigger a redraw.
+#[cfg(windows)]
+struct ConsoleInputGuard {
+    original: u32,
+}
+
+#[cfg(windows)]
+impl ConsoleInputGuard {
+    fn disable() -> Option<Self> {
+        // SAFETY: console mode calls take a borrowed handle and a pointer to a
+        // local `u32`; both outlive the call.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            if handle.is_null() {
+                return None;
+            }
+            let mut original = 0u32;
+            if GetConsoleMode(handle, &mut original) == 0 {
+                return None;
+            }
+            let wanted = (original | ENABLE_EXTENDED_FLAGS)
+                & !(ENABLE_MOUSE_INPUT | ENABLE_QUICK_EDIT_MODE);
+            if SetConsoleMode(handle, wanted) == 0 {
+                return None;
+            }
+            Some(Self { original })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleInputGuard {
+    fn drop(&mut self) {
+        // SAFETY: see `disable`.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            if !handle.is_null() {
+                SetConsoleMode(handle, self.original);
+            }
+        }
     }
 }
 
@@ -923,6 +1158,87 @@ impl Drop for Utf8Console {
             SetConsoleOutputCP(self.output);
         }
     }
+}
+
+/// Loads the memory store for `cwd`, honouring `--no-memory` and the setting.
+fn load_memory(config: &Config, cwd: &std::path::Path) -> crate::memory::Memory {
+    if config.memory {
+        crate::memory::Memory::load(crate::memory::MemoryPaths::for_cwd(cwd))
+    } else {
+        crate::memory::Memory::disabled()
+    }
+}
+
+/// How a memory entry points back at the session it came from.
+fn memory_source(app: &App) -> String {
+    match &app.session_path {
+        Some(path) => format!("session:{}", path.display()),
+        None => "session:unsaved".to_string(),
+    }
+}
+
+/// Regenerates the session's system prompt after something it is built from
+/// changed (an accepted memory, a forgotten one, a remembered fact).
+///
+/// Regenerating rather than appending is what keeps the sections from stacking:
+/// accepting two candidates must not inject `<memory>` twice, and it keeps the
+/// base text in step with a `/cd`.
+fn rebuild_prompt(app: &mut App, session_state: &mut Session, config: &Config) {
+    let context_files = if config.no_context_files {
+        Vec::new()
+    } else {
+        crate::prompt::load_context_files(&app.cwd)
+    };
+    let mut prompt = config.system_prompt.clone().unwrap_or_else(|| {
+        crate::prompt::build_system_prompt(&app.cwd, &session_state.tools.specs(), &context_files)
+    });
+    for extra in &config.append_system_prompt {
+        prompt.push_str("\n\n");
+        prompt.push_str(extra);
+    }
+    crate::prompt::append_sections(
+        &mut prompt,
+        [
+            app.resources.prompt_section(),
+            session_state.tools.prompt_section(),
+            app.memory_section(),
+        ],
+    );
+    session_state.system_prompt = prompt;
+}
+
+/// Asks the model for memory candidates in the background.
+///
+/// Only stages them: nothing enters the store until `/memory accept`, because a
+/// wrong memory is worse than a missing one and the model cannot tell which of
+/// its own guesses were right. Costs one provider call, so it runs only at a
+/// session boundary (a compaction or an ended session) and only when memory is
+/// on.
+fn spawn_memory_extraction(
+    app: &App,
+    session_state: &Session,
+    messages: Vec<Message>,
+    source: String,
+) {
+    if app.memory.is_disabled() || !app.settings.memory.extract || messages.is_empty() {
+        return;
+    }
+    let provider = session_state.provider.clone();
+    let model = app.settings.to_model();
+    let ui_tx = session_state.ui_tx.clone();
+    tokio::spawn(async move {
+        let result = crate::memory::extract(
+            &*provider,
+            &model,
+            &messages,
+            &source,
+            crate::memory::MemoryScope::Project,
+        )
+        .await;
+        let _ = ui_tx.send(UiEvent::MemoryExtracted(
+            result.map_err(|error| format!("{error:#}")),
+        ));
+    });
 }
 
 /// Everything an agent task needs; the transcript is shared across runs.
@@ -966,6 +1282,7 @@ impl Session {
             cancel: CancellationToken::new(),
             context_tokens: app.settings.context_budget(),
             approval: Some(approval),
+            grants: app.grants.clone(),
             questions: Some(questions),
             queue: app.queue.clone(),
             compaction: app.settings.compaction.clone(),
@@ -1118,12 +1435,17 @@ fn reload_environment(
     let resources = crate::resources::Resources::load(
         &crate::resources::LoadOptions::from_config_at(config, &app.cwd, trusted),
     );
-    if let Some(section) = resources.prompt_section() {
-        prompt.push_str("
-
-");
-        prompt.push_str(&section);
-    }
+    // Reload is how a hand-edited memory file gets picked up, so it has to
+    // happen before the section is rendered below.
+    app.set_memory(load_memory(config, &app.cwd));
+    crate::prompt::append_sections(
+        &mut prompt,
+        [
+            resources.prompt_section(),
+            session_state.tools.prompt_section(),
+            app.memory_section(),
+        ],
+    );
     app.set_resources(resources);
 
     let keybindings_path = Settings::default_path().with_file_name("keybindings.json");
@@ -1401,6 +1723,63 @@ mod tests {
         assert!(text.contains("/work/dir"), "{text}");
         assert!(text.contains("42 tok/s"), "{text}");
         assert!(text.contains("ctx 50%/1k"), "{text}");
+    }
+
+    #[test]
+    fn input_box_shows_the_newest_characters_of_a_long_wide_line() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let backend = TestBackend::new(30, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        );
+        // 30 wide characters in a box that fits 12 of them: the tail has to
+        // scroll into view, or the user cannot see what they are typing.
+        app.input
+            .set_text("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十");
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        // A wide character owns two cells and the second one holds a space, so
+        // the cells are joined without them.
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .replace(' ', "");
+        assert!(text.contains("九十一二三四五六七八九十"), "{text}");
+    }
+
+    #[test]
+    fn pointer_and_focus_events_do_not_repaint() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+        };
+
+        assert!(repaints(&Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE
+        ))));
+        assert!(!repaints(&Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release
+        ))));
+        // A terminal left in a mouse-reporting mode can deliver motion events
+        // by the thousand; none of them may cost a redraw.
+        assert!(!repaints(&Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 3,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert!(!repaints(&Event::FocusGained));
+        assert!(!repaints(&Event::FocusLost));
     }
 
     #[test]

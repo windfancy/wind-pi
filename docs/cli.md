@@ -73,6 +73,8 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `--components <dir>` | wasm 组件目录（默认先找启动目录 `Component/`、`components/`，再回退配置目录） |
 | `--no-components` | 不加载 wasm 组件 |
 | `--no-mcp` | 不启动 MCP 服务器 |
+| `--memory` | 注入跨会话记忆（详见 [memory.md](memory.md)） |
+| `--no-memory` | 本次忽略记忆文件，也不写入 |
 | `--allow-host <host|*.suffix>` | 放行 wasm 目标（可重复；默认只放行回环） |
 | `--allow-private` | 放行私网 IPv4 目标 |
 | `--allow-any` | 放行任意目标，仅测试用 |

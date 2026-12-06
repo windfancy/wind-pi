@@ -238,8 +238,7 @@ mod tests {
 
     #[test]
     fn lists_yaml_in_allowed_root() {
-        let root = std::env::temp_dir().join(format!("wind-pi-fs-test-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::test_support::temp_dir("fs-list");
         std::fs::write(root.join("mock.yaml"), "id: mock\n").unwrap();
         let shared = Arc::new(SharedHost::default());
         let mut state = HostState::new(

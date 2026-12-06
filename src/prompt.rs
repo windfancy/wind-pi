@@ -93,6 +93,36 @@ pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], context_files: &[(Pat
     sections.join("\n\n")
 }
 
+/// Appends the extra system-prompt sections: skills, then component
+/// instructions, then memory.
+///
+/// Separate from `build_system_prompt` because the sections come from loaded
+/// resources and tools, which the builder does not see, and because a custom
+/// `--system-prompt` still gets them.
+///
+/// A section whose opening tag is already in the prompt is skipped: a session
+/// resumed from disk carries the system prompt it was created with, sections
+/// included, and appending again would put two copies in front of the model
+/// (two `<memory>` blocks with different facts).
+pub fn append_sections(prompt: &mut String, sections: impl IntoIterator<Item = Option<String>>) {
+    for section in sections.into_iter().flatten() {
+        if prompt.contains(section_tag(&section)) {
+            continue;
+        }
+        prompt.push_str("\n\n");
+        prompt.push_str(&section);
+    }
+}
+
+/// The opening tag of a rendered section (`<skills>`, `<memory>`, ...).
+fn section_tag(section: &str) -> &str {
+    let trimmed = section.trim_start();
+    match trimmed.find('>') {
+        Some(end) if trimmed.starts_with('<') => &trimmed[..=end],
+        _ => trimmed,
+    }
+}
+
 /// Loads the nearest project instruction file, walking from `cwd` to the root.
 pub fn load_context_files(cwd: &Path) -> Vec<(PathBuf, String)> {
     const NAMES: [&str; 3] = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"];
@@ -140,6 +170,40 @@ mod tests {
         let prompt = build_system_prompt(Path::new("/work/dir"), &[spec("read")], &files);
         assert!(prompt.contains("<project_instructions path=\"/work/dir/AGENTS.md\">"));
         assert!(prompt.contains("Be direct."));
+    }
+
+    #[test]
+    fn extra_sections_skip_empty_ones() {
+        let mut prompt = String::from("base");
+        append_sections(
+            &mut prompt,
+            [
+                Some("<skills>\ns</skills>".to_string()),
+                None,
+                Some("<memory>\nm</memory>".to_string()),
+            ],
+        );
+        assert_eq!(
+            prompt,
+            "base\n\n<skills>\ns</skills>\n\n<memory>\nm</memory>"
+        );
+
+        let mut unchanged = String::from("base");
+        append_sections(&mut unchanged, [None, None]);
+        assert_eq!(unchanged, "base");
+    }
+
+    #[test]
+    fn a_section_already_in_the_prompt_is_not_added_twice() {
+        // A resumed session carries the prompt it was created with, sections
+        // included; appending must not leave two `<memory>` blocks.
+        let mut prompt = String::from("base\n\n<memory>\nold fact\n</memory>");
+        append_sections(
+            &mut prompt,
+            [Some("<memory>\nnew fact\n</memory>".to_string())],
+        );
+        assert_eq!(prompt, "base\n\n<memory>\nold fact\n</memory>");
+        assert!(!prompt.contains("new fact"));
     }
 
     #[test]

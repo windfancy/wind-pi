@@ -83,7 +83,11 @@ content block：
 
 ## 压缩
 
-触发：`estimate_tokens(messages) > context_tokens - reserve_tokens`（`context_tokens` 来自设置或模型目录）。发生在每次 prompt 前（自动）或 `/compact`（手动）。
+触发：`estimate_tokens(messages) > min(context_tokens × 80%, context_tokens - reserve_tokens)`（`context_tokens` 来自设置或模型目录）。发生在每次 prompt 前（自动）或 `/compact`（手动）。
+
+- 80% 与 footer 的 `ctx` 变色阈值一致，所以「数字变红」与「已经压缩」不再错开。旧规则只看 `context_tokens - reserve_tokens`，1M 窗口配默认 16k reserve 时要到 98% 才触发。
+- token 估算按字符宽度加权：ASCII 约 4 字符 1 token，CJK 等非 ASCII 约 1 字符 1 token。只按 `字符数/4` 估算时，中文会话会被低估约 4 倍，provider 报 84% 而估算只有 20% 左右。
+- 单轮内工具调用把上下文顶过 90% 时，`request_start` 会先丢掉最老的整轮保证请求能发出去（这是保底，不是压缩）；正常情况下 80% 处已经摘要过了。
 
 流程：
 

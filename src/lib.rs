@@ -11,6 +11,7 @@ pub mod compaction;
 pub mod input;
 pub mod keybindings;
 pub mod mcp;
+pub mod memory;
 pub mod models;
 pub mod config;
 pub mod prompt;

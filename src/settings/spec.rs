@@ -237,7 +237,7 @@ impl SettingKey {
         }
         let debug = format!("{self:?}");
         let mut id = String::with_capacity(debug.len() + 4);
-        for (index, ch) in debug.chars().enumerate() {
+        for (index, ch) in debug.char_indices() {
             if ch.is_ascii_uppercase() {
                 let previous = debug[..index].chars().next_back();
                 if index > 0 && previous.is_some_and(|prev| prev.is_ascii_lowercase() || prev.is_ascii_digit()) {

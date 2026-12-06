@@ -47,6 +47,8 @@ pub struct AgentConfig {
     pub context_tokens: usize,
     /// Human approval channel. None means high-risk tools fail closed.
     pub approval: Option<ApprovalHandle>,
+    /// Session-scoped approvals already given through the approval panel.
+    pub grants: crate::tools::Grants,
     /// Interactive question channel for `ask_question`. None means the tool
     /// reports that no front end is attached instead of waiting.
     pub questions: Option<QuestionHandle>,

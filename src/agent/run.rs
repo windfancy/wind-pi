@@ -46,7 +46,9 @@ async fn run_loop<P: Provider>(
 ) -> Result<()> {
     let tool_context = ToolContext::new(config.cwd.clone())
         .with_approval(config.approval.clone())
-        .with_questions(config.questions.clone());
+        .with_questions(config.questions.clone())
+        .with_cancel(config.cancel.clone())
+        .with_grants(config.grants.clone());
     let tool_specs = tools.specs();
 
     let mut turn = 0usize;
@@ -185,14 +187,32 @@ async fn execute_tools(
     calls: &[ToolCall],
     cancel: &CancellationToken,
 ) -> Result<Vec<ToolOutput>> {
-    let futures: Vec<_> = calls
-        .iter()
-        .map(|call| execute_tool_call(tools, context, call))
-        .collect();
+    // A tool whose component declared `concurrency-safe: false` owns shared
+    // state, so it runs alone and never next to another call; everything else
+    // still overlaps. Results come back in the provider's order either way, so
+    // the transcript does not depend on which group a call fell into.
+    let (exclusive, parallel): (Vec<usize>, Vec<usize>) = (0..calls.len())
+        .partition(|index| !tools.concurrency_safe(&calls[*index].name));
+    let batch = async {
+        let mut results: Vec<Option<ToolOutput>> = (0..calls.len()).map(|_| None).collect();
+        let outputs = join_all(
+            parallel
+                .iter()
+                .map(|index| execute_tool_call(tools, context, &calls[*index])),
+        )
+        .await;
+        for (index, output) in parallel.iter().zip(outputs) {
+            results[*index] = Some(output);
+        }
+        for index in exclusive {
+            results[index] = Some(execute_tool_call(tools, context, &calls[index]).await);
+        }
+        results.into_iter().flatten().collect::<Vec<_>>()
+    };
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(anyhow::anyhow!("aborted")),
-        results = join_all(futures) => Ok(results),
+        results = batch => Ok(results),
     }
 }
 
@@ -287,13 +307,17 @@ fn aborted_result(call: &ToolCall) -> Message {
 }
 
 /// Index of the first message to send: whole turns are dropped from the front
-/// until the estimate fits 80% of the context window. Tool calls and their
+/// until the estimate fits 90% of the context window. Tool calls and their
 /// results always stay together because cuts fall on user messages.
+///
+/// This is the backstop for a single run that outgrows the window between two
+/// prompts: compaction runs at 80% before each prompt, so reaching 90% means a
+/// long turn left no time to summarize, and dropping beats failing the request.
 fn request_start(messages: &[Message], context_tokens: usize) -> usize {
     if context_tokens == 0 {
         return 0;
     }
-    let budget = context_tokens - context_tokens / 5;
+    let budget = context_tokens - context_tokens / 10;
     if estimate_tokens(messages) <= budget {
         return 0;
     }
@@ -433,8 +457,10 @@ mod tests {
 
     use super::*;
     use crate::ai::ChatRequest;
+    use crate::ai::types::ToolSpec;
     use crate::tools::read::ReadTool;
     use crate::tools::write::WriteTool;
+    use crate::tools::{Tool, ToolFuture};
 
     /// A provider that replays scripted event batches, like pi's faux provider.
     struct ScriptedProvider {
@@ -514,6 +540,7 @@ mod tests {
             cancel: CancellationToken::new(),
             context_tokens: 128_000,
             approval: None,
+            grants: crate::tools::Grants::new(),
             questions: None,
             queue: crate::agent::MessageQueue::new(),
             compaction: crate::compaction::CompactionSettings::default(),
@@ -522,6 +549,157 @@ mod tests {
 
     fn unique_dir(name: &str) -> std::path::PathBuf {
         crate::test_support::temp_dir(&format!("loop-{name}"))
+    }
+
+    /// A tool that records how many copies of itself were running at once.
+    ///
+    /// `execute_tools` decides overlap from `concurrency_safe`, so the probe
+    /// counts live calls itself; the counter is the assertion.
+    struct OverlapProbe {
+        name: &'static str,
+        safe: bool,
+        live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        order: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Tool for OverlapProbe {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.to_string(),
+                brief: None,
+                description: String::new(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+
+        fn concurrency_safe(&self) -> bool {
+            self.safe
+        }
+
+        fn execute<'a>(
+            &'a self,
+            arguments: &'a Value,
+            _context: &'a ToolContext,
+        ) -> ToolFuture<'a> {
+            let live = self.live.clone();
+            let peak = self.peak.clone();
+            let order = self.order.clone();
+            let label = arguments
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            Box::pin(async move {
+                use std::sync::atomic::Ordering::SeqCst;
+                let now = live.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(now, SeqCst);
+                order.lock().expect("order lock").push(label.clone());
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                live.fetch_sub(1, SeqCst);
+                Ok(ToolOutput::ok(label))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct OverlapHandles {
+        live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        order: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    fn probe(name: &'static str, safe: bool) -> (Box<dyn Tool>, OverlapHandles) {
+        let handles = OverlapHandles::default();
+        let tool = OverlapProbe {
+            name,
+            safe,
+            live: handles.live.clone(),
+            peak: handles.peak.clone(),
+            order: handles.order.clone(),
+        };
+        (Box::new(tool), handles)
+    }
+
+    fn probe_calls(name: &str, labels: &[&str]) -> Vec<ToolCall> {
+        labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| ToolCall {
+                id: format!("call_{index}"),
+                name: name.to_string(),
+                arguments: json!({ "label": label }),
+                arguments_error: None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn calls_that_share_state_run_one_at_a_time() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tool, handles) = probe("exclusive", false);
+        let registry = ToolRegistry::new(vec![tool]);
+        let context = ToolContext::new(".");
+        let calls = probe_calls("exclusive", &["a", "b"]);
+        let cancel = CancellationToken::new();
+
+        let outputs = execute_tools(&registry, &context, &calls, &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(outputs.len(), 2);
+        // Never two at once, and never reordered against the provider's list.
+        assert_eq!(handles.peak.load(SeqCst), 1);
+        assert_eq!(handles.order.lock().unwrap().as_slice(), ["a", "b"]);
+        assert_eq!(outputs[0].text, "a");
+        assert_eq!(outputs[1].text, "b");
+    }
+
+    #[tokio::test]
+    async fn calls_that_do_not_share_state_still_overlap() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tool, handles) = probe("parallel", true);
+        let registry = ToolRegistry::new(vec![tool]);
+        let context = ToolContext::new(".");
+        let calls = probe_calls("parallel", &["a", "b"]);
+        let cancel = CancellationToken::new();
+
+        let outputs = execute_tools(&registry, &context, &calls, &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(handles.peak.load(SeqCst), 2, "both calls ran at once");
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].text, "a");
+        assert_eq!(outputs[1].text, "b");
+    }
+
+    #[tokio::test]
+    async fn an_exclusive_call_keeps_its_slot_in_the_result_list() {
+        let (exclusive, _) = probe("exclusive", false);
+        let (parallel, _) = probe("parallel", true);
+        let registry = ToolRegistry::new(vec![exclusive, parallel]);
+        let context = ToolContext::new(".");
+        let mut calls = probe_calls("parallel", &["p1"]);
+        calls.extend(probe_calls("exclusive", &["e1"]));
+        calls.push(ToolCall {
+            id: "call_2".to_string(),
+            name: "parallel".to_string(),
+            arguments: json!({ "label": "p2" }),
+            arguments_error: None,
+        });
+        let cancel = CancellationToken::new();
+
+        let outputs = execute_tools(&registry, &context, &calls, &cancel)
+            .await
+            .unwrap();
+
+        let texts: Vec<&str> = outputs.iter().map(|output| output.text.as_str()).collect();
+        assert_eq!(texts, ["p1", "e1", "p2"]);
     }
 
     fn done_text(text: &str) -> Vec<AssistantEvent> {

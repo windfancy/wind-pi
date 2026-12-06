@@ -76,13 +76,31 @@ wind-pi --components <dir> --wordlist-dir D:\wordlists "..."
 
 `--allow-risk <none|low|medium|high|critical>` 默认 `medium`：
 
-- `none` / `low` / `medium` 默认可用；
+- `none` / `low` / `medium` 直接可用，**medium 不会弹出审批**；
 - `high` / `critical` 需要显式提高，例如：
   ```powershell
   wind-pi --allow-risk high "..."
   ```
+  提高之后风险门不再拦截，也不会再弹审批。
 
-`scan.sqlmap*`、`pwd.*` 属于 high，默认会被拒绝。
+按组件自带的静态档位，只有 5 个工具是 `high`：`scan.sqlmap`、`scan.sqlmap-inject`、`scan.sqlmap-exploit`、`tmpl.scan`、`tmpl.workflow`。`pwd.*`、`oob.*`、`recon.*`、`scan.web-*` 里的一部分是 `medium`，默认可用。
+
+### 会话内授权
+
+TUI 里审批面板除了「只允许这一次」，还可以把授权留在本会话（见 [tui.md](tui.md)）：
+
+- **允许该工具**：只放行这个工具名，不动整体上限；
+- **提高本会话上限**：把上限提到被拦调用那一档（例如 `medium` → `high`），之后所有不高于该档的工具都不再询问，需要第二次确认才生效。
+
+两者都只活在本会话：`/new`、恢复其他会话或退出程序都会失效，不会写回 `config.json`（`/clear` 只清屏幕，`/clone` 与 `/fork` 只分叉会话文件，都不动授权）。授权的实际判定在 `permitted_rank()`（`src/wasm/tool.rs`）：工具被单独允许时直接放行，否则取「配置上限」与「会话上限」中较高者。
+
+被拒绝或被拦住时，工具结果带有 `details.needs_approval` 与 `details.needed_risk`，文字里直接要求模型说明所需授权而不是换参数重试。
+
+### 参数级风险（`risk-for`）
+
+静态档位只描述工具本身，所以宿主在每次审批之前都会调用组件的 `core.risk-for(tool, args)`，并取「静态档」与「参数级判定」中较高者（`WasmTool::dynamic_risk`）。组件可以按参数收紧，审批就从「按工具」变成「按动作」。当前 windtoolkit 各组件仍返回静态档，行为不变，但契约已真正生效。
+
+`risk-for` 声明为纯函数：它失败或 trap 时宿主回退到静态档并打印 warning，而不是让该工具的所有调用都失败（出问题的实例槽会被重建）。
 
 ## 目录布局
 
@@ -109,6 +127,8 @@ wind-pi --components <dir> --wordlist-dir D:\wordlists "..."
 ```rust
 fn name(&self) -> &str;                 // provider 安全名
 fn spec(&self) -> ToolSpec;             // 装载时缓存
+fn concurrency_safe(&self) -> bool;     // 组件的 tool-spec 声明
+fn prompt_section(&self) -> Option<String>; // 组件的 prompt-sections
 fn execute(...) -> ToolFuture;          // spawn_blocking + core.call
 ```
 
@@ -117,6 +137,8 @@ fn execute(...) -> ToolFuture;          // spawn_blocking + core.call
 - 每个组件维护一个实例池：无状态组件最多 4 个实例并行；`session` / `store` / `kv` 组件和 `wt.cve` 固定 1 个，保证 Cookie、文件和索引的一致性；
 - 实例池按需扩容，trap 后槽位重建；
 - `core.tools()` 只在装载时读一次；
+- `concurrency-safe` 变成真实约束：声明 `false` 的工具在同一批里单独串行执行，其余仍并行；无论落在哪一组，结果顺序始终等于模型给出的调用顺序（`agent::run::execute_tools`）；
+- `core.prompt-sections()` 在装载时读一次，渲染成 `<component_instructions>`，按组件自己的 `order` 排序、跨工具去重；`/tools` 关掉的工具不再注入。注入走 `prompt::append_sections`，与 skills 同一位置，`/cd`、`/reload`、恢复与导入会话都会重新拼；
 - `core.call` 的 `summary` 进入模型上下文，`detail` 进入 `ToolOutput.details`；
 - `ok:false` 映射为 `ToolOutput::error`；
 - trap 后实例标记 poisoned，下次调用重建；

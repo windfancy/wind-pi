@@ -372,6 +372,7 @@ scripts/dist.sh                     # 打包 dist/ 并写 SHA256SUMS.txt
 | [tui.md](docs/tui.md) | 布局、键位、命令、主题、补全 |
 | [resources.md](docs/resources.md) | skills、模板、主题、键位文件格式 |
 | [mcp.md](docs/mcp.md) | MCP 配置与项目信任 |
+| [memory.md](docs/memory.md) | 跨会话记忆：开关、文件、写入时机、命令 |
 | [extensions.md](docs/extensions.md) | WASM 组件：契约、Scope、风险、审计 |
 | [development.md](docs/development.md) | 构建、测试、CI、代码地图、调试 |
 | [roadmap.md](docs/roadmap.md) | 已知限制与后续计划 |

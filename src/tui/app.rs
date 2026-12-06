@@ -1,5 +1,6 @@
 //! TUI application state: transcript items, input editing, and key handling.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -18,7 +19,7 @@ use crate::session::SessionSummary;
 use crate::keybindings::{Action as KeyAction, KeyBindings};
 use crate::resources::Resources;
 use crate::settings::{Group, SettingKey, Settings, SettingsDraft};
-use crate::tools::{ApprovalRequest, QuestionRequest};
+use crate::tools::{ApprovalDecision, ApprovalRequest, Grants, QuestionRequest};
 
 use super::markdown;
 use super::theme::Theme;
@@ -28,7 +29,7 @@ const COMMANDS: &[&str] = &[
     "/hotkeys", "/copy", "/resume", "/reload", "/fork", "/scoped-models",
     "/compact", "/session", "/name", "/new", "/clone", "/export", "/import",
     "/tree", "/tree-summary", "/share", "/clear", "/quit", "/exit", "/skills", "/mcp",
-    "/tools", "/components", "/cd", "/trust",
+    "/tools", "/components", "/cd", "/trust", "/remember", "/memory",
 ];
 
 const THINKING_LEVELS: [&str; 7] = [
@@ -67,6 +68,9 @@ Commands:
   /share   upload the session as a secret GitHub gist
   /skills  list loaded skills and prompt templates
   /mcp     list MCP servers, their tool counts, and errors
+  /remember <text>  keep one fact for this project across sessions
+  /memory  list remembered facts; /memory pending accepts or rejects candidates
+           (/memory accept <id|all>, /memory reject <id|all>, /memory forget <id>)
   /skill:<name>  load a skill from <exe>/skills or .wind-pi/skills
   /<template> [args]  expand a prompt template (prompt-templates/*.md)
   !command run a shell command and add its output to the context
@@ -207,6 +211,8 @@ pub enum UiEvent {
     },
     Notice(String),
     CompactionDone(Result<String, String>),
+    /// Candidates from an automatic extraction; nothing is stored yet.
+    MemoryExtracted(Result<Vec<crate::memory::MemoryEntry>, String>),
     ShellDone(Result<String, String>),
     SessionRestored(Result<RestoredSession, String>),
     ShareDone(Result<String, String>),
@@ -250,6 +256,14 @@ pub enum Action {
     McpReload,
     ChangeDir(String),
     OpenTree,
+    /// `/remember <text>`: store one fact for this project.
+    Remember(String),
+    /// `/memory accept <id|all>`: move a staged candidate into the store.
+    MemoryAccept(String),
+    /// `/memory reject <id|all>`: drop a staged candidate.
+    MemoryReject(String),
+    /// `/memory forget <id>`: delete a stored fact.
+    MemoryForget(String),
 }
 
 /// What kind of completion is open.
@@ -340,13 +354,25 @@ pub struct App {
     pub session_name: Option<String>,
     pub resume: Option<ResumeState>,
     pub completion: Option<Completion>,
-    pub approval: Option<ApprovalRequest>,
+    /// High-risk tool calls waiting for an answer, oldest first.
+    ///
+    /// One slot dropped every earlier request when a turn issued several at
+    /// once: the front end overwrote it, its responder was dropped, and the
+    /// tool read that as a denial the user never gave.
+    pub approvals: VecDeque<ApprovalRequest>,
+    /// The head request is awaiting a second confirmation to raise the session
+    /// risk ceiling; ordinary approvals never need one.
+    pub ceiling_confirm: bool,
+    /// Approvals already given for this session (tools and a raised ceiling).
+    pub grants: Grants,
     /// A pending `ask_question` from the model.
     pub question: Option<PendingQuestion>,
     /// Steering and follow-up messages queued for the running turn.
     pub queue: MessageQueue,
     /// Skills and prompt templates loaded from disk.
     pub resources: Resources,
+    /// Remembered facts; `disabled` keeps a `--no-memory` run from writing.
+    pub memory: crate::memory::Memory,
     /// A searchable model list opened by `/model` and `/models`.
     pub model_picker: Option<ModelPicker>,
     /// MCP servers as loaded at startup, for `/mcp`.
@@ -394,10 +420,13 @@ impl App {
             session_name: None,
             resume: None,
             completion: None,
-            approval: None,
+            approvals: VecDeque::new(),
+            ceiling_confirm: false,
+            grants: Grants::new(),
             question: None,
             queue: MessageQueue::new(),
             resources: Resources::default(),
+            memory: crate::memory::Memory::disabled(),
             model_picker: None,
             mcp: Vec::new(),
             tree: None,
@@ -416,21 +445,43 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
-        if let Some(approval) = self.approval.take() {
+        if let Some(approval) = self.approvals.pop_front() {
+            // Raising the ceiling for the whole session is one key away from
+            // allowing a single call, so it asks a second time.
+            if self.ceiling_confirm {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.grants.raise_ceiling(&approval.risk);
+                        self.ceiling_confirm = false;
+                        let _ = approval.responder.send(ApprovalDecision::AllowCeiling);
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        // Back to the ordinary panel, not a denial.
+                        self.ceiling_confirm = false;
+                        self.approvals.push_front(approval);
+                    }
+                    _ => self.approvals.push_front(approval),
+                }
+                return Action::None;
+            }
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    let _ = approval.responder.send(true);
-                    return Action::None;
+                    let _ = approval.responder.send(ApprovalDecision::AllowOnce);
+                }
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    self.grants.allow_tool(&approval.tool);
+                    let _ = approval.responder.send(ApprovalDecision::AllowTool);
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    self.ceiling_confirm = true;
+                    self.approvals.push_front(approval);
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    let _ = approval.responder.send(false);
-                    return Action::None;
+                    let _ = approval.responder.send(ApprovalDecision::Deny);
                 }
-                _ => {
-                    self.approval = Some(approval);
-                    return Action::None;
-                }
+                _ => self.approvals.push_front(approval),
             }
+            return Action::None;
         }
         if self.question.is_some() {
             return self.handle_question_key(key);
@@ -811,6 +862,44 @@ impl App {
                 return Action::None;
             }
             "/tools" => return Action::ListTools,
+            "/memory" => {
+                let mut lines = vec!["Memory:".to_string()];
+                if self.memory.is_disabled() {
+                    lines.push(
+                        "  disabled; start with --memory or set \"memory\": {\"enabled\": true}"
+                            .to_string(),
+                    );
+                }
+                lines.push(format!("  stored: {}", self.memory.entries().len()));
+                for entry in self.memory.entries() {
+                    lines.push(format!(
+                        "    {}  {}  ({})",
+                        entry.line(),
+                        entry.scope.as_str(),
+                        if entry.source.is_empty() {
+                            "unknown source"
+                        } else {
+                            entry.source.as_str()
+                        }
+                    ));
+                }
+                if !self.memory.pending().is_empty() {
+                    lines.push(format!("  pending review: {}", self.memory.pending().len()));
+                    lines.push(
+                        "    /memory accept <id|all> or /memory reject <id|all>".to_string(),
+                    );
+                }
+                lines.push(
+                    "  /remember <text> keeps a fact; /memory forget <id> drops one".to_string(),
+                );
+                self.items.push(Item::Notice(lines.join("\n")));
+                self.mark_dirty();
+                return Action::None;
+            }
+            "/remember" => {
+                self.push_notice("usage: /remember <text>".to_string());
+                return Action::None;
+            }
             "/components" => return Action::ListComponents,
             "/trust" => return Action::TrustState,
             "/share" => return Action::Share,
@@ -883,6 +972,58 @@ impl App {
         }
         if let Some(name) = text.strip_prefix("/name ") {
             return Action::SetName(name.trim().to_string());
+        }
+        if let Some(fact) = text.strip_prefix("/remember ") {
+            return Action::Remember(fact.trim().to_string());
+        }
+        if let Some(rest) = text.strip_prefix("/memory ") {
+            let rest = rest.trim();
+            let (command, argument) = match rest.split_once(' ') {
+                Some((command, argument)) => (command, argument.trim()),
+                None => (rest, ""),
+            };
+            return match (command, argument) {
+                ("pending", "") => {
+                    let mut lines = vec!["Pending memory candidates:".to_string()];
+                    if self.memory.pending().is_empty() {
+                        lines.push("  none".to_string());
+                    }
+                    for entry in self.memory.pending() {
+                        lines.push(format!(
+                            "    {}  {}",
+                            entry.line(),
+                            if entry.source.is_empty() {
+                                ""
+                            } else {
+                                entry.source.as_str()
+                            }
+                        ));
+                    }
+                    if !self.memory.pending().is_empty() {
+                        lines.push(
+                            "  /memory accept <id|all> to keep, /memory reject <id|all> to drop"
+                                .to_string(),
+                        );
+                    }
+                    self.items.push(Item::Notice(lines.join("\n")));
+                    self.mark_dirty();
+                    Action::None
+                }
+                ("accept", "") | ("reject", "") | ("forget", "") => {
+                    self.push_notice(format!("usage: /memory {command} <id|all>"));
+                    Action::None
+                }
+                ("accept", id) => Action::MemoryAccept(id.to_string()),
+                ("reject", id) => Action::MemoryReject(id.to_string()),
+                ("forget", id) => Action::MemoryForget(id.to_string()),
+                _ => {
+                    self.push_notice(
+                        "usage: /memory [pending|accept <id|all>|reject <id|all>|forget <id>]"
+                            .to_string(),
+                    );
+                    Action::None
+                }
+            };
         }
         if let Some(path) = text.strip_prefix("/export ") {
             return Action::Export(Some(path.trim().to_string()));
@@ -1061,6 +1202,23 @@ impl App {
                 }
                 self.mark_dirty();
             }
+            UiEvent::MemoryExtracted(result) => {
+                match result {
+                    // Staging is a disk write, so it happens on the UI thread;
+                    // the extraction task only brings the candidates back.
+                    Ok(candidates) => match self.memory.stage(candidates) {
+                        Ok(0) => {}
+                        Ok(count) => self.items.push(Item::Notice(format!(
+                            "{count} memory candidate(s) to review: /memory pending"
+                        ))),
+                        Err(error) => {
+                            self.items.push(Item::Error(format!("memory: {error:#}")))
+                        }
+                    },
+                    Err(message) => self.items.push(Item::Error(format!("memory: {message}"))),
+                }
+                self.mark_dirty();
+            }
             UiEvent::ShellDone(result) => {
                 self.running = false;
                 self.run_started = None;
@@ -1097,7 +1255,7 @@ impl App {
                 self.mark_dirty();
             }
             UiEvent::ApprovalRequest(request) => {
-                self.approval = Some(request);
+                self.approvals.push_back(request);
                 self.mark_dirty();
             }
             UiEvent::QuestionRequest(request) => {
@@ -1108,9 +1266,7 @@ impl App {
                 self.mark_dirty();
             }
             UiEvent::PromptDone(result) => {
-                if let Some(approval) = self.approval.take() {
-                    let _ = approval.responder.send(false);
-                }
+                self.deny_pending_approvals();
                 self.answer_question(None);
                 self.running = false;
                 self.cancel = None;
@@ -1135,6 +1291,9 @@ impl App {
         self.usage = Usage::default();
         self.tokens_per_second = None;
         self.response_started = None;
+        // Grants are session-scoped: a new session starts from `--allow-risk`.
+        self.grants.clear();
+        self.ceiling_confirm = false;
         self.session_path = session_path;
         self.session_name = name;
         self.mark_dirty();
@@ -1149,6 +1308,18 @@ impl App {
     pub fn set_resources(&mut self, resources: Resources) {
         self.resources = resources;
         self.mark_dirty();
+    }
+
+    /// Replaces the loaded memory store (startup, `/reload`, `/cd`).
+    pub fn set_memory(&mut self, memory: crate::memory::Memory) {
+        self.memory = memory;
+        self.mark_dirty();
+    }
+
+    /// The `<memory>` section for the current budget, if memory is on.
+    pub fn memory_section(&self) -> Option<String> {
+        self.memory
+            .prompt_section(self.settings.memory.inject_chars)
     }
 
     /// Rebuilds the visible transcript from restored session messages.
@@ -1904,15 +2075,24 @@ impl App {
         Action::None
     }
 
+    /// Answers every pending approval as a denial, oldest first.
+    ///
+    /// Called when the turn ends or is aborted: a tool still waiting on the
+    /// user must not keep the run alive after the transcript moved on.
+    pub fn deny_pending_approvals(&mut self) {
+        self.ceiling_confirm = false;
+        while let Some(approval) = self.approvals.pop_front() {
+            let _ = approval.responder.send(ApprovalDecision::Deny);
+        }
+    }
+
     /// Cancels the running turn.
     pub fn abort(&mut self) {
         if let Some(cancel) = &self.cancel {
             cancel.cancel();
         }
         self.response_started = None;
-        if let Some(approval) = self.approval.take() {
-            let _ = approval.responder.send(false);
-        }
+        self.deny_pending_approvals();
         self.answer_question(None);
         let queued = self.queue.drain_all();
         if !queued.is_empty() {
@@ -2864,42 +3044,134 @@ mod approval_tests {
     use super::*;
     use tokio::sync::oneshot;
 
-    fn app_with_approval() -> (App, oneshot::Receiver<bool>) {
-        let mut app = App::new(
+    const EMPTY: Result<ApprovalDecision, oneshot::error::TryRecvError> =
+        Err(oneshot::error::TryRecvError::Empty);
+
+    fn fresh_app() -> App {
+        App::new(
             Settings::default(),
             PathBuf::from("."),
             PathBuf::from("config.json"),
-        );
+        )
+    }
+
+    fn push_approval(mut app: App, tool: &str, risk: &str) -> (App, oneshot::Receiver<ApprovalDecision>) {
         let (tx, rx) = oneshot::channel();
-        app.approval = Some(ApprovalRequest {
-            tool: "scan_web_headers".to_string(),
-            risk: "medium".to_string(),
+        app.approvals.push_back(ApprovalRequest {
+            tool: tool.to_string(),
+            risk: risk.to_string(),
             summary: "test".to_string(),
             responder: tx,
         });
         (app, rx)
     }
 
-    #[test]
-    fn y_allows_and_n_denies() {
-        let (mut app, mut rx) = app_with_approval();
-        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert_eq!(rx.try_recv(), Ok(true));
-        assert!(app.approval.is_none());
-
-        let (mut app, mut rx) = app_with_approval();
-        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
-        assert_eq!(rx.try_recv(), Ok(false));
-        assert!(app.approval.is_none());
+    fn press(app: &mut App, key: KeyCode) {
+        app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
     }
 
     #[test]
-    fn abort_denies_pending_approval() {
-        let (mut app, mut rx) = app_with_approval();
+    fn y_allows_once_and_n_denies() {
+        let (mut app, mut rx) = push_approval(fresh_app(), "scan_sqlmap", "high");
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(rx.try_recv(), Ok(ApprovalDecision::AllowOnce));
+        assert!(app.approvals.is_empty());
+        // Allowing one call grants nothing for the next one.
+        assert!(app.grants.summary().is_none());
+
+        let (mut app, mut rx) = push_approval(fresh_app(), "scan_sqlmap", "high");
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(rx.try_recv(), Ok(ApprovalDecision::Deny));
+        assert!(app.approvals.is_empty());
+    }
+
+    #[test]
+    fn o_allows_the_tool_for_the_session() {
+        let (mut app, mut rx) = push_approval(fresh_app(), "scan_sqlmap", "high");
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(rx.try_recv(), Ok(ApprovalDecision::AllowTool));
+        assert!(app.grants.allows_tool("scan_sqlmap"));
+        // Only that tool, not the level.
+        assert!(!app.grants.allows_tool("tmpl_scan"));
+        assert_eq!(app.grants.ceiling(), None);
+    }
+
+    #[test]
+    fn raising_the_ceiling_asks_a_second_time() {
+        let (mut app, mut rx) = push_approval(fresh_app(), "scan_sqlmap", "high");
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.ceiling_confirm);
+        assert_eq!(app.approvals.len(), 1);
+        assert_eq!(rx.try_recv(), EMPTY);
+
+        press(&mut app, KeyCode::Char('y'));
+        assert!(!app.ceiling_confirm);
+        assert_eq!(rx.try_recv(), Ok(ApprovalDecision::AllowCeiling));
+        assert_eq!(app.grants.ceiling().as_deref(), Some("high"));
+        assert!(app.approvals.is_empty());
+    }
+
+    #[test]
+    fn cancelling_the_ceiling_confirmation_keeps_the_request() {
+        let (mut app, mut rx) = push_approval(fresh_app(), "scan_sqlmap", "high");
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Esc);
+        // Back to the ordinary panel: neither answered nor denied.
+        assert!(!app.ceiling_confirm);
+        assert_eq!(app.approvals.len(), 1);
+        assert_eq!(rx.try_recv(), EMPTY);
+        assert_eq!(app.grants.ceiling(), None);
+
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(rx.try_recv(), Ok(ApprovalDecision::Deny));
+    }
+
+    #[test]
+    fn a_second_request_waits_instead_of_replacing_the_first() {
+        let (app, mut first) = push_approval(fresh_app(), "scan_sqlmap", "high");
+        let (mut app, mut second) = push_approval(app, "tmpl_scan", "high");
+        assert_eq!(app.approvals.len(), 2);
+
+        // The first answer must not touch the second request.
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(first.try_recv(), Ok(ApprovalDecision::AllowOnce));
+        assert_eq!(second.try_recv(), EMPTY);
+        assert_eq!(app.approvals.len(), 1);
+
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(second.try_recv(), Ok(ApprovalDecision::Deny));
+        assert!(app.approvals.is_empty());
+    }
+
+    #[test]
+    fn unrelated_keys_keep_the_request() {
+        let (mut app, mut rx) = push_approval(fresh_app(), "scan_sqlmap", "high");
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.approvals.len(), 1);
+        assert_eq!(rx.try_recv(), EMPTY);
+    }
+
+    #[test]
+    fn abort_denies_every_pending_approval() {
+        let (app, mut first) = push_approval(fresh_app(), "scan_sqlmap", "high");
+        let (mut app, mut second) = push_approval(app, "tmpl_scan", "high");
         app.cancel = Some(CancellationToken::new());
         app.abort();
-        assert_eq!(rx.try_recv(), Ok(false));
-        assert!(app.approval.is_none());
+        assert_eq!(first.try_recv(), Ok(ApprovalDecision::Deny));
+        assert_eq!(second.try_recv(), Ok(ApprovalDecision::Deny));
+        assert!(!app.ceiling_confirm);
+        assert!(app.approvals.is_empty());
+    }
+
+    #[test]
+    fn a_new_session_forgets_session_grants() {
+        let mut app = fresh_app();
+        app.grants.allow_tool("scan_sqlmap");
+        app.grants.raise_ceiling("high");
+        app.reset_transcript(None, None);
+        assert!(app.grants.summary().is_none());
+        assert!(!app.grants.allows_tool("scan_sqlmap"));
+        assert_eq!(app.grants.ceiling(), None);
     }
 }
 
@@ -3114,6 +3386,61 @@ mod command_tests {
             app.submit("/fork abcd1234".to_string()),
             Action::ForkAt("abcd1234".to_string())
         );
+    }
+
+    #[test]
+    fn memory_commands_parse_and_list() {
+        let mut app = new_app();
+        // Memory is off unless asked for: the list must say so rather than
+        // pretend the store is empty.
+        app.submit("/memory".to_string());
+        let Item::Notice(text) = app.items.last().expect("a notice") else {
+            panic!("expected a notice");
+        };
+        assert!(text.contains("disabled"), "{text}");
+
+        assert_eq!(
+            app.submit("/remember the API needs a token".to_string()),
+            Action::Remember("the API needs a token".to_string())
+        );
+        assert_eq!(
+            app.submit("/memory accept all".to_string()),
+            Action::MemoryAccept("all".to_string())
+        );
+        assert_eq!(
+            app.submit("/memory reject m0001".to_string()),
+            Action::MemoryReject("m0001".to_string())
+        );
+        assert_eq!(
+            app.submit("/memory forget m0002".to_string()),
+            Action::MemoryForget("m0002".to_string())
+        );
+        // Incomplete commands stay in the UI with a usage line.
+        assert_eq!(app.submit("/remember".to_string()), Action::None);
+        assert_eq!(app.submit("/memory accept".to_string()), Action::None);
+    }
+
+    #[test]
+    fn remembering_a_fact_regenerates_the_prompt_section() {
+        let dir = crate::test_support::temp_dir("memory-section");
+        let mut app = new_app();
+        app.set_memory(crate::memory::Memory::load(
+            crate::memory::MemoryPaths::new(&dir, &dir.join("config")),
+        ));
+        app.settings.memory.inject_chars = 1_000;
+        assert!(app.memory_section().is_none());
+        app.memory
+            .remember(
+                "tests run with cargo test --lib",
+                Vec::new(),
+                "user",
+                crate::memory::MemoryScope::Project,
+            )
+            .unwrap();
+        let section = app.memory_section().expect("section");
+        assert!(section.starts_with("<memory>"), "{section}");
+        assert!(section.contains("cargo test --lib"), "{section}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

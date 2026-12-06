@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use serde_json::json;
-use wind_pi::tools::{ApprovalHandle, ToolContext, ToolRegistry};
+use wind_pi::tools::{ApprovalDecision, ApprovalHandle, Grants, ToolContext, ToolRegistry};
 use wind_pi::wasm::{RiskLevel, Scope, load_components};
 
 fn component_dir() -> std::path::PathBuf {
@@ -102,6 +102,19 @@ async fn loads_network_components_and_calls_web_get() {
         .await;
     assert!(!output.is_error, "{}", output.text);
     assert!(output.text.contains("发现"), "{}", output.text);
+}
+
+#[test]
+fn a_component_without_prompt_sections_injects_nothing() {
+    let dir = component_dir();
+    if !dir.is_dir() {
+        eprintln!("skipping: no component directory at {}", dir.display());
+        return;
+    }
+    // `prompt-sections` is read at load time for every component. The shipped
+    // components declare none, so the registry must stay quiet; the rendering
+    // and dedup rules are covered by unit tests.
+    assert!(registry(RiskLevel::High, Scope::default()).prompt_section().is_none());
 }
 
 #[tokio::test]
@@ -227,7 +240,7 @@ async fn approval_handle_can_allow_a_medium_tool() {
         let request = rx.recv().await.expect("approval request");
         assert_eq!(request.tool, "scan_web_headers");
         assert_eq!(request.risk, "medium");
-        let _ = request.responder.send(true);
+        let _ = request.responder.send(ApprovalDecision::AllowOnce);
     });
     let context = ToolContext::new(".").with_approval(Some(handle));
     let output = registry
@@ -248,7 +261,7 @@ async fn approval_handle_can_deny_a_medium_tool() {
     let handle = ApprovalHandle::new(tx);
     let prompt = tokio::spawn(async move {
         let request = rx.recv().await.expect("approval request");
-        let _ = request.responder.send(false);
+        let _ = request.responder.send(ApprovalDecision::Deny);
     });
     let context = ToolContext::new(".").with_approval(Some(handle));
     let output = registry
@@ -260,5 +273,44 @@ async fn approval_handle_can_deny_a_medium_tool() {
         .await;
     prompt.await.unwrap();
     assert!(output.is_error);
-    assert!(output.text.contains("--allow-risk"), "{}", output.text);
+    // A denial is reported as a denial, with the instruction not to retry.
+    assert!(output.text.contains("was not approved"), "{}", output.text);
+    let details = output.details.expect("denial details");
+    assert_eq!(details["needs_approval"], json!(true));
+    assert_eq!(details["needed_risk"], json!("medium"));
+}
+
+#[tokio::test]
+async fn a_session_grant_skips_the_prompt() {
+    let port = spawn_server();
+    let registry = registry(RiskLevel::Low, Scope::default());
+    let grants = Grants::new();
+    grants.allow_tool("scan_web_headers");
+    // No approval handle at all: only the grant lets this through.
+    let context = ToolContext::new(".").with_grants(grants);
+    let output = registry
+        .execute(
+            "scan_web_headers",
+            &json!({ "target": format!("http://127.0.0.1:{port}/") }),
+            &context,
+        )
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+}
+
+#[tokio::test]
+async fn without_a_panel_or_a_grant_the_call_is_refused() {
+    let registry = registry(RiskLevel::Low, Scope::default());
+    let output = registry
+        .execute(
+            "scan_web_headers",
+            &json!({ "target": "http://127.0.0.1:1/" }),
+            &ToolContext::new("."),
+        )
+        .await;
+    assert!(output.is_error);
+    // Nobody was asked, so nothing may claim the user denied it.
+    assert!(output.text.contains("no approval panel"), "{}", output.text);
+    let details = output.details.expect("refusal details");
+    assert_eq!(details["approval_channel"], json!(false));
 }

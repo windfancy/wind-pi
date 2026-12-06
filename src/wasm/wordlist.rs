@@ -272,8 +272,7 @@ mod tests {
 
     #[test]
     fn pulls_words_in_batches() {
-        let dir = std::env::temp_dir().join(format!("wt-wordlist-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::temp_dir("wordlist");
         let mut state = state(&dir);
         let opened = state
             .op_wordlist_open(&json!({ "words": ["a", "b", "c"] }))
@@ -298,14 +297,20 @@ mod tests {
 
     #[test]
     fn rejects_paths_outside_roots() {
-        let dir = std::env::temp_dir().join(format!("wt-wordlist-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let outside = std::env::temp_dir().join("wt-outside.txt");
+        let dir = crate::test_support::temp_dir("wordlist-outside");
+        // The allowed roots are the read roots, the component's data directory,
+        // and the current directory, so "outside" has to leave the checkout.
+        let outside_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the crate has a parent directory")
+            .to_path_buf();
+        let outside = outside_dir.join(format!("wt-outside-{}.txt", std::process::id()));
         std::fs::write(&outside, "x\n").unwrap();
         let mut state = state(&dir);
         let error = state
             .op_wordlist_open(&json!({ "path": outside.to_string_lossy() }))
             .unwrap_err();
+        let _ = std::fs::remove_file(&outside);
         assert!(format!("{error:?}").contains("outside"));
     }
 }

@@ -8,6 +8,45 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Added
 
+- Cross-session memory, off by default (`--memory`, `memory.enabled`):
+  `/remember <text>` stores a fact, `/memory` lists, accepts, rejects and
+  forgets, and the entries are injected as a `<memory>` section of the system
+  prompt. Project facts live in `<cwd>/.wind-pi/memory/memory.jsonl`, global ones
+  next to the settings file, both plain JSONL with an id and the session they
+  came from. `/compact` and `/new` ask the model for candidates in the
+  background; candidates sit in `pending.jsonl` and are never injected until
+  someone accepts them, because a wrong memory is worse than a missing one.
+
+- The contract's three declared-but-unused hooks now do something:
+  `core.risk-for` is called before every approval decision (the call's tier is
+  the higher of the static one and the component's answer), `concurrency-safe`
+  decides whether a tool may share a batch, and `core.prompt-sections` becomes
+  a `<component_instructions>` block in the system prompt. All three had been
+  declared in `wit/wt/` since the contract was written and never read by the
+  host; no component could rely on them.
+- Component instructions are rendered once at load (ordered by the component's
+  own `order`, empty bodies dropped), deduplicated across the tools of one
+  component, and skipped for tools the user disabled with `/tools`. They are
+  rebuilt wherever the prompt is: startup, `/cd`, `/reload`, resume and import.
+  A component whose `prompt-sections` traps loses its instructions, not the
+  component.
+
+- Tool approvals can now be remembered for the session instead of answered one
+  call at a time: the panel offers `o` (allow this tool for the rest of the
+  session) and `a` (raise the session's risk limit to this call's level, which
+  asks a second time before it takes effect). Grants live in `tools::Grants`,
+  are injected through `AgentConfig`/`ToolContext`, and never reach
+  `config.json`; `/new`, resuming another session, and exiting drop them
+  (`/clear` only clears the screen, `/clone` and `/fork` only fork the session
+  file). `/tools` shows the current grants.
+- A blocked call now reports what it needed, not just that it failed: the tool
+  result carries `details.needs_approval` and `details.needed_risk`, and the
+  message tells the model to state the authorization it needs instead of
+  retrying with other arguments. Non-interactive runs say that no approval
+  panel exists rather than implying a denial.
+- `RiskLevel::rank()` gives the none→critical scale one ordering, so a session
+  ceiling arriving as text can be compared with a component's declared level.
+
 - The executable's own directory is the default config home: `config.json`,
   `skills/`, `prompt-templates/`, `components/`, `sessions/`, `models.json` and
   `keybindings.json` all sit beside the binary, so a copied program directory is
@@ -142,6 +181,68 @@ All notable changes to wind-pi are recorded here. The format follows
   (3 lines) and `Ctrl+Home`/`Ctrl+End`.
 
 ### Fixed
+
+- Resuming a session no longer stacks the injected prompt sections: a session
+  file carries the system prompt it was created with (sections included), and
+  appending them again after the resume left the model with two `<skills>` and
+  two `<memory>` blocks holding different facts. `prompt::append_sections` now
+  skips a section whose opening tag is already present.
+
+- A batch of tool calls ran all of its members at once, including the ones
+  whose component had declared `concurrency-safe: false`; a plugin with shared
+  state (a session, a job directory) could see two calls interleaved. Calls are
+  now split into an overlapping group and a serialized one, and the result list
+  keeps the model's call order either way.
+
+- A turn that issued several high-risk tool calls at once lost the earlier
+  approvals: the TUI kept one pending request, so the second overwrote the
+  first, its responder was dropped, and the tool treated that as a denial the
+  user never gave. Requests now queue, the panel says how many are waiting, and
+  each answer affects only its own call. Ending or aborting the turn denies
+  whatever is still queued.
+- Aborting a run (`Esc`) cancelled the turn but not a tool waiting for its
+  approval, so the tool kept the run alive until the front end happened to
+  answer. The run's cancellation token now reaches the wait, and an approval
+  request answered before the abort still counts.
+- `docs/extensions.md` listed `pwd.*` as high risk; the components declare it
+  `low`. The page now names the five tools that really are `high`
+  (`scan.sqlmap*`, `tmpl.scan`, `tmpl.workflow`) and says that `medium` never
+  prompts.
+- Five unit tests wrote into the process temp directory, which the repository
+  helper's own comment forbids: antivirus software blocks an unsigned test
+  binary from creating directories under `%TEMP%`, so `cargo test` failed on
+  such machines for reasons unrelated to the code. They now use
+  `test_support::temp_dir` (the wordlist one keeps its "outside" file next to
+  the checkout, where the allowed-roots check can see it is outside).
+
+- Mouse reporting is now turned off actively instead of only not being turned
+  on. The reporting state lives in the terminal and the input mode lives in the
+  Windows console, and both survive the process, so a run killed after an older
+  build enabled mouse reporting came back flooded with pointer events. Startup
+  and exit now write `?1000l`/`?1002l`/`?1003l`/`?1006l`/`?1015l`, Windows
+  clears `ENABLE_MOUSE_INPUT` and `ENABLE_QUICK_EDIT_MODE` for the duration of
+  the run (restored on exit; quick-edit is what made one click swallow every
+  keystroke until `Esc`), and mouse/focus/release events no longer force a
+  redraw - one repaint per pointer event is what made the client look frozen
+  and drop typed characters.
+- Compaction ran far too late: the threshold was `window - reserve_tokens`,
+  which for the 1M-token windows the presets ship with only trips at 98%, while
+  the footer gauge already turned red at 80%. It now fires at
+  `min(80% of the window, window - reserve_tokens)`, matching the gauge, and a
+  reserve larger than the window no longer saturates the threshold to 0 (which
+  compacted on every message of a small window).
+- Token estimation counted every character as a quarter token, so a Chinese
+  transcript looked four times smaller than the provider reported: the footer
+  could show 84% while the estimate sat near 20% and compaction never fired.
+  ASCII stays at ~4 characters per token; non-ASCII now counts as ~1 token per
+  character.
+- Pruning (dropping the oldest whole turns so a request still fits) now starts at
+  90% instead of 80%, leaving the 80% point to compaction. Old turns are
+  summarized rather than dropped silently.
+- The input box scrolled by character count while rendering by display column, so
+  a line of CJK text (2 columns per character) was clipped without scrolling and
+  the newest characters were invisible. It now scrolls by display columns and
+  never splits a wide character.
 
 - The transcript was re-wrapped from scratch every frame for the scrollbar
   geometry, which made long sessions progressively slower; the line count is

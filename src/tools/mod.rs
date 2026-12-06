@@ -25,8 +25,101 @@ use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::ai::types::{Image, ToolSpec};
+
+/// What the front end decided about one approval request.
+///
+/// `AllowTool` and `AllowCeiling` are remembered for the rest of the session
+/// by [`Grants`], so a long turn that calls one tool repeatedly asks once. The
+/// front end records them; the tool only reads what it was granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// Run this call once; ask again next time.
+    AllowOnce,
+    /// Run this tool for the rest of the session without asking.
+    AllowTool,
+    /// Raise the session's risk ceiling to this call's level.
+    AllowCeiling,
+    Deny,
+}
+
+impl ApprovalDecision {
+    pub fn is_allowed(self) -> bool {
+        !matches!(self, Self::Deny)
+    }
+}
+
+/// Session-scoped authorizations collected through the approval panel.
+///
+/// The risk ceiling is kept as the front end's own string ("high"): ranking
+/// levels is the risk system's job, not this module's, so the type stays free
+/// of a `wasm` dependency. An empty value means "no grant".
+#[derive(Clone, Debug, Default)]
+pub struct Grants {
+    inner: std::sync::Arc<Mutex<GrantSet>>,
+}
+
+#[derive(Debug, Default)]
+struct GrantSet {
+    tools: std::collections::HashSet<String>,
+    ceiling: Option<String>,
+}
+
+impl Grants {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the user allowed this exact tool for the session.
+    pub fn allows_tool(&self, tool: &str) -> bool {
+        self.lock().tools.contains(tool)
+    }
+
+    /// The risk level the session was raised to, if any.
+    pub fn ceiling(&self) -> Option<String> {
+        self.lock().ceiling.clone()
+    }
+
+    pub fn allow_tool(&self, tool: &str) {
+        self.lock().tools.insert(tool.to_string());
+    }
+
+    /// Records the level the user raised the session to.
+    pub fn raise_ceiling(&self, risk: &str) {
+        self.lock().ceiling = Some(risk.to_string());
+    }
+
+    /// Forgets every grant; a new session starts from `--allow-risk` again.
+    pub fn clear(&self) {
+        let mut grants = self.lock();
+        grants.tools.clear();
+        grants.ceiling = None;
+    }
+
+    /// Grants as one line, for `/tools` and the status bar.
+    pub fn summary(&self) -> Option<String> {
+        let grants = self.lock();
+        if grants.tools.is_empty() && grants.ceiling.is_none() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(ceiling) = &grants.ceiling {
+            parts.push(format!("ceiling {ceiling}"));
+        }
+        if !grants.tools.is_empty() {
+            let mut tools: Vec<&str> = grants.tools.iter().map(String::as_str).collect();
+            tools.sort_unstable();
+            parts.push(format!("tools {}", tools.join(", ")));
+        }
+        Some(parts.join(" · "))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GrantSet> {
+        self.inner.lock().expect("grant lock is not poisoned")
+    }
+}
 
 /// A tool waiting for human approval. TUI supplies the responder; one-shot
 /// runs have no handle and fail closed.
@@ -39,7 +132,7 @@ pub struct ApprovalRequest {
     pub tool: String,
     pub risk: String,
     pub summary: String,
-    pub responder: oneshot::Sender<bool>,
+    pub responder: oneshot::Sender<ApprovalDecision>,
 }
 
 impl std::fmt::Debug for ApprovalRequest {
@@ -58,7 +151,18 @@ impl ApprovalHandle {
     }
 
     /// Asks the front end; a dropped front end counts as denial.
-    pub async fn request(&self, tool: String, risk: String, summary: String) -> bool {
+    ///
+    /// `cancel` is the run's cancellation token: aborting the turn answers the
+    /// question as a denial instead of leaving the tool waiting on a front end
+    /// that never answers (the front end still answers, but only if it is
+    /// alive and the user has not moved on).
+    pub async fn request(
+        &self,
+        tool: String,
+        risk: String,
+        summary: String,
+        cancel: &CancellationToken,
+    ) -> ApprovalDecision {
         let (responder, response) = oneshot::channel();
         if self
             .tx
@@ -70,9 +174,13 @@ impl ApprovalHandle {
             })
             .is_err()
         {
-            return false;
+            return ApprovalDecision::Deny;
         }
-        response.await.unwrap_or(false)
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => ApprovalDecision::Deny,
+            response = response => response.unwrap_or(ApprovalDecision::Deny),
+        }
     }
 }
 
@@ -132,6 +240,8 @@ pub struct ToolContext {
     file_locks: Arc<Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>>,
     approval: Option<ApprovalHandle>,
     questions: Option<QuestionHandle>,
+    cancel: CancellationToken,
+    grants: Grants,
 }
 
 impl ToolContext {
@@ -141,6 +251,8 @@ impl ToolContext {
             file_locks: Arc::new(Mutex::new(HashMap::new())),
             approval: None,
             questions: None,
+            cancel: CancellationToken::new(),
+            grants: Grants::new(),
         }
     }
 
@@ -175,6 +287,26 @@ impl ToolContext {
 
     pub fn questions(&self) -> Option<&QuestionHandle> {
         self.questions.as_ref()
+    }
+
+    /// The run's cancellation token, so a tool waiting on the user can stop.
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    pub fn cancel(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    /// Session-scoped approvals the user already gave.
+    pub fn with_grants(mut self, grants: Grants) -> Self {
+        self.grants = grants;
+        self
+    }
+
+    pub fn grants(&self) -> &Grants {
+        &self.grants
     }
 
     /// Serializes mutations of one file across concurrently running tools.
@@ -294,6 +426,25 @@ pub trait Tool: Send + Sync {
 
     fn spec(&self) -> ToolSpec;
 
+    /// Whether this call may run in the same batch as another tool.
+    ///
+    /// Built-in tools default to yes: they touch one file at a time through
+    /// `ToolContext::file_lock`, so overlapping is safe. A wasm component
+    /// declares it per tool, because a plugin with shared state (a session, a
+    /// job directory) must not see two calls interleaved.
+    fn concurrency_safe(&self) -> bool {
+        true
+    }
+
+    /// Extra system-prompt text this tool's component wants injected.
+    ///
+    /// Returned per tool, not per component, so the registry can collect it
+    /// from the tool list it already holds; tools of one component return the
+    /// same text and the registry keeps one copy.
+    fn prompt_section(&self) -> Option<String> {
+        None
+    }
+
     fn execute<'a>(&'a self, arguments: &'a Value, context: &'a ToolContext) -> ToolFuture<'a>;
 }
 
@@ -339,6 +490,43 @@ impl ToolRegistry {
             .iter()
             .map(|tool| tool.name().to_string())
             .collect()
+    }
+
+    /// Whether this tool may run beside others; unknown names are allowed to,
+    /// because an unknown name fails later anyway.
+    pub fn concurrency_safe(&self, name: &str) -> bool {
+        let tools = self.tools.lock().expect("tool registry lock");
+        tools
+            .iter()
+            .find(|tool| tool.name() == name)
+            .map(|tool| tool.concurrency_safe())
+            .unwrap_or(true)
+    }
+
+    /// The component instructions to append to the system prompt, if any.
+    ///
+    /// Disabled tools are skipped: a tool the user turned off must not keep
+    /// injecting advice about itself. The text is deduplicated because every
+    /// tool of one component reports the same section.
+    pub fn prompt_section(&self) -> Option<String> {
+        let hidden = self.hidden.lock().expect("tool registry lock");
+        let tools = self.tools.lock().expect("tool registry lock");
+        let mut sections: Vec<String> = Vec::new();
+        for tool in tools.iter() {
+            if hidden.contains(tool.name()) {
+                continue;
+            }
+            if let Some(section) = tool.prompt_section()
+                && !sections.contains(&section)
+            {
+                sections.push(section);
+            }
+        }
+        if sections.is_empty() {
+            return None;
+        }
+        sections.sort();
+        Some(sections.join("\n\n"))
     }
 
     /// Names of every registered tool, including disabled ones.
@@ -551,6 +739,151 @@ mod tests {
             .await;
         assert!(output.is_error);
         assert_eq!(output.text, "Unknown tool: nope");
+    }
+
+    #[tokio::test]
+    async fn an_aborted_run_denies_a_pending_approval() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = ApprovalHandle::new(tx);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let approved = handle
+            .request("x".to_string(), "high".to_string(), "y".to_string(), &cancel)
+            .await;
+        assert_eq!(approved, ApprovalDecision::Deny);
+        // The request still reached the front end; it is the run that gave up.
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_answer_wins_over_a_later_abort() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = ApprovalHandle::new(tx);
+        let cancel = CancellationToken::new();
+        // The request only sends when polled, so drive it on its own task.
+        let asked = tokio::spawn(async move {
+            handle
+                .request(
+                    "x".to_string(),
+                    "high".to_string(),
+                    "y".to_string(),
+                    &cancel,
+                )
+                .await
+        });
+        let pending = rx.recv().await.expect("request reaches the front end");
+        assert!(pending.responder.send(ApprovalDecision::AllowOnce).is_ok());
+        assert_eq!(asked.await.expect("request task finished"), ApprovalDecision::AllowOnce);
+    }
+
+    #[test]
+    fn grants_remember_a_tool_and_a_ceiling_separately() {
+        let grants = Grants::new();
+        assert!(!grants.allows_tool("scan.sqlmap"));
+        assert_eq!(grants.ceiling(), None);
+        assert_eq!(grants.summary(), None);
+
+        grants.allow_tool("scan.sqlmap");
+        grants.raise_ceiling("high");
+        assert!(grants.allows_tool("scan.sqlmap"));
+        assert!(!grants.allows_tool("tmpl.scan"));
+        assert_eq!(grants.ceiling().as_deref(), Some("high"));
+        assert_eq!(grants.summary().as_deref(), Some("ceiling high · tools scan.sqlmap"));
+
+        // A clone shares the same set: the front end and the run see one state.
+        let shared = grants.clone();
+        shared.allow_tool("tmpl.scan");
+        assert!(grants.allows_tool("tmpl.scan"));
+
+        grants.clear();
+        assert!(!grants.allows_tool("scan.sqlmap"));
+        assert_eq!(grants.ceiling(), None);
+    }
+
+    #[test]
+    fn allowing_a_ceiling_admits_the_call() {
+        assert!(ApprovalDecision::AllowOnce.is_allowed());
+        assert!(ApprovalDecision::AllowTool.is_allowed());
+        assert!(ApprovalDecision::AllowCeiling.is_allowed());
+        assert!(!ApprovalDecision::Deny.is_allowed());
+    }
+
+    /// A tool that answers the two optional trait questions, so the registry's
+    /// collection rules can be checked without a wasm component.
+    struct DeclaredTool {
+        name: &'static str,
+        safe: bool,
+        section: Option<&'static str>,
+    }
+
+    impl Tool for DeclaredTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.to_string(),
+                brief: None,
+                description: String::new(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        fn concurrency_safe(&self) -> bool {
+            self.safe
+        }
+
+        fn prompt_section(&self) -> Option<String> {
+            self.section.map(str::to_string)
+        }
+
+        fn execute<'a>(&'a self, _arguments: &'a Value, _context: &'a ToolContext) -> ToolFuture<'a> {
+            Box::pin(async { Ok(ToolOutput::ok("ok")) })
+        }
+    }
+
+    #[test]
+    fn the_registry_reports_declared_safety_and_sections() {
+        let registry = ToolRegistry::new(vec![
+            Box::new(DeclaredTool {
+                name: "alone",
+                safe: false,
+                section: Some("<component_instructions>\na\n</component_instructions>"),
+            }),
+            Box::new(DeclaredTool {
+                name: "together",
+                safe: true,
+                section: None,
+            }),
+            Box::new(DeclaredTool {
+                name: "sibling",
+                safe: true,
+                section: Some("<component_instructions>\na\n</component_instructions>"),
+            }),
+        ]);
+        assert!(!registry.concurrency_safe("alone"));
+        assert!(registry.concurrency_safe("together"));
+        // Unknown tools are not the registry's business to block.
+        assert!(registry.concurrency_safe("nope"));
+        // Two tools of one component report the same text: one copy survives.
+        assert_eq!(
+            registry.prompt_section().as_deref(),
+            Some("<component_instructions>\na\n</component_instructions>")
+        );
+    }
+
+    #[test]
+    fn a_disabled_tool_does_not_inject_its_section() {
+        let registry = ToolRegistry::new(vec![Box::new(DeclaredTool {
+            name: "alone",
+            safe: false,
+            section: Some("<component_instructions>\na\n</component_instructions>"),
+        })]);
+        assert!(registry.prompt_section().is_some());
+        assert!(registry.set_enabled("alone", false));
+        assert!(registry.prompt_section().is_none());
     }
 
     #[tokio::test]

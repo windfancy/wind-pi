@@ -15,7 +15,7 @@ use crate::wasm::RiskLevel;
 use crate::wasm::Scope;
 use crate::wasm::bindings::wt::Plugin;
 use crate::wasm::bindings::wt::windtoolkit::wt::types::{
-    DetailBody, ToolError, ToolRequest,
+    DetailBody, PromptSection, ToolError, ToolRequest,
 };
 use crate::wasm::shared::SharedHost;
 use crate::wasm::state::HostState;
@@ -74,6 +74,9 @@ pub struct WasmComponent {
     tool_capabilities: HashMap<String, HashSet<String>>,
     pub manifest_id: String,
     pub tools: Vec<WitTool>,
+    /// What this component wants added to the system prompt, already rendered.
+    /// Read once during discovery: the contract says `prompt-sections` is pure.
+    pub prompt_section: Option<String>,
 }
 
 /// A tool declaration read from `core.tools()`, before provider-name mapping.
@@ -83,6 +86,8 @@ pub struct WitTool {
     pub description: String,
     pub schema: String,
     pub risk: RiskLevel,
+    /// The component's own answer to "may this run next to other tools?".
+    pub concurrency_safe: bool,
 }
 
 impl WasmComponent {
@@ -162,6 +167,21 @@ impl WasmComponent {
                 )
             })
             .collect();
+        // Sections are part of discovery, like the tool list: a component that
+        // cannot produce them loses its instructions, not the whole component.
+        let prompt_section = match instance
+            .windtoolkit_wt_core()
+            .call_prompt_sections(&mut store)
+        {
+            Ok(sections) => render_prompt_sections(sections),
+            Err(error) => {
+                eprintln!(
+                    "wind-pi: warning: {}: prompt-sections failed: {error}",
+                    path.display()
+                );
+                None
+            }
+        };
         let inner = build_inner(
             engine,
             &component,
@@ -203,8 +223,10 @@ impl WasmComponent {
                     description: tool.description,
                     schema: tool.input_schema,
                     risk: RiskLevel::from_wit(tool.risk),
+                    concurrency_safe: tool.concurrency_safe,
                 })
                 .collect(),
+            prompt_section,
         })
     }
 
@@ -244,6 +266,36 @@ impl WasmComponent {
             Ok(Err(error)) => Err(anyhow::anyhow!(tool_error_text(error))),
             Err(trap) => Err(anyhow::anyhow!("wasm trap: {trap}")),
         }
+    }
+
+    /// Asks the component what this exact call risks.
+    ///
+    /// The contract requires this before every approval decision, because the
+    /// static tier only describes the tool: `scan.sqlmap` with `os_sh: true`
+    /// is not the same action as a boolean probe. A component that fails here
+    /// falls back to the static tier at the call site: `risk-for` is declared
+    /// pure, so a failure is a plugin bug, not a reason to block the tool.
+    pub fn risk_for(&self, tool_id: &str, args_json: &str) -> Result<RiskLevel> {
+        let mut inner = self.acquire()?;
+        let Inner {
+            store,
+            instance,
+            poisoned,
+        } = &mut inner;
+        store
+            .set_fuel(FUEL)
+            .map_err(|error| anyhow::anyhow!("could not reset wasm fuel: {error}"))?;
+        store.set_epoch_deadline((TIMEOUT_MS / 100).max(1));
+        let result = instance
+            .windtoolkit_wt_core()
+            .call_risk_for(&mut *store, tool_id, args_json);
+        if result.is_err() {
+            *poisoned = true;
+        }
+        self.release(inner);
+        result
+            .map(RiskLevel::from_wit)
+            .map_err(|trap| anyhow::anyhow!("wasm trap in risk-for: {trap}"))
     }
 
     fn new_inner(&self) -> Result<Inner> {
@@ -369,6 +421,28 @@ fn detail_json(body: DetailBody) -> Value {
     }
 }
 
+/// One `<component_instructions>` block, or `None` when nothing was declared.
+///
+/// Sections are ordered by the component's own `order` so two sections of one
+/// component cannot disagree between runs; the title becomes a heading because
+/// the model reads this as prose, not as JSON.
+fn render_prompt_sections(mut sections: Vec<PromptSection>) -> Option<String> {
+    if sections.is_empty() {
+        return None;
+    }
+    sections.sort_by_key(|section| section.order);
+    let mut text = String::from("<component_instructions>\n");
+    for section in sections {
+        let body = section.body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        text.push_str(&format!("## {}\n{body}\n", section.title.trim()));
+    }
+    text.push_str("</component_instructions>");
+    Some(text)
+}
+
 fn tool_error_text(error: ToolError) -> String {
     match error {
         ToolError::InvalidArgs(message) => format!("invalid arguments: {message}"),
@@ -422,6 +496,8 @@ pub struct ComponentReport {
     pub id: String,
     pub path: String,
     pub tools: Vec<ComponentToolReport>,
+    /// What this component adds to the system prompt, if anything.
+    pub prompt_section: Option<String>,
 }
 
 /// One tool a component exports.
@@ -525,6 +601,7 @@ pub fn load_components_many_with_report(
                 tool.schema.clone(),
                 tool.risk,
                 allow_risk,
+                tool.concurrency_safe,
                 component.clone(),
             )));
         }
@@ -532,6 +609,7 @@ pub fn load_components_many_with_report(
             id: component.manifest_id.clone(),
             path: path.display().to_string(),
             tools: reported,
+            prompt_section: component.prompt_section.clone(),
         });
     }
     (tools, reports)
@@ -590,4 +668,38 @@ fn start_epoch_ticker(engine: Arc<Engine>) {
         std::thread::sleep(Duration::from_millis(100));
         engine.increment_epoch();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_prompt_sections;
+    use crate::wasm::bindings::wt::windtoolkit::wt::types::PromptSection;
+
+    fn section(title: &str, body: &str, order: u32) -> PromptSection {
+        PromptSection {
+            title: title.to_string(),
+            body: body.to_string(),
+            order,
+        }
+    }
+
+    #[test]
+    fn no_sections_injects_nothing() {
+        assert!(render_prompt_sections(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn sections_are_ordered_by_the_component_and_skip_empty_bodies() {
+        let rendered = render_prompt_sections(vec![
+            section("second", "later", 20),
+            section("blank", "   ", 10),
+            section("first", "earlier", 5),
+        ])
+        .expect("sections render");
+
+        assert_eq!(
+            rendered,
+            "<component_instructions>\n## first\nearlier\n## second\nlater\n</component_instructions>"
+        );
+    }
 }

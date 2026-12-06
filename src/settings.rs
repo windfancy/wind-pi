@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ai::types::Model;
 use crate::compaction::CompactionSettings;
+use crate::memory::MemorySettings;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
@@ -59,6 +60,8 @@ pub struct Settings {
     /// 0 disables pruning and compaction.
     pub context_tokens: Option<u32>,
     pub compaction: CompactionSettings,
+    /// Cross-session memory (off unless asked for).
+    pub memory: MemorySettings,
     // --- agent behaviour (mirrors the matching command-line options) ---
     /// Tool patterns from `-t/--tools`. Command-line values replace this list.
     pub tools: Option<Vec<String>>,
@@ -138,6 +141,7 @@ impl Default for Settings {
             max_turns: DEFAULT_MAX_TURNS,
             context_tokens: None,
             compaction: CompactionSettings::default(),
+            memory: MemorySettings::default(),
             tools: None,
             exclude_tools: None,
             no_tools: None,

@@ -15,6 +15,7 @@ wind-pi 是用 Rust 复刻 pi 核心功能的极简编码智能体。本文档�
 | [tui.md](tui.md) | 布局、键位、命令、主题、补全、复制、中止 |
 | [resources.md](resources.md) | skills、prompt templates、主题文件、keybindings.json |
 | [mcp.md](mcp.md) | MCP 服务器与项目信任 |
+| [memory.md](memory.md) | 跨会话记忆：开关、文件格式、写入时机与命令 |
 | [extensions.md](extensions.md) | WASM 组件工具（Phase 2：网络/存储能力） |
 | [development.md](development.md) | 构建、测试、CI、代码地图、调试 |
 | [roadmap.md](roadmap.md) | 与 pi 的差距、已完成/待办、已知限制 |

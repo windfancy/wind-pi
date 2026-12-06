@@ -14,7 +14,7 @@ use crate::agent::{AgentConfig, AgentContext, AgentEvent, AgentListener, run_age
 use crate::ai::AnyProvider;
 use crate::ai::types::{AssistantMessage, Message, ToolCall, now_millis};
 use crate::config::{Config, Mode, SessionChoice};
-use crate::prompt::{build_system_prompt, load_context_files};
+use crate::prompt::{append_sections, build_system_prompt, load_context_files};
 use crate::session::SessionManager;
 use crate::settings::Settings;
 use crate::tools::{ToolOutput, ToolRegistry};
@@ -139,12 +139,21 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
     let resources = crate::resources::Resources::load(
         &crate::resources::LoadOptions::from_config(&config, trusted),
     );
-    if let Some(section) = resources.prompt_section() {
-        system_prompt.push_str("
-
-");
-        system_prompt.push_str(&section);
-    }
+    // Memory is opt-in: an unasked-for store would add prompt tokens on every
+    // request, and a wrong fact is worse than a missing one.
+    let memory = if config.memory {
+        crate::memory::Memory::load(crate::memory::MemoryPaths::for_cwd(&config.cwd))
+    } else {
+        crate::memory::Memory::disabled()
+    };
+    append_sections(
+        &mut system_prompt,
+        [
+            resources.prompt_section(),
+            tools.prompt_section(),
+            memory.prompt_section(settings.memory.inject_chars),
+        ],
+    );
     if let Some(session) = &mut session
         && session.system_prompt().is_none() {
             session.append_message(Message::System {
@@ -218,6 +227,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
                     system_prompt,
                     messages,
                     resources,
+                    memory,
                     trusted,
                     mcp: mcp_reports,
                     components: component_reports,
@@ -389,6 +399,7 @@ async fn run_once(
         cancel: CancellationToken::new(),
         context_tokens: settings.context_budget(),
         approval: None,
+        grants: crate::tools::Grants::new(),
         questions: None,
         queue: crate::agent::MessageQueue::new(),
         compaction: settings.compaction.clone(),
@@ -539,6 +550,7 @@ async fn run_json(
         cancel: CancellationToken::new(),
         context_tokens: settings.context_budget(),
         approval: None,
+        grants: crate::tools::Grants::new(),
         questions: None,
         queue: crate::agent::MessageQueue::new(),
         compaction: settings.compaction.clone(),
@@ -696,6 +708,7 @@ async fn run_rpc(
                     cancel: token,
                     context_tokens: settings.context_budget(),
                     approval: None,
+                    grants: crate::tools::Grants::new(),
                     questions: None,
                     queue: queue.clone(),
                     compaction: settings.compaction.clone(),

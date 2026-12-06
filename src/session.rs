@@ -1266,7 +1266,9 @@ mod compaction_tests {
                 })
                 .unwrap();
         }
-        let rebuilt = session.apply_compaction("summary", 4_500, 12_000).unwrap();
+        // 4 000 ASCII characters are about 1 000 tokens each, so a 1 500 token
+        // budget keeps the newest two.
+        let rebuilt = session.apply_compaction("summary", 1_500, 12_000).unwrap();
         assert_eq!(rebuilt.len(), 3, "summary plus the last two messages");
         let _ = std::fs::remove_dir_all(&dir);
     }

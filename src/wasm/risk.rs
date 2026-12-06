@@ -33,6 +33,18 @@ impl RiskLevel {
         }
     }
 
+    /// Position on the none→critical scale, so callers comparing levels that
+    /// arrive as text (a session grant) share one ordering with `Ord`.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Low => 1,
+            Self::Medium => 2,
+            Self::High => 3,
+            Self::Critical => 4,
+        }
+    }
+
     pub fn from_wit(tier: RiskTier) -> Self {
         match tier {
             RiskTier::None => Self::None,

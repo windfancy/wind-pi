@@ -601,7 +601,7 @@ mod tests {
     fn state() -> HostState {
         HostState::new(
             "test".into(),
-            std::env::temp_dir(),
+            crate::test_support::temp_dir("job"),
             Scope::default(),
             HashSet::from(["job".to_string()]),
             HashMap::new(),
@@ -621,8 +621,7 @@ mod tests {
             let _ = stream.read(&mut buffer);
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         });
-        let data = std::env::temp_dir().join(format!("wind-pi-job-test-{}", std::process::id()));
-        std::fs::create_dir_all(&data).unwrap();
+        let data = crate::test_support::temp_dir("job-checkpoint");
         let mut state = HostState::new(
             "test".into(),
             data.clone(),

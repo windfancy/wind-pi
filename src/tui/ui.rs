@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::settings::{Group, SettingKey};
 use crate::tools::ApprovalRequest;
@@ -54,8 +54,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if let Some(state) = &app.resume {
         render_resume(frame, state, &app.theme);
     }
-    if let Some(request) = &app.approval {
-        render_approval(frame, request, &app.theme);
+    if let Some(request) = app.approvals.front() {
+        render_approval(
+            frame,
+            request,
+            app.approvals.len(),
+            app.ceiling_confirm,
+            &app.theme,
+        );
     }
     if let Some(pending) = &app.question {
         render_question(frame, pending, &app.theme);
@@ -194,11 +200,11 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
         }
         let characters: Vec<char> = app.input.line(line_index).chars().collect();
         let scroll = if line_index == cursor_line {
-            cursor_column.saturating_sub(width)
+            scroll_start(&characters, cursor_column, width)
         } else {
             0
         };
-        let visible: String = characters.iter().skip(scroll).take(width).collect();
+        let visible = window_text(&characters, scroll, width);
         let prefix = if line_index == 0 { PROMPT_PREFIX } else { "  " };
         lines.push(Line::from(vec![
             Span::styled(prefix.to_string(), Style::new().fg(app.theme.dim)),
@@ -209,11 +215,12 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
 
     let cursor_screen_line = cursor_line.saturating_sub(start);
     let characters: Vec<char> = app.input.line(cursor_line).chars().collect();
-    let scroll = cursor_column.saturating_sub(width);
+    let column = cursor_column.min(characters.len());
+    let scroll = scroll_start(&characters, column, width).min(column);
     let before: String = characters
+        .get(scroll..column)
+        .unwrap_or_default()
         .iter()
-        .skip(scroll)
-        .take(cursor_column - scroll)
         .collect();
     let cursor_x = inner.x + prefix_width + UnicodeWidthStr::width(before.as_str()) as u16;
     let cursor_y = inner.y + cursor_screen_line as u16;
@@ -221,6 +228,60 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
         cursor_x.min(inner.right().saturating_sub(1)),
         cursor_y.min(inner.bottom().saturating_sub(1)),
     ));
+}
+
+/// Display width of one character; control characters take no cell.
+fn char_width(character: char) -> usize {
+    UnicodeWidthChar::width(character).unwrap_or(0)
+}
+
+/// Display column where `column` (a character index) starts.
+fn column_offset(chars: &[char], column: usize) -> usize {
+    chars
+        .iter()
+        .take(column)
+        .map(|character| char_width(*character))
+        .sum()
+}
+
+/// Character index to render a line from, so the cursor stays inside `width`
+/// columns.
+///
+/// Offsets are columns, not characters: a CJK line is twice as wide as its
+/// character count, so scrolling by characters left the newest input outside
+/// the box and the user could not see what they were typing.
+fn scroll_start(chars: &[char], column: usize, width: usize) -> usize {
+    if width == 0 {
+        return column;
+    }
+    let cursor = column_offset(chars, column);
+    if cursor < width {
+        return 0;
+    }
+    // Leave one column for the cursor itself, then move right until it fits.
+    let target = cursor + 1 - width;
+    let mut used = 0;
+    let mut index = 0;
+    while index < chars.len() && used < target {
+        used += char_width(chars[index]);
+        index += 1;
+    }
+    index.min(column)
+}
+
+/// The run of characters from `start` that fits in `width` columns.
+fn window_text(chars: &[char], start: usize, width: usize) -> String {
+    let mut text = String::new();
+    let mut used = 0;
+    for character in chars.iter().skip(start) {
+        let cell = char_width(*character);
+        if used + cell > width {
+            break;
+        }
+        used += cell;
+        text.push(*character);
+    }
+    text
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
@@ -406,14 +467,38 @@ fn render_resume(
 }
 
 /// A centered confirmation for a high-risk tool call.
-fn render_approval(frame: &mut Frame, request: &ApprovalRequest, theme: &crate::tui::theme::Theme) {
+///
+/// `pending` is how many calls are waiting, so a turn that issued several at
+/// once says so instead of looking like one call that keeps changing.
+/// `raising` asks the second question that a session-wide ceiling needs.
+fn render_approval(
+    frame: &mut Frame,
+    request: &ApprovalRequest,
+    pending: usize,
+    raising: bool,
+    theme: &crate::tui::theme::Theme,
+) {
     let area = centered_rect(frame.area(), 76, 10);
     frame.render_widget(Clear, area);
+    let waiting = if pending > 1 {
+        format!(" approve tool ({} waiting) ", pending)
+    } else {
+        " approve tool ".to_string()
+    };
     let block = Block::bordered()
-        .title(" approve tool ")
+        .title(waiting)
         .border_style(Style::new().fg(theme.error));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let choices = if raising {
+        format!(
+            " raise the session risk limit to {} and stop asking?   y / Enter confirm     n / Esc back",
+            request.risk
+        )
+    } else {
+        " y / Enter once     o allow tool this session     a raise session limit     n / Esc deny"
+            .to_string()
+    };
     let lines = vec![
         Line::styled(
             format!(" {}  risk={}", request.tool, request.risk),
@@ -421,10 +506,7 @@ fn render_approval(frame: &mut Frame, request: &ApprovalRequest, theme: &crate::
         ),
         Line::styled(request.summary.clone(), Style::new().fg(theme.dim)),
         Line::default(),
-        Line::styled(
-            " y / Enter allow     n / Esc deny",
-            Style::new().fg(theme.accent),
-        ),
+        Line::styled(choices, Style::new().fg(theme.accent)),
     ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
@@ -667,6 +749,34 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_lines_scroll_by_display_column() {
+        // 30 ASCII characters in a 10-column box: the cursor sits on the last
+        // column, so the window starts one character before it.
+        let chars: Vec<char> = "abcdefghijklmnopqrstuvwxyz0123".chars().collect();
+        assert_eq!(scroll_start(&chars, 30, 10), 21);
+        assert_eq!(window_text(&chars, 21, 10), "vwxyz0123");
+        assert_eq!(scroll_start(&chars, 5, 10), 0);
+    }
+
+    #[test]
+    fn cjk_lines_scroll_at_half_the_character_count() {
+        // Each character is two columns wide, so only five fit in ten columns
+        // and the window advances past characters, not cells.
+        let chars: Vec<char> = "一二三四五六七八九十".chars().collect();
+        let start = scroll_start(&chars, 10, 10);
+        assert_eq!(start, 6);
+        assert_eq!(window_text(&chars, start, 10), "七八九十");
+    }
+
+    #[test]
+    fn window_never_splits_a_wide_character() {
+        let chars: Vec<char> = "一二三".chars().collect();
+        assert_eq!(window_text(&chars, 0, 5), "一二");
+        assert_eq!(window_text(&chars, 0, 0), "");
+        assert_eq!(scroll_start(&chars, 0, 0), 0);
+    }
 
     #[test]
     fn masks_api_keys() {

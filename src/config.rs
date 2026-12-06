@@ -75,6 +75,8 @@ Options:
       --components <dir>  wasm directory (default: ./Component, ./components, then config)
       --no-components     Do not load .wasm components
       --no-mcp            Do not start MCP servers
+      --memory            Inject remembered facts into the system prompt
+      --no-memory         Ignore memory files for this run (nothing is written)
       --allow-host <host> Allow host, *.suffix, or CIDR (repeatable; default: loopback)
       --allow-private     Allow private IPv4/IPv6 targets
       --allow-any         Allow any target (testing only)
@@ -211,6 +213,8 @@ pub struct Config {
     pub components_dir: Option<PathBuf>,
     pub no_components: bool,
     pub no_mcp: bool,
+    /// Inject remembered facts (and allow `/remember` to write them).
+    pub memory: bool,
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
     pub no_context_files: bool,
@@ -322,6 +326,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
     let mut no_skills = settings.no_skills.unwrap_or(false);
     let mut no_prompt_templates = settings.no_prompt_templates.unwrap_or(false);
     let mut no_themes = settings.no_themes.unwrap_or(false);
+    let mut memory = settings.memory.enabled;
     let mut approve = settings.approve;
     let mut allow_hosts = settings.allow_hosts.clone().unwrap_or_default();
     let mut allow_private = settings.allow_private.unwrap_or(false);
@@ -440,6 +445,8 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             "--components" => components_dir = Some(PathBuf::from(next_value(&mut args, &arg)?)),
             "--no-components" => no_components = true,
             "--no-mcp" => no_mcp = true,
+            "--memory" => memory = true,
+            "--no-memory" => memory = false,
             "--system-prompt" => system_prompt = Some(next_value(&mut args, &arg)?),
             "--append-system-prompt" => append_system_prompt.push(next_value(&mut args, &arg)?),
             "-nc" | "--no-context-files" => no_context_files = true,
@@ -536,6 +543,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         components_dir,
         no_components,
         no_mcp,
+        memory,
         system_prompt,
         append_system_prompt,
         no_context_files,

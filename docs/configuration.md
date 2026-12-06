@@ -65,6 +65,8 @@
 | `compaction.reserve_tokens` | number | 16384 | — |
 | `compaction.keep_recent_tokens` | number | 20000 | — |
 
+上下文超过 `min(窗口 × 80%, 窗口 - reserve_tokens)` 时，下一次 prompt 前会先摘要旧轮次（阈值与 footer 的 `ctx` 变色点一致）；token 估算对 CJK 按 1 字符 ≈ 1 token 计。`reserve_tokens` 只在它比 20% 窗口更大时才会提前触发，小窗口不会因此掉到 0。
+
 ### 工具与扩展
 
 | 字段 | 类型 | 默认 | 对应参数 |
@@ -85,6 +87,16 @@
 | `append_system_prompt` | string[] | null | `--append-system-prompt`（**追加**） |
 | `no_context_files` | bool | false | `-nc/--no-context-files` |
 | `shell` | string | null（`WIND_PI_SHELL`） | — |
+
+### 跨会话记忆
+
+| 字段 | 类型 | 默认 | 对应参数 |
+| --- | --- | --- | --- |
+| `memory.enabled` | bool | false | `--memory` / `--no-memory` |
+| `memory.inject_chars` | number | 4000 | — |
+| `memory.extract` | bool | true | — |
+
+默认关闭：开启后每条记忆都占用每次请求的 prompt token。`extract` 控制是否在 `/compact` 与 `/new` 时请模型抽取候选（花一次 provider 调用，结果只是候选，要人确认才入库）。文件位置与命令见 [memory.md](memory.md)。
 
 ### 权限与范围
 
