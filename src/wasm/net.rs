@@ -273,10 +273,12 @@ impl HostState {
             .unwrap_or(10_000)
             .clamp(100, 60_000);
         let tls = value.get("tls").and_then(Value::as_bool).unwrap_or(false);
+        // A missing flag means "verify": the host must not hand out a channel
+        // with broken identity checks just because a component said nothing.
         let verify = value
             .get("tls_verify")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(true);
         let server_name = value
             .get("server_name")
             .and_then(Value::as_str)
