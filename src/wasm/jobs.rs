@@ -939,7 +939,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         let findings = polled["findings"].as_array().unwrap();
         assert_eq!(findings.len(), 3);
-        assert_eq!(findings[0]["result"]["echo"], json!({ "n": 0 }));
+        // 宿主会为每个 item 注入 job_id，echo 原样回显即包含它。
+        assert_eq!(findings[0]["result"]["echo"]["n"], json!(0));
+        assert_eq!(findings[0]["result"]["echo"]["job_id"], json!("j1"));
     }
 
     #[test]

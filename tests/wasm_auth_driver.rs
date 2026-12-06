@@ -38,6 +38,7 @@ async fn auth_driver_registers_and_loads_all_new_tools() {
         "auth_postgres",
         "auth_http_form",
         "auth_http_basic",
+        "auth_ssh",
     ] {
         assert!(names.contains(&expected), "missing {expected}; tools: {names:?}");
     }
