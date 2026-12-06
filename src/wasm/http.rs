@@ -1,6 +1,9 @@
 //! HTTP and named cookie sessions for component host calls.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -13,6 +16,10 @@ use crate::wasm::Scope;
 use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
 use crate::wasm::proxy::ProxyConfig;
 use crate::wasm::state::HostState;
+
+/// Redirect hops one request may take. Every hop is re-checked against the
+/// scope before it is followed, so this is a loop guard, not a trust boundary.
+const MAX_REDIRECTS: usize = 10;
 
 #[derive(Debug, Clone, Default)]
 pub struct Session {
@@ -105,73 +112,107 @@ pub(crate) fn send_request(
     cookie: Option<&str>,
     identity_pem: Option<(&[u8], &[u8])>,
 ) -> Result<RawResponse, HostError> {
-        parse_url(scope, &req.url)?;
-        let mut builder = Client::builder()
-            .timeout(Duration::from_millis(req.timeout_ms))
-            .redirect(if req.follow {
-                Policy::limited(10)
-            } else {
-                Policy::none()
-            });
-        if let Some(proxy) = proxy {
-            builder = builder.proxy(
-                reqwest::Proxy::all(proxy.reqwest_url())
-                    .map_err(|error| HostError::Runtime(format!("HTTP proxy: {error}")))?,
-            );
-        }
-        if let Some(pem) = identity_pem {
-            let identity = reqwest::Identity::from_pkcs8_pem(pem.0, pem.1)
-                .map_err(|error| HostError::Runtime(format!("TLS identity: {error}")))?;
-            builder = builder.identity(identity);
-        }
-        let client = builder
-            .build()
-            .map_err(|error| HostError::Runtime(format!("HTTP client: {error}")))?;
-        let method = reqwest::Method::from_bytes(req.method.as_bytes())
-            .map_err(|error| HostError::Invalid(format!("invalid method: {error}")))?;
-        let mut request = client.request(method, &req.url);
-        for (name, value) in &req.headers {
-            request = request.header(name, value);
-        }
-        if let Some(cookie) = cookie.filter(|cookie| !cookie.is_empty()) {
-            request = request.header("Cookie", cookie);
-        }
-        if let Some(body) = &req.body {
-            request = request.body(body.clone());
-        }
-        let started = Instant::now();
-        let response = request
-            .send()
-            .map_err(|error| HostError::Network(format!("request failed: {error}")))?;
-        let status = response.status().as_u16();
-        let final_url = response.url().to_string();
-        let headers: Vec<(String, String)> = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.to_string(),
-                    value.to_str().unwrap_or("").to_string(),
-                )
+    // The parsed URL is what gets requested: validating a string and then
+    // sending the string again lets the two drift apart.
+    let parsed = parse_url(scope, &req.url)?;
+    let hops = Arc::new(AtomicU32::new(0));
+    let redirect_hops = Arc::clone(&hops);
+    // The policy callback cannot return a typed error, so it records the reason
+    // here and the failure is turned into a `Denied` below.
+    let denial: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let redirect_denial = Arc::clone(&denial);
+    let scoped = scope.clone();
+    let mut builder = Client::builder()
+        .timeout(Duration::from_millis(req.timeout_ms))
+        .redirect(if req.follow {
+            // reqwest follows a 302 on its own and checks nothing, so the scope
+            // is enforced here, per hop: the first URL passing `parse_url` says
+            // nothing about where a redirect points.
+            Policy::custom(move |attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    return attempt.error("too many redirects");
+                }
+                // `Attempt::follow`/`error` take the attempt by value, so the
+                // host is copied out before the borrow ends.
+                let host = attempt.url().host_str().map(str::to_string);
+                match host {
+                    Some(host) if scoped.allows(&host) => {
+                        redirect_hops.fetch_add(1, Ordering::Relaxed);
+                        attempt.follow()
+                    }
+                    Some(host) => {
+                        if let Ok(mut slot) = redirect_denial.lock() {
+                            *slot = Some(format!(
+                                "redirect to {host} is outside the authorized scope; \
+                                 use --allow-host or --allow-any"
+                            ));
+                        }
+                        attempt.error("redirect blocked by scope")
+                    }
+                    None => attempt.error("redirect target has no host"),
+                }
             })
-            .collect();
-        let mut body_bytes = response
-            .bytes()
-            .map_err(|error| HostError::Network(format!("read body failed: {error}")))?
-            .to_vec();
-        let truncated = truncate_bytes(&mut body_bytes, req.max_bytes);
-        let body = String::from_utf8_lossy(&body_bytes).to_string();
-        Ok(RawResponse {
-            status,
-            headers,
-            body,
-            body_bytes,
-            final_url,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            redirects: 0,
-            truncated,
-        })
+        } else {
+            Policy::none()
+        });
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy.reqwest_url())
+                .map_err(|error| HostError::Runtime(format!("HTTP proxy: {error}")))?,
+        );
     }
+    if let Some(pem) = identity_pem {
+        let identity = reqwest::Identity::from_pkcs8_pem(pem.0, pem.1)
+            .map_err(|error| HostError::Runtime(format!("TLS identity: {error}")))?;
+        builder = builder.identity(identity);
+    }
+    let client = builder
+        .build()
+        .map_err(|error| HostError::Runtime(format!("HTTP client: {error}")))?;
+    let method = reqwest::Method::from_bytes(req.method.as_bytes())
+        .map_err(|error| HostError::Invalid(format!("invalid method: {error}")))?;
+    let mut request = client.request(method, parsed);
+    for (name, value) in &req.headers {
+        request = request.header(name, value);
+    }
+    if let Some(cookie) = cookie.filter(|cookie| !cookie.is_empty()) {
+        request = request.header("Cookie", cookie);
+    }
+    if let Some(body) = &req.body {
+        request = request.body(body.clone());
+    }
+    let started = Instant::now();
+    let response = request.send().map_err(|error| {
+        let denied = denial.lock().ok().and_then(|slot| slot.clone());
+        match denied {
+            Some(reason) => HostError::Denied(reason),
+            None => HostError::Network(format!("request failed: {error}")),
+        }
+    })?;
+    let status = response.status().as_u16();
+    let final_url = response.url().to_string();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_string()))
+        .collect();
+    let mut body_bytes = response
+        .bytes()
+        .map_err(|error| HostError::Network(format!("read body failed: {error}")))?
+        .to_vec();
+    let truncated = truncate_bytes(&mut body_bytes, req.max_bytes);
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
+    Ok(RawResponse {
+        status,
+        headers,
+        body,
+        body_bytes,
+        final_url,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        redirects: hops.load(Ordering::Relaxed),
+        truncated,
+    })
+}
 
 impl HostState {
     pub fn op_http(&mut self, value: &Value) -> Result<String, HostError> {
@@ -508,5 +549,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value["body"], "proxied");
+    }
+
+    /// A target that answers with a 302 must not hand a request to a host the
+    /// scope never authorized. `Scope::default()` allows loopback only, so a
+    /// redirect to `example.com` is the denial case.
+    #[test]
+    fn a_redirect_out_of_scope_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\nContent-Length: 0\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let error = run_request(
+            &Scope::default(),
+            None,
+            &json!({ "url": format!("http://127.0.0.1:{port}/") }),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("outside the authorized scope"),
+            "expected a scope denial, got: {error}"
+        );
     }
 }
