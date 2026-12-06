@@ -10,9 +10,10 @@ use ratatui::widgets::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::profiles::compact_tokens;
 use crate::settings::{Group, SettingKey};
 use crate::tools::ApprovalRequest;
-use crate::tui::app::App;
+use crate::tui::app::{App, PickItem, PickMode};
 
 const PROMPT_PREFIX: &str = "> ";
 
@@ -66,8 +67,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if let Some(pending) = &app.question {
         render_question(frame, pending, &app.theme);
     }
-    if let Some(picker) = &app.model_picker {
-        render_model_picker(frame, picker, &app.theme);
+    if app.model_picker.is_some() {
+        render_model_picker(frame, app);
     }
     if let Some(tree) = &app.tree {
         render_tree(frame, tree, &app.theme);
@@ -328,25 +329,6 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// Formats a token budget compactly: `800`, `128k`, `1.0M`.
-fn compact_tokens(tokens: usize) -> String {
-    if tokens >= 1_000_000 {
-        let millions = tokens as f64 / 1_000_000.0;
-        if (millions - millions.round()).abs() < 0.05 {
-            format!("{millions:.0}M")
-        } else {
-            format!("{millions:.1}M")
-        }
-    } else if tokens >= 1_000 {
-        let thousands = tokens as f64 / 1_000.0;
-        if (thousands - thousands.round()).abs() < 0.05 {
-            format!("{thousands:.0}k")
-        } else {
-            format!("{thousands:.1}k")
-        }
-    } else {
-        tokens.to_string()
-    }
-}
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, area);
@@ -571,55 +553,117 @@ fn render_tree(
 }
 
 /// A searchable model list; the highlighted row is the selection.
-fn render_model_picker(
-    frame: &mut Frame,
-    picker: &crate::tui::app::ModelPicker,
-    theme: &crate::tui::theme::Theme,
-) {
-    let area = centered_rect(frame.area(), 78, 22);
+fn render_model_picker(frame: &mut Frame, app: &App) {
+    let Some(picker) = &app.model_picker else {
+        return;
+    };
+    let area = centered_rect(frame.area(), 84, 22);
     frame.render_widget(Clear, area);
+    let title = match picker.mode {
+        PickMode::Profiles => " models · configured ",
+        PickMode::Presets => " models · presets ",
+    };
     let block = Block::bordered()
-        .title(" model ")
-        .border_style(Style::new().fg(theme.accent));
+        .title(title)
+        .border_style(Style::new().fg(app.theme.accent));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let models = picker.filtered();
     let visible = inner.height.saturating_sub(3) as usize;
-    let selected = picker.index.min(models.len().saturating_sub(1));
-    let start = selected.saturating_sub(visible.saturating_sub(1));
     let mut lines = Vec::new();
-    if models.is_empty() {
-        lines.push(Line::styled(
-            " no model matches the filter",
-            Style::new().fg(theme.dim),
-        ));
-    }
-    for (index, model) in models.iter().enumerate().skip(start).take(visible) {
-        let style = if index == selected {
-            Style::new().fg(Color::Black).bg(theme.accent)
-        } else {
-            Style::new().fg(theme.text)
-        };
-        let reasoning = if model.reasoning { "  reasoning" } else { "" };
-        lines.push(Line::styled(
-            format!(
-                " {:<34} {:<10} ctx {}{reasoning}",
-                model.id,
-                model.provider,
-                compact_tokens(model.context_window as usize)
-            ),
-            style,
-        ));
+    let count;
+    match picker.mode {
+        PickMode::Profiles => {
+            let items = picker.items(&app.settings);
+            count = items.len();
+            let selected = picker.index.min(count.saturating_sub(1));
+            let start = selected.saturating_sub(visible.saturating_sub(1));
+            for (index, item) in items.iter().enumerate().skip(start).take(visible) {
+                let style = if index == selected {
+                    Style::new().fg(Color::Black).bg(app.theme.accent)
+                } else if matches!(item, PickItem::Profile(_)) {
+                    Style::new().fg(app.theme.text)
+                } else {
+                    Style::new().fg(app.theme.dim)
+                };
+                let detail = match item {
+                    PickItem::Profile(name) => app
+                        .settings
+                        .model_profiles
+                        .iter()
+                        .find(|profile| profile.name.eq_ignore_ascii_case(name))
+                        .map(|profile| {
+                            let active = app
+                                .settings
+                                .model_profile
+                                .as_deref()
+                                .is_some_and(|current| current.eq_ignore_ascii_case(&profile.name));
+                            format!("{}{}", profile.summary(), if active { "  ← active" } else { "" })
+                        })
+                        .unwrap_or_default(),
+                    PickItem::NewFromPreset => {
+                        "pick a known model, then paste its key".to_string()
+                    }
+                    PickItem::NewCustom => {
+                        "save the model in the panel under a new name".to_string()
+                    }
+                };
+                lines.push(Line::styled(
+                    format!(" {:<22} {}", item.label(), detail),
+                    style,
+                ));
+            }
+        }
+        PickMode::Presets => {
+            let models = picker.models();
+            count = models.len();
+            let selected = picker.index.min(count.saturating_sub(1));
+            let start = selected.saturating_sub(visible.saturating_sub(1));
+            if models.is_empty() {
+                lines.push(Line::styled(
+                    " no model matches the filter",
+                    Style::new().fg(app.theme.dim),
+                ));
+            }
+            for (index, model) in models.iter().enumerate().skip(start).take(visible) {
+                let style = if index == selected {
+                    Style::new().fg(Color::Black).bg(app.theme.accent)
+                } else {
+                    Style::new().fg(app.theme.text)
+                };
+                let reasoning = if model.reasoning { "  reasoning" } else { "" };
+                lines.push(Line::styled(
+                    format!(
+                        " {:<34} {:<10} ctx {}{reasoning}",
+                        model.id,
+                        model.provider,
+                        crate::profiles::compact_tokens(model.context_window as usize)
+                    ),
+                    style,
+                ));
+            }
+        }
     }
     lines.push(Line::default());
     lines.push(Line::styled(
-        format!(" filter: {}  ({} shown)", picker.filter, models.len()),
-        Style::new().fg(theme.accent),
+        format!(" filter: {}  ({} shown)", picker.filter, count),
+        Style::new().fg(app.theme.accent),
     ));
+    let escape = if picker.mode == PickMode::Presets && app.settings.model_profiles.is_empty() {
+        "Esc close"
+    } else {
+        "Esc back/close"
+    };
     lines.push(Line::styled(
-        " type to filter    Up/Down move    Enter select    Esc close",
-        Style::new().fg(theme.dim),
+        match picker.mode {
+            PickMode::Profiles => format!(
+                " type to filter   Up/Down move   Enter select   Delete remove   {escape}"
+            ),
+            PickMode::Presets => format!(
+                " type to filter   Up/Down move   Enter add   {escape}"
+            ),
+        },
+        Style::new().fg(app.theme.dim),
     ));
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -703,9 +747,14 @@ fn render_settings(frame: &mut Frame, app: &App) {
         let label = format!(" {:<16} ", format!("{}:", key.label()));
         if value.is_empty() && !selected {
             // Show what the field expects instead of a blank row.
+            let hint = if *key == SettingKey::ModelProfile {
+                crate::settings::profile_hint(&app.settings)
+            } else {
+                key.kind().hint()
+            };
             lines.push(Line::from(vec![
                 Span::styled(label, Style::new().fg(app.theme.dim)),
-                Span::styled(key.kind().hint(), Style::new().fg(app.theme.dim)),
+                Span::styled(hint, Style::new().fg(app.theme.dim)),
             ]));
         } else {
             lines.push(Line::styled(format!("{label}{value}"), style));

@@ -12,13 +12,14 @@ use serde::{Deserialize, Serialize};
 use crate::ai::types::Model;
 use crate::compaction::CompactionSettings;
 use crate::memory::MemorySettings;
+use crate::profiles::{DEFAULT_PROFILE_NAME, ModelProfile};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
 pub const DEFAULT_MAX_TURNS: usize = 0;
 
 mod spec;
-pub use spec::{Group, Kind, SettingKey};
+pub use spec::{Group, Kind, SettingKey, profile_hint};
 
 /// Splits a comma- or semicolon-separated list, trimming blanks.
 pub(crate) fn split_list(text: &str) -> Vec<String> {
@@ -46,6 +47,13 @@ pub struct Settings {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    /// 已配置模型：每个条目自带模型名、端点、Key 与上下文窗口。
+    /// 面板与 `/models` 只从这些条目里选，见 [`crate::profiles`]。
+    pub model_profiles: Vec<ModelProfile>,
+    /// 当前选中的已配置模型名；`None` 表示直接用下面的扁平字段（自定义）。
+    pub model_profile: Option<String>,
+    /// 扁平字段到条目的迁移只做一次：显式把条目删空后不再凭空重建。
+    pub profiles_initialized: bool,
     /// Working directory used when `-C/--cwd` is not given. `None` keeps the
     /// directory wind-pi was started in.
     pub workdir: Option<String>,
@@ -134,6 +142,9 @@ impl Default for Settings {
             model: DEFAULT_MODEL.to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
             api_key: String::new(),
+            model_profiles: Vec::new(),
+            model_profile: None,
+            profiles_initialized: false,
             workdir: None,
             max_tokens: None,
             temperature: None,
@@ -198,7 +209,10 @@ impl Settings {
                 .with_context(|| format!("could not parse {}", project.display()))?;
             merge_json(&mut base, &overlay);
         }
-        serde_json::from_value(base).context("could not merge settings")
+        let mut settings: Settings =
+            serde_json::from_value(base).context("could not merge settings")?;
+        settings.normalize_profiles();
+        Ok(settings)
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -207,8 +221,10 @@ impl Settings {
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("could not read {}", path.display()))?;
-        serde_json::from_str(&text)
-            .with_context(|| format!("could not parse {}", path.display()))
+        let mut settings: Settings = serde_json::from_str(&text)
+            .with_context(|| format!("could not parse {}", path.display()))?;
+        settings.normalize_profiles();
+        Ok(settings)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -373,6 +389,146 @@ impl Settings {
             && crate::models::ModelCatalog::global()
                 .context_window(&self.model)
                 .is_none()
+    }
+
+    // --- 已配置模型（model profiles） ---
+
+    /// 当前选中的已配置模型。
+    pub fn active_profile(&self) -> Option<&ModelProfile> {
+        let name = self.model_profile.as_deref()?;
+        self.model_profiles
+            .iter()
+            .find(|profile| profile.name.eq_ignore_ascii_case(name))
+    }
+
+    /// 把选中的条目铺到扁平字段上。改完 profile 之后必须调用一次。
+    pub fn apply_active_profile(&mut self) {
+        if let Some(profile) = self.active_profile().cloned() {
+            profile.apply_to(self);
+        }
+    }
+
+    /// 把扁平字段回写给选中的条目（面板保存、`config set` 之后调用）。
+    pub fn sync_active_profile(&mut self) {
+        let Some(name) = self.model_profile.clone() else {
+            return;
+        };
+        // 先取一份条目再写回：读扁平字段和改条目都会借用 self。
+        let mut captured = self
+            .model_profiles
+            .iter()
+            .find(|profile| profile.name.eq_ignore_ascii_case(&name))
+            .cloned();
+        let Some(profile) = captured.as_mut() else {
+            return;
+        };
+        profile.capture_from(self);
+        if let Some(index) = self
+            .model_profiles
+            .iter()
+            .position(|existing| existing.name.eq_ignore_ascii_case(&name))
+        {
+            self.model_profiles[index] = profile.clone();
+        }
+    }
+
+    /// 选中一条已配置模型并铺到扁平字段上；未知名字返回 `false`。
+    pub fn select_profile(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        let Some(profile) = self
+            .model_profiles
+            .iter()
+            .find(|profile| profile.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return false;
+        };
+        profile.apply_to(self);
+        true
+    }
+
+    /// 新增或覆盖一条（按名字，忽略大小写），返回实际使用的名字。
+    pub fn upsert_profile(&mut self, mut profile: ModelProfile, activate: bool) -> String {
+        self.profiles_initialized = true;
+        let name = match self
+            .model_profiles
+            .iter()
+            .position(|existing| existing.name.eq_ignore_ascii_case(&profile.name))
+        {
+            Some(index) => {
+                let name = self.model_profiles[index].name.clone();
+                profile.name = name.clone();
+                self.model_profiles[index] = profile;
+                name
+            }
+            None => {
+                let name = profile.name.clone();
+                self.model_profiles.push(profile);
+                name
+            }
+        };
+        if activate {
+            self.model_profile = Some(name.clone());
+            self.apply_active_profile();
+        }
+        name
+    }
+
+    /// 删掉一条；删的正好是选中的那条时退回自定义（扁平字段原样保留）。
+    pub fn remove_profile(&mut self, name: &str) -> bool {
+        let Some(index) = self
+            .model_profiles
+            .iter()
+            .position(|profile| profile.name.eq_ignore_ascii_case(name.trim()))
+        else {
+            return false;
+        };
+        let removed = self.model_profiles.remove(index);
+        self.profiles_initialized = true;
+        if self
+            .model_profile
+            .as_deref()
+            .is_some_and(|active| active.eq_ignore_ascii_case(&removed.name))
+        {
+            self.model_profile = None;
+        }
+        true
+    }
+
+    pub fn profile_names(&self) -> Vec<String> {
+        self.model_profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect()
+    }
+
+    /// 老配置迁移：只有扁平字段、没有条目时，把它们折叠成一条 `default`。
+    ///
+    /// 只迁移一次（`profiles_initialized`），也只迁移"确实配过 Key"的配置：全新
+    /// 安装（Key 为空）保持自定义状态，面板的 `Profile` 一行空着即可；显式把
+    /// 条目删空之后不会再凭空造一条。选中的名字指向不存在的条目时退回自定义，
+    /// 免得下次启动套用一条已经不存在的端点。
+    pub fn normalize_profiles(&mut self) {
+        if !self.profiles_initialized {
+            self.profiles_initialized = true;
+            if self.model_profiles.is_empty() && !self.api_key.trim().is_empty() {
+                let profile = ModelProfile::from_settings(DEFAULT_PROFILE_NAME, self);
+                self.model_profiles.push(profile);
+                self.model_profile = Some(DEFAULT_PROFILE_NAME.to_string());
+                return;
+            }
+        }
+        if self.model_profiles.is_empty() {
+            self.model_profile = None;
+            return;
+        }
+        if self
+            .model_profile
+            .as_deref()
+            .is_some_and(|name| !self.profile_names().iter().any(|known| known.eq_ignore_ascii_case(name)))
+        {
+            self.model_profile = None;
+        }
     }
 }
 
@@ -546,11 +702,50 @@ impl SettingsDraft {
 
     /// Validates every field and rebuilds the settings, keeping the values the
     /// panel does not show.
+    ///
+    /// `Profile` decides what the model rows mean: switching to another
+    /// configured model replaces them with that entry's values (so the text
+    /// still sitting there, which belongs to the old entry, is not written
+    /// back), and a brand-new name creates one entry out of whatever the rows
+    /// currently hold.
     pub fn to_settings(&self) -> Result<Settings> {
         let mut settings = self.base.clone();
+        let target = self
+            .values
+            .get(SettingKey::ModelProfile.index())
+            .map_or("", String::as_str)
+            .trim()
+            .to_string();
+        let base_name = self.base.model_profile.clone().unwrap_or_default();
+        let switching = target != base_name
+            && !target.is_empty()
+            && self
+                .base
+                .model_profiles
+                .iter()
+                .any(|profile| profile.name.eq_ignore_ascii_case(&target));
         for (index, key) in SettingKey::ALL.iter().enumerate() {
+            if *key == SettingKey::ModelProfile {
+                continue;
+            }
+            if switching && key.binds_model() {
+                continue;
+            }
             let raw = self.values.get(index).map_or("", String::as_str);
             key.set(&mut settings, raw)?;
+        }
+        if switching {
+            settings.select_profile(&target);
+        } else if target != base_name {
+            if target.is_empty() {
+                // 退回自定义：扁平字段就是当前值。
+                settings.model_profile = None;
+            } else {
+                let profile = ModelProfile::from_settings(&target, &settings);
+                settings.upsert_profile(profile, true);
+            }
+        } else if !target.is_empty() {
+            settings.sync_active_profile();
         }
         Ok(settings)
     }
@@ -622,7 +817,7 @@ mod tests {
     fn saves_and_loads_a_config_file() {
         let dir = crate::test_support::temp_dir("settings");
         let path = dir.join("config.json");
-        let settings = Settings {
+        let mut settings = Settings {
             model: "deepseek-chat".to_string(),
             base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: "sk-test".to_string(),
@@ -644,9 +839,176 @@ mod tests {
             )])),
             ..Settings::default()
         };
+        // 写入前等价于加载后：迁移会把扁平字段折成一条 `default`。
+        settings.normalize_profiles();
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), settings);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_flat_config_migrates_into_one_profile() {
+        let dir = crate::test_support::temp_dir("settings-migrate");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"model":"qwen-plus","base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","api_key":"sk-qwen","provider":"dashscope"}"#,
+        )
+        .unwrap();
+        let settings = Settings::load_from(&path).unwrap();
+        assert_eq!(settings.model_profile.as_deref(), Some("default"));
+        let profile = settings.active_profile().expect("migrated");
+        assert_eq!(profile.model, "qwen-plus");
+        assert_eq!(profile.api_key.as_deref(), Some("sk-qwen"));
+        assert_eq!(profile.preset.as_deref(), Some("dashscope"));
+        // 扁平字段仍然是生效值，迁移不改写它。
+        assert_eq!(settings.model, "qwen-plus");
+        assert_eq!(settings.context_budget(), 131_072);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_config_keeps_the_custom_slot() {
+        // 没配 Key 的全新安装不该凭空多出一条 profile。
+        let dir = crate::test_support::temp_dir("settings-fresh");
+        let path = dir.join("config.json");
+        Settings::default().save_to(&path).unwrap();
+        let settings = Settings::load_from(&path).unwrap();
+        assert!(settings.model_profiles.is_empty());
+        assert!(settings.model_profile.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_select_apply_and_sync() {
+        let mut settings = Settings::default();
+        let mut local = crate::profiles::ModelProfile::new("local", "qwen2.5-14b");
+        local.base_url = Some("http://127.0.0.1:11434/v1".to_string());
+        local.api_key = Some("ollama".to_string());
+        local.context_tokens = Some(32_768);
+        settings.upsert_profile(local, true);
+        assert_eq!(settings.model, "qwen2.5-14b");
+        assert_eq!(settings.base_url, "http://127.0.0.1:11434/v1");
+
+        // 面板改了字段：sync 写回选中的那条。
+        settings.context_tokens = Some(16_384);
+        settings.sync_active_profile();
+        assert_eq!(
+            settings.active_profile().unwrap().context_tokens,
+            Some(16_384)
+        );
+
+        // 切到第二条：端点、Key、窗口整套跟着换。
+        let cloud = crate::profiles::ModelProfile::from_settings("deepseek", &Settings {
+            model: "deepseek-chat".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: "sk-deepseek".to_string(),
+            ..Settings::default()
+        });
+        settings.upsert_profile(cloud, false);
+        assert!(settings.select_profile("deepseek"));
+        assert_eq!(settings.base_url, "https://api.deepseek.com/v1");
+        assert_eq!(settings.api_key, "sk-deepseek");
+        assert!(!settings.select_profile("nope"));
+
+        // 删掉当前这条就退回自定义，扁平字段不动。
+        assert!(settings.remove_profile("deepseek"));
+        assert!(settings.model_profile.is_none());
+        assert_eq!(settings.model, "deepseek-chat");
+    }
+
+    #[test]
+    fn draft_writes_the_rows_back_into_the_selected_profile() {
+        let mut settings = Settings {
+            model: "deepseek-chat".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: "sk-old".to_string(),
+            ..Settings::default()
+        };
+        let profile = crate::profiles::ModelProfile::from_settings("deepseek", &settings);
+        settings.upsert_profile(profile, true);
+
+        let mut draft = SettingsDraft::from(&settings);
+        *draft.field_mut(SettingKey::ApiKey.index()) = "sk-new".into();
+        *draft.field_mut(SettingKey::ContextTokens.index()) = "65536".into();
+        let saved = draft.to_settings().unwrap();
+        let profile = saved.active_profile().expect("still selected");
+        assert_eq!(profile.api_key.as_deref(), Some("sk-new"));
+        assert_eq!(profile.context_tokens, Some(65_536));
+        assert_eq!(saved.context_budget(), 65_536);
+    }
+
+    #[test]
+    fn draft_switching_profiles_ignores_the_stale_rows() {
+        let mut settings = Settings {
+            model: "deepseek-chat".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: "sk-deepseek".to_string(),
+            ..Settings::default()
+        };
+        let cloud = crate::profiles::ModelProfile::from_settings("deepseek", &settings);
+        settings.upsert_profile(cloud, true);
+        let mut local = crate::profiles::ModelProfile::new("local", "qwen2.5-14b");
+        local.base_url = Some("http://127.0.0.1:11434/v1".to_string());
+        local.api_key = Some("ollama".to_string());
+        settings.upsert_profile(local, false);
+
+        let mut draft = SettingsDraft::from(&settings);
+        // 模型那几行还是上一条的值；面板里同时把 Profile 改成 local。
+        *draft.field_mut(SettingKey::Model.index()) = "stale-model".into();
+        *draft.field_mut(SettingKey::ModelProfile.index()) = "local".into();
+        let saved = draft.to_settings().unwrap();
+        assert_eq!(saved.model_profile.as_deref(), Some("local"));
+        assert_eq!(saved.model, "qwen2.5-14b");
+        assert_eq!(saved.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(saved.api_key, "ollama");
+    }
+
+    #[test]
+    fn draft_creates_a_profile_from_a_new_name() {
+        let settings = Settings {
+            model: "qwen2.5-coder-7b".to_string(),
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            api_key: "local".to_string(),
+            ..Settings::default()
+        };
+        let mut draft = SettingsDraft::from(&settings);
+        *draft.field_mut(SettingKey::ModelProfile.index()) = "vllm".into();
+        *draft.field_mut(SettingKey::ContextTokens.index()) = "32768".into();
+        let saved = draft.to_settings().unwrap();
+        let profile = saved.active_profile().expect("created");
+        assert_eq!(profile.name, "vllm");
+        assert_eq!(profile.model, "qwen2.5-coder-7b");
+        assert_eq!(profile.endpoint(), Some("http://127.0.0.1:8000/v1"));
+        assert_eq!(profile.context_tokens, Some(32_768));
+        // 清空 Profile 就退回自定义，条目留在列表里。
+        let mut draft = SettingsDraft::from(&saved);
+        *draft.field_mut(SettingKey::ModelProfile.index()) = String::new();
+        let custom = draft.to_settings().unwrap();
+        assert!(custom.model_profile.is_none());
+        assert_eq!(custom.model_profiles.len(), 1);
+        assert_eq!(custom.model, "qwen2.5-coder-7b");
+    }
+
+    #[test]
+    fn the_profile_key_selects_and_creates() {
+        let mut settings = Settings {
+            model: "deepseek-chat".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: "sk-deepseek".to_string(),
+            ..Settings::default()
+        };
+        let cloud = crate::profiles::ModelProfile::from_settings("deepseek", &settings);
+        settings.upsert_profile(cloud, true);
+        SettingKey::ModelProfile.set(&mut settings, "local").unwrap();
+        assert_eq!(settings.model_profile.as_deref(), Some("local"));
+        assert_eq!(settings.model_profiles.len(), 2);
+        assert_eq!(settings.model, "deepseek-chat");
+        SettingKey::ModelProfile.set(&mut settings, "deepseek").unwrap();
+        assert_eq!(settings.model_profile.as_deref(), Some("deepseek"));
+        assert!(SettingKey::ModelProfile.set(&mut settings, "two words").is_err());
+        SettingKey::ModelProfile.set(&mut settings, "").unwrap();
+        assert!(settings.model_profile.is_none());
     }
 
     #[test]

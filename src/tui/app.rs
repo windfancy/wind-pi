@@ -46,9 +46,11 @@ Commands:
   /fork    fork from the latest user message
   /scoped-models [patterns]  limit Ctrl+P model cycling
   /settings open the settings panel (same as /config)
-  /config  edit model, base URL, API key, and work dir (/settings is an alias)
-  /model   open the searchable model picker (/model <id> switches directly)
+  /config  choose a configured model, its key, and the work dir (/settings is an alias)
+  /model   open the model picker (/model <name|id> switches directly)
   /models  same picker, optionally prefiltered (/models <text>)
+           Enter on a configured model applies its endpoint, key, and window;
+           the last two rows add one from a preset or from the current values
   /thinking set the thinking level (/thinking <level>)
   /theme   set the theme (/theme <dark|light|none>)
   /compact summarize older context
@@ -146,16 +148,88 @@ impl TreeState {
     }
 }
 
+/// 模型选择器的两种列表。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PickMode {
+    /// `/models`：已配置模型，加上"从预设新建"与"自定义新建"两行动作。
+    #[default]
+    Profiles,
+    /// "从预设新建"之后：内置模型目录。
+    Presets,
+}
+
+/// 已配置模型列表里的一行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickItem {
+    /// 选中这条已配置模型（模型、端点、Key、上下文整套生效）。
+    Profile(String),
+    /// 打开厂商预设列表，从内置模型里挑一条建配置。
+    NewFromPreset,
+    /// 打开设置面板，用一个新名字把当前这套值存成一条。
+    NewCustom,
+}
+
+impl PickItem {
+    pub fn label(&self) -> String {
+        match self {
+            PickItem::Profile(name) => name.clone(),
+            PickItem::NewFromPreset => "+ 从预设新建…".to_string(),
+            PickItem::NewCustom => "+ 自定义新建…".to_string(),
+        }
+    }
+}
+
 /// A searchable list of models; `filter` narrows it and `index` selects.
 #[derive(Debug, Default)]
 pub struct ModelPicker {
+    pub mode: PickMode,
     pub filter: String,
     pub index: usize,
 }
 
 impl ModelPicker {
-    /// Models whose id or provider contains the filter, case-insensitively.
-    pub fn filtered(&self) -> Vec<&'static crate::models::ModelInfo> {
+    /// Opens on the configured models; a fresh install has none, so it starts
+    /// on the preset list instead of an empty menu.
+    pub fn open(settings: &Settings, filter: &str) -> Self {
+        let mode = if settings.model_profiles.is_empty() {
+            PickMode::Presets
+        } else {
+            PickMode::Profiles
+        };
+        Self {
+            mode,
+            filter: filter.trim().to_string(),
+            index: 0,
+        }
+    }
+
+    /// 已配置模型（名字/模型名/端点/厂商命中过滤器），其后是两个动作行。
+    pub fn items(&self, settings: &Settings) -> Vec<PickItem> {
+        let needle = self.filter.to_ascii_lowercase();
+        let mut items: Vec<PickItem> = settings
+            .model_profiles
+            .iter()
+            .filter(|profile| {
+                needle.is_empty()
+                    || profile.name.to_ascii_lowercase().contains(&needle)
+                    || profile.model.to_ascii_lowercase().contains(&needle)
+                    || profile
+                        .endpoint()
+                        .is_some_and(|url| url.to_ascii_lowercase().contains(&needle))
+                    || profile
+                        .preset
+                        .as_deref()
+                        .is_some_and(|preset| preset.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|profile| PickItem::Profile(profile.name.clone()))
+            .collect();
+        items.push(PickItem::NewFromPreset);
+        items.push(PickItem::NewCustom);
+        items
+    }
+
+    /// 预设列表：内置模型目录，按 id/provider 过滤。
+    pub fn models(&self) -> Vec<&'static crate::models::ModelInfo> {
         let needle = self.filter.to_ascii_lowercase();
         crate::models::ModelCatalog::global()
             .models()
@@ -168,9 +242,22 @@ impl ModelPicker {
             .collect()
     }
 
-    /// The highlighted model.
-    pub fn current(&self) -> Option<&'static crate::models::ModelInfo> {
-        self.filtered().get(self.index).copied()
+    /// 当前列表长度，用于夹住光标。
+    pub fn len(&self, settings: &Settings) -> usize {
+        match self.mode {
+            PickMode::Profiles => self.items(settings).len(),
+            PickMode::Presets => self.models().len(),
+        }
+    }
+
+    /// 已配置模型列表里高亮的那一行。
+    pub fn current_item(&self, settings: &Settings) -> Option<PickItem> {
+        self.items(settings).get(self.index).cloned()
+    }
+
+    /// 预设列表里高亮的那个模型。
+    pub fn current_model(&self) -> Option<&'static crate::models::ModelInfo> {
+        self.models().get(self.index).copied()
     }
 }
 
@@ -748,7 +835,7 @@ impl App {
                 return Action::None;
             }
             "/model" => {
-                self.model_picker = Some(ModelPicker::default());
+                self.model_picker = Some(ModelPicker::open(&self.settings, ""));
                 self.mark_dirty();
                 return Action::None;
             }
@@ -790,7 +877,7 @@ impl App {
             "/clone" => return Action::Clone,
             "/export" => return Action::Export(None),
             "/models" => {
-                self.model_picker = Some(ModelPicker::default());
+                self.model_picker = Some(ModelPicker::open(&self.settings, ""));
                 self.mark_dirty();
                 return Action::None;
             }
@@ -940,10 +1027,7 @@ impl App {
             _ => {}
         }
         if let Some(filter) = text.strip_prefix("/models ") {
-            self.model_picker = Some(ModelPicker {
-                filter: filter.trim().to_string(),
-                index: 0,
-            });
+            self.model_picker = Some(ModelPicker::open(&self.settings, filter));
             self.mark_dirty();
             return Action::None;
         }
@@ -1589,12 +1673,124 @@ impl App {
         self.settings_error = None;
     }
 
+    /// 切到一条已配置模型：模型、端点、Key、上下文整套生效并持久化。
+    ///
+    /// 这条没有 Key 时只提醒，不抢屏幕：循环键（Ctrl+P）也会走这里。
+    fn switch_profile(&mut self, name: &str) {
+        self.settings_draft = SettingsDraft::from(&self.settings);
+        *self
+            .settings_draft
+            .field_mut(SettingKey::ModelProfile.index()) = name.to_string();
+        self.save_settings();
+        if self.settings_error.is_some() {
+            self.settings_open = true;
+            self.settings_group = 0;
+            self.settings_field = SettingKey::ModelProfile.index();
+            return;
+        }
+        match self.settings.active_profile().cloned() {
+            Some(profile) if profile.has_key() => self.push_notice(format!(
+                "model: {} · {}",
+                profile.name,
+                profile.summary()
+            )),
+            Some(profile) => {
+                let env = profile
+                    .preset
+                    .as_deref()
+                    .and_then(crate::providers::find)
+                    .map(|preset| format!(" or export {}", preset.api_key_env))
+                    .unwrap_or_default();
+                self.push_notice(format!(
+                    "model: {} · {} — no API key yet; /settings row API Key{env}",
+                    profile.name,
+                    profile.model
+                ));
+            }
+            None => self.push_notice(format!("profile: {name}")),
+        }
+    }
+
+    /// "从预设新建"：用目录里的一条模型建一条已配置模型并选中。
+    ///
+    /// `configure` 为真时直接把面板停在 API Key 一行（用户刚在列表里挑了这条，
+    /// 下一步就是填 Key）；为假时只留一条提示，免得 Ctrl+P 循环时抢屏幕。
+    fn add_profile_from_preset(&mut self, model: &crate::models::ModelInfo, configure: bool) {
+        let profile = crate::profiles::ModelProfile::from_catalog(
+            model,
+            &self.settings.model_profiles,
+        );
+        let name = profile.name.clone();
+        let mut settings = self.settings.clone();
+        settings.upsert_profile(profile, true);
+        self.settings_draft = SettingsDraft::from(&settings);
+        self.save_settings();
+        if self.settings_error.is_some() {
+            return;
+        }
+        if !configure {
+            self.push_notice(format!("model: {name} — /settings to paste its API key"));
+            return;
+        }
+        self.open_settings();
+        self.settings_group = 0;
+        self.settings_field = SettingKey::ApiKey.index();
+        self.settings_error = Some(format!(
+            "{name}: paste the API key, Enter saves (blank keeps it unset)"
+        ));
+    }
+
+    /// "自定义新建"：打开面板，把名字打在 `Profile` 一行就能保存当前这套值。
+    fn start_custom_profile(&mut self) {
+        self.open_settings();
+        self.settings_group = 0;
+        self.settings_field = SettingKey::ModelProfile.index();
+        self.settings_error = Some(
+            "type a name to save this model, then edit Base URL / API Key / Context tokens"
+                .to_string(),
+        );
+    }
+
     /// Switches models and persists the change, keeping the panel open on error.
+    ///
+    /// `/model <text>` reaches here: a configured name or a model id that a
+    /// profile already carries selects that profile; a known catalog model
+    /// becomes a new profile (so the endpoint and key have somewhere to go);
+    /// anything else edits the custom (unnamed) slot as before.
     fn switch_model(&mut self, model: &str) {
+        self.switch_model_ext(model, true)
+    }
+
+    /// `configure` decides whether a newly created profile opens the panel.
+    fn switch_model_ext(&mut self, model: &str, configure: bool) {
         if model.is_empty() {
             self.open_settings();
             self.settings_group = 0;
-            self.settings_field = SettingKey::Model.index();
+            self.settings_field = SettingKey::ModelProfile.index();
+            return;
+        }
+        if self
+            .settings
+            .model_profiles
+            .iter()
+            .any(|profile| profile.name.eq_ignore_ascii_case(model))
+        {
+            self.switch_profile(model);
+            return;
+        }
+        if let Some(profile) = self
+            .settings
+            .model_profiles
+            .iter()
+            .find(|profile| profile.model.eq_ignore_ascii_case(model))
+        {
+            let name = profile.name.clone();
+            self.switch_profile(&name);
+            return;
+        }
+        if let Some(info) = crate::models::ModelCatalog::global().find(model) {
+            let info = info.clone();
+            self.add_profile_from_preset(&info, configure);
             return;
         }
         self.settings_draft = SettingsDraft::from(&self.settings);
@@ -1687,11 +1883,17 @@ impl App {
         match command {
             "/thinking" => THINKING_LEVELS.iter().map(|level| level.to_string()).collect(),
             "/theme" => Theme::names().iter().map(|name| name.to_string()).collect(),
-            "/model" => crate::models::ModelCatalog::global()
-                .models()
-                .iter()
-                .map(|model| model.id.clone())
-                .collect(),
+            "/model" => {
+                // 已配置模型优先：`/model <name>` 才是日常要打的那个。
+                let mut candidates = self.settings.profile_names();
+                candidates.extend(
+                    crate::models::ModelCatalog::global()
+                        .models()
+                        .iter()
+                        .map(|model| model.id.clone()),
+                );
+                candidates
+            }
             _ => Vec::new(),
         }
     }
@@ -1758,8 +1960,29 @@ impl App {
         self.push_notice(format!("theme: {name}"));
     }
 
-    /// Cycles through the known model catalog and persists the choice.
+    /// Cycles through the configured models, falling back to the catalog when
+    /// nothing is configured yet, and persists the choice.
     fn cycle_model(&mut self, forward: bool) {
+        let names = self.settings.profile_names();
+        if !names.is_empty() {
+            let current = names
+                .iter()
+                .position(|name| {
+                    self.settings
+                        .model_profile
+                        .as_deref()
+                        .is_some_and(|active| active.eq_ignore_ascii_case(name))
+                });
+            let index = match (current, forward) {
+                (Some(index), true) => (index + 1) % names.len(),
+                (Some(index), false) => (index + names.len() - 1) % names.len(),
+                (None, true) => 0,
+                (None, false) => names.len() - 1,
+            };
+            let name = names[index].clone();
+            self.switch_profile(&name);
+            return;
+        }
         let models: Vec<String> = crate::models::ModelCatalog::global()
             .models()
             .iter()
@@ -1779,7 +2002,7 @@ impl App {
             (None, false) => models.len() - 1,
         };
         let model = models[index].clone();
-        self.switch_model(&model);
+        self.switch_model_ext(&model, false);
         self.push_notice(format!("model: {model}"));
     }
 
@@ -1972,43 +2195,115 @@ impl App {
     }
 
     /// Keys while the model picker is open: type to filter, arrows to move,
-    /// Enter to switch, Esc to close.
+    /// Enter to pick, Esc to close (Esc also steps back from the preset list).
     fn handle_model_picker_key(&mut self, key: KeyEvent) -> Action {
-        let mut chosen = None;
-        let mut close = false;
-        if let Some(picker) = self.model_picker.as_mut() {
+        enum Outcome {
+            Keep,
+            Close,
+            Item(PickItem),
+            Preset(&'static crate::models::ModelInfo),
+            Delete(String),
+        }
+        let outcome = {
+            let settings = &self.settings;
+            let Some(picker) = self.model_picker.as_mut() else {
+                return Action::None;
+            };
             match key.code {
-                KeyCode::Esc => close = true,
-                KeyCode::Up => picker.index = picker.index.saturating_sub(1),
-                KeyCode::Down => {
-                    let last = picker.filtered().len().saturating_sub(1);
-                    picker.index = (picker.index + 1).min(last);
+                KeyCode::Esc => {
+                    if picker.mode == PickMode::Presets && !settings.model_profiles.is_empty() {
+                        picker.mode = PickMode::Profiles;
+                        picker.filter.clear();
+                        picker.index = 0;
+                        Outcome::Keep
+                    } else {
+                        Outcome::Close
+                    }
                 }
-                KeyCode::PageUp => picker.index = picker.index.saturating_sub(10),
+                KeyCode::Up => {
+                    picker.index = picker.index.saturating_sub(1);
+                    Outcome::Keep
+                }
+                KeyCode::Down => {
+                    let last = picker.len(settings).saturating_sub(1);
+                    picker.index = (picker.index + 1).min(last);
+                    Outcome::Keep
+                }
+                KeyCode::PageUp => {
+                    picker.index = picker.index.saturating_sub(10);
+                    Outcome::Keep
+                }
                 KeyCode::PageDown => {
-                    let last = picker.filtered().len().saturating_sub(1);
+                    let last = picker.len(settings).saturating_sub(1);
                     picker.index = (picker.index + 10).min(last);
+                    Outcome::Keep
                 }
                 KeyCode::Backspace => {
                     picker.filter.pop();
                     picker.index = 0;
+                    Outcome::Keep
                 }
                 KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     picker.filter.push(character);
                     picker.index = 0;
+                    Outcome::Keep
                 }
-                KeyCode::Enter => {
-                    chosen = picker.current().map(|model| model.id.clone());
-                    close = true;
+                //  而不是 Ctrl+D：后者是全局的退出键。
+                KeyCode::Delete if picker.mode == PickMode::Profiles => {
+                    match picker.current_item(settings) {
+                        Some(PickItem::Profile(name)) => Outcome::Delete(name),
+                        _ => Outcome::Keep,
+                    }
                 }
-                _ => {}
+                KeyCode::Enter => match picker.mode {
+                    PickMode::Profiles => picker
+                        .current_item(settings)
+                        .map_or(Outcome::Close, Outcome::Item),
+                    PickMode::Presets => picker
+                        .current_model()
+                        .map_or(Outcome::Close, Outcome::Preset),
+                },
+                _ => Outcome::Keep,
             }
-        }
-        if close || chosen.is_some() {
-            self.model_picker = None;
-        }
-        if let Some(model) = chosen {
-            self.switch_model(&model);
+        };
+        match outcome {
+            Outcome::Keep => {}
+            Outcome::Close => self.model_picker = None,
+            Outcome::Item(PickItem::Profile(name)) => {
+                self.model_picker = None;
+                self.switch_profile(&name);
+            }
+            Outcome::Item(PickItem::NewFromPreset) => {
+                if let Some(picker) = self.model_picker.as_mut() {
+                    picker.mode = PickMode::Presets;
+                    picker.filter.clear();
+                    picker.index = 0;
+                }
+            }
+            Outcome::Item(PickItem::NewCustom) => {
+                self.model_picker = None;
+                self.start_custom_profile();
+            }
+            Outcome::Preset(model) => {
+                self.model_picker = None;
+                self.add_profile_from_preset(model, true);
+            }
+            Outcome::Delete(name) => {
+                let mut settings = self.settings.clone();
+                if settings.remove_profile(&name) {
+                    self.settings_draft = SettingsDraft::from(&settings);
+                    self.save_settings();
+                    self.push_notice(format!("removed model {name}"));
+                }
+                let last = self
+                    .model_picker
+                    .as_ref()
+                    .map_or(1, |picker| picker.len(&self.settings))
+                    .saturating_sub(1);
+                if let Some(picker) = self.model_picker.as_mut() {
+                    picker.index = picker.index.min(last);
+                }
+            }
         }
         self.mark_dirty();
         Action::None
@@ -2733,10 +3028,10 @@ mod tests {
         for character in "deepseek-chat".chars() {
             app.handle_key(key(KeyCode::Char(character)));
         }
-        // Model -> Provider -> Base URL -> API Key, all on the first page.
-        app.handle_key(key(KeyCode::Down));
-        app.handle_key(key(KeyCode::Down));
-        app.handle_key(key(KeyCode::Down));
+        // Model -> Profile -> Provider -> Base URL -> API Key, all on page 1.
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Down));
+        }
         for character in "sk-test".chars() {
             app.handle_key(key(KeyCode::Char(character)));
         }
@@ -3473,22 +3768,33 @@ mod picker_tests {
         let action = app.submit("/model".to_string());
         assert_eq!(action, Action::None);
         let picker = app.model_picker.as_ref().expect("picker opens");
-        assert!(!picker.filtered().is_empty());
+        // 全新安装没有已配置模型，直接开在预设列表上。
+        assert_eq!(picker.mode, PickMode::Presets);
+        assert!(!picker.models().is_empty());
     }
 
     #[test]
-    fn typing_filters_and_enter_switches_the_model() {
+    fn typing_filters_and_enter_saves_the_model_as_a_profile() {
         let mut app = new_app();
         app.submit("/model".to_string());
         for character in "deepseek-reasoner".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
         }
         let picker = app.model_picker.as_ref().unwrap();
-        assert_eq!(picker.filtered().len(), 1);
-        assert_eq!(picker.current().unwrap().id, "deepseek-reasoner");
+        assert_eq!(picker.models().len(), 1);
+        assert_eq!(picker.current_model().unwrap().id, "deepseek-reasoner");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.model_picker.is_none());
         assert_eq!(app.settings.model, "deepseek-reasoner");
+        // 端点跟着预设走，Key 留空等面板填：这正是以前缺的一步。
+        assert_eq!(app.settings.base_url, "https://api.deepseek.com/v1");
+        assert_eq!(app.settings.api_key, "");
+        let profile = app.settings.active_profile().expect("profile created");
+        assert_eq!(profile.model, "deepseek-reasoner");
+        assert!(!profile.has_key());
+        // 没 Key 就把面板停在 API Key 一行。
+        assert!(app.settings_open);
+        assert_eq!(app.settings_field, SettingKey::ApiKey.index());
     }
 
     #[test]
@@ -3496,7 +3802,7 @@ mod picker_tests {
         let mut app = new_app();
         app.submit("/models claude".to_string());
         let picker = app.model_picker.as_ref().unwrap();
-        assert!(picker.filtered().iter().all(|model| {
+        assert!(picker.models().iter().all(|model| {
             model.id.to_ascii_lowercase().contains("claude")
                 || model.provider.to_ascii_lowercase().contains("claude")
         }));
@@ -3633,6 +3939,134 @@ mod completion_tests {
         let before = app.settings.thinking.clone();
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
         assert_ne!(app.settings.thinking, before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_profiles_replaces_the_endpoint_and_the_key() {
+        let dir = crate::test_support::temp_dir("app-profiles");
+        let mut settings = Settings {
+            model: "deepseek-chat".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: "sk-deepseek".to_string(),
+            ..Settings::default()
+        };
+        let cloud = crate::profiles::ModelProfile::from_settings("deepseek", &settings);
+        settings.upsert_profile(cloud, true);
+        let mut local = crate::profiles::ModelProfile::new("local-qwen", "qwen2.5-14b");
+        local.base_url = Some("http://127.0.0.1:11434/v1".to_string());
+        local.api_key = Some("ollama".to_string());
+        local.context_tokens = Some(32_768);
+        settings.upsert_profile(local, false);
+        assert_eq!(settings.model_profile.as_deref(), Some("deepseek"));
+
+        let mut app = App::new(settings, dir.clone(), dir.join("config.json"));
+        app.submit("/models".to_string());
+        let picker = app.model_picker.as_ref().expect("picker opens");
+        assert_eq!(picker.mode, PickMode::Profiles);
+        // 两条已配置模型 + 两个动作行。
+        assert_eq!(picker.items(&app.settings).len(), 4);
+        type_text(&mut app, "local");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.model_picker.is_none());
+        assert_eq!(app.settings.model_profile.as_deref(), Some("local-qwen"));
+        assert_eq!(app.settings.model, "qwen2.5-14b");
+        assert_eq!(app.settings.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(app.settings.api_key, "ollama");
+        assert_eq!(app.settings.context_tokens, Some(32_768));
+        // 切模型是持久化的：下次启动不用再手改 settings。
+        let saved = Settings::load_from(&dir.join("config.json")).unwrap();
+        assert_eq!(saved.model_profile.as_deref(), Some("local-qwen"));
+        assert_eq!(saved.base_url, "http://127.0.0.1:11434/v1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_picker_offers_a_preset_and_a_custom_row() {
+        let dir = crate::test_support::temp_dir("app-picker-actions");
+        let mut settings = Settings::default();
+        let profile = crate::profiles::ModelProfile::new("mine", "deepseek-chat");
+        settings.upsert_profile(profile, true);
+        let mut app = App::new(settings, dir.clone(), dir.join("config.json"));
+        app.submit("/models".to_string());
+        let picker = app.model_picker.as_ref().unwrap();
+        let items = picker.items(&app.settings);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items.last(), Some(&PickItem::NewCustom));
+        assert_eq!(items[items.len() - 2], PickItem::NewFromPreset);
+        // “从预设新建”往预设列表里走，Esc 退回来。
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.model_picker.as_ref().unwrap().mode, PickMode::Presets);
+        app.handle_key(key(KeyCode::Esc));
+        let picker = app.model_picker.as_ref().expect("back to configured models");
+        assert_eq!(picker.mode, PickMode::Profiles);
+        // 再 Esc 才关掉。
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.model_picker.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_profile_name_saves_the_current_values_from_the_panel() {
+        let dir = crate::test_support::temp_dir("app-profile-panel");
+        let path = dir.join("config.json");
+        let mut settings = Settings {
+            model: "qwen2.5-coder-7b".to_string(),
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            api_key: "local".to_string(),
+            ..Settings::default()
+        };
+        settings.context_tokens = Some(32_768);
+        let mut app = App::new(settings, dir.clone(), path.clone());
+        app.open_settings();
+        // Profile 一行在 Model 下面。
+        app.handle_key(key(KeyCode::Down));
+        type_text(&mut app, "local-vllm");
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(!app.settings_open);
+        let saved = Settings::load_from(&path).unwrap();
+        let profile = saved.active_profile().expect("profile saved");
+        assert_eq!(profile.name, "local-vllm");
+        assert_eq!(profile.model, "qwen2.5-coder-7b");
+        assert_eq!(profile.endpoint(), Some("http://127.0.0.1:8000/v1"));
+        assert_eq!(profile.context_tokens, Some(32_768));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_removes_a_configured_model_and_falls_back() {
+        let dir = crate::test_support::temp_dir("app-profile-delete");
+        let mut settings = Settings {
+            model: "deepseek-chat".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: "sk-deepseek".to_string(),
+            ..Settings::default()
+        };
+        let cloud = crate::profiles::ModelProfile::from_settings("cloud", &settings);
+        settings.upsert_profile(cloud, true);
+        let mut local = crate::profiles::ModelProfile::new("local", "qwen2.5-14b");
+        local.base_url = Some("http://127.0.0.1:11434/v1".to_string());
+        settings.upsert_profile(local, false);
+
+        let mut app = App::new(settings, dir.clone(), dir.join("config.json"));
+        app.submit("/models".to_string());
+        // 高亮的第二条是 local；删掉它不影响当前生效的 cloud。
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Delete));
+        assert_eq!(app.settings.profile_names(), vec!["cloud".to_string()]);
+        assert_eq!(app.settings.model_profile.as_deref(), Some("cloud"));
+        assert!(app.model_picker.is_some());
+
+        // 删掉当前生效的那条：退回自定义，扁平字段保持原值。
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Delete));
+        assert!(app.settings.model_profiles.is_empty());
+        assert!(app.settings.model_profile.is_none());
+        assert_eq!(app.settings.model, "deepseek-chat");
+        let saved = Settings::load_from(&dir.join("config.json")).unwrap();
+        assert!(saved.model_profiles.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

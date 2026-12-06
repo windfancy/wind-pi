@@ -14,6 +14,7 @@ use std::str::FromStr;
 use anyhow::{Result, bail};
 
 use super::{ComponentLimitSetting, Settings, split_list};
+use crate::profiles::ModelProfile;
 
 /// Panel pages and `config keys` sections, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +95,7 @@ pub const MODES: [&str; 3] = ["text", "json", "rpc"];
 pub enum SettingKey {
     // Model
     Model,
+    ModelProfile,
     Provider,
     BaseUrl,
     ApiKey,
@@ -148,11 +150,12 @@ pub enum SettingKey {
 }
 
 /// Index just past each group's last key. Must match [`SettingKey::ALL`].
-const GROUP_ENDS: [usize; 5] = [13, 29, 40, 44, 48];
+const GROUP_ENDS: [usize; 5] = [14, 30, 41, 45, 49];
 
 impl SettingKey {
-    pub const ALL: [SettingKey; 48] = [
+    pub const ALL: [SettingKey; 49] = [
         SettingKey::Model,
+        SettingKey::ModelProfile,
         SettingKey::Provider,
         SettingKey::BaseUrl,
         SettingKey::ApiKey,
@@ -229,6 +232,20 @@ impl SettingKey {
             .collect()
     }
 
+    /// Keys that describe "which model" rather than how to run it. They are
+    /// mirrored from the selected [`crate::profiles::ModelProfile`], so a panel
+    /// save can write them back as one unit.
+    pub fn binds_model(self) -> bool {
+        matches!(
+            self,
+            SettingKey::Model
+                | SettingKey::Provider
+                | SettingKey::BaseUrl
+                | SettingKey::ApiKey
+                | SettingKey::ContextTokens
+        )
+    }
+
     /// The config-file name. Derived from the variant name so the list cannot
     /// drift, with one exception: the panel calls the cycling list `models`.
     pub fn id(self) -> String {
@@ -257,6 +274,7 @@ impl SettingKey {
         let wanted = match wanted.as_str() {
             "base-url" | "baseurl" => "base-url".to_string(),
             "api-key" | "apikey" | "key" => "api-key".to_string(),
+            "profile" => "model-profile".to_string(),
             "scoped-models" => "models".to_string(),
             "compact" => "compaction-enabled".to_string(),
             // The singular spelling matches the command-line flag, so people can
@@ -276,6 +294,7 @@ impl SettingKey {
         match self {
             SettingKey::ApiKey => Kind::Secret,
             SettingKey::Model
+            | SettingKey::ModelProfile
             | SettingKey::Provider
             | SettingKey::BaseUrl
             | SettingKey::SystemPrompt
@@ -313,6 +332,7 @@ impl SettingKey {
     pub fn label(self) -> &'static str {
         match self {
             SettingKey::Model => "Model",
+            SettingKey::ModelProfile => "Profile",
             SettingKey::Provider => "Provider",
             SettingKey::BaseUrl => "Base URL",
             SettingKey::ApiKey => "API Key",
@@ -367,6 +387,7 @@ impl SettingKey {
     pub fn get(self, settings: &Settings) -> String {
         match self {
             SettingKey::Model => settings.model.clone(),
+            SettingKey::ModelProfile => settings.model_profile.clone().unwrap_or_default(),
             SettingKey::Provider => settings.provider.clone().unwrap_or_default(),
             SettingKey::BaseUrl => settings.base_url.clone(),
             SettingKey::ApiKey => settings.api_key.clone(),
@@ -421,6 +442,7 @@ impl SettingKey {
     pub fn set(self, settings: &mut Settings, raw: &str) -> Result<()> {
         match self {
             SettingKey::Model => required(&mut settings.model, raw, "model"),
+            SettingKey::ModelProfile => set_profile(settings, raw),
             SettingKey::BaseUrl => required(&mut settings.base_url, raw, "base URL"),
             SettingKey::Provider => {
                 let trimmed = raw.trim();
@@ -579,6 +601,37 @@ impl SettingKey {
 
 fn optional_number<T: ToString>(value: Option<T>) -> String {
     value.map(|value| value.to_string()).unwrap_or_default()
+}
+
+/// Placeholder for the `Profile` row: every configured name, plus a reminder
+/// that an unknown name creates one.
+pub fn profile_hint(settings: &Settings) -> String {
+    let names = settings.profile_names();
+    if names.is_empty() {
+        return crate::profiles::PROFILE_HINT.to_string();
+    }
+    format!("{} (new name = create)", names.join(" / "))
+}
+
+/// `Profile`: 选中一条已配置模型，或用一个新名字把它变成一条。
+///
+/// 选已有条目会把它的端点、Key、上下文一起铺到扁平字段上；名字不存在时以
+/// 当前这套值新建一条，面板于是能把"现在正在用的模型"直接存下来。
+fn set_profile(settings: &mut Settings, raw: &str) -> Result<()> {
+    let name = raw.trim();
+    if name.is_empty() {
+        settings.model_profile = None;
+        return Ok(());
+    }
+    if name.chars().any(char::is_whitespace) {
+        bail!("profile name must not contain whitespace: {name}");
+    }
+    if settings.select_profile(name) {
+        return Ok(());
+    }
+    let profile = ModelProfile::from_settings(name, settings);
+    settings.upsert_profile(profile, true);
+    Ok(())
 }
 
 fn optional_list(value: &Option<Vec<String>>) -> String {

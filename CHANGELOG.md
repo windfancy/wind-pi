@@ -8,6 +8,28 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Added
 
+- Configured models (`model_profiles`, `model_profile`), the thing that was
+  missing between "a preset vendor" and "a working request". A profile bundles
+  a model name with its provider, endpoint, API key and context window, so
+  switching models is one selection instead of editing five fields and losing
+  the previous vendor's key. `/models` is now two levels: the configured entries
+  (Enter applies the whole bundle, `*` marks the active one), then
+  `+ 从预设新建…` which builds an entry from the built-in catalog and drops the
+  panel on the API Key row, and `+ 自定义新建…` which saves whatever is on the
+  panel under a new name — that is how a local endpoint (vLLM/Ollama) stops
+  needing a manual edit of `config.json` before every run. The panel gained a
+  `Profile` row: an existing name applies that entry, a new name creates one,
+  empty means the unnamed custom slot. `Ctrl+P` cycles entries (the catalog
+  remains the fallback while nothing is configured), `-m/--model` accepts an
+  entry name, and `wind-pi config profiles` lists them.
+
+- Profiles carry their own API key, so two vendors no longer overwrite each
+  other: switching away and back keeps the key. Selecting an entry without a
+  key clears the flat `api_key` instead of sending the previous vendor's key to
+  a new host. Context windows are per entry too (`context_tokens`), falling back
+  to the model catalog; entering one is what makes compaction and pruning work
+  for a model the catalog does not know.
+
 - Cross-session memory, off by default (`--memory`, `memory.enabled`):
   `/remember <text>` stores a fact, `/memory` lists, accepts, rejects and
   forgets, and the entries are injected as a `<memory>` section of the system
@@ -181,6 +203,17 @@ All notable changes to wind-pi are recorded here. The format follows
   (3 lines) and `Ctrl+Home`/`Ctrl+End`.
 
 ### Fixed
+
+- Picking a model from a preset used to write `model` and nothing else, so
+  choosing `qwen-plus` while the endpoint still pointed at DeepSeek failed on
+  the first request, and there was no way to give the new vendor a key from the
+  picker at all. The model, its endpoint, its key and its context window now
+  travel together (see the profiles entry above).
+
+- An old flat config (a key and an endpoint, no profiles) migrates into one
+  `default` profile when it is loaded, and `config set` on a model-binding key
+  writes the change back into the selected profile — otherwise the next start
+  would re-apply the entry and silently undo it.
 
 - Resuming a session no longer stacks the injected prompt sections: a session
   file carries the system prompt it was created with (sections included), and

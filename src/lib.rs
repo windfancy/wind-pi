@@ -15,6 +15,7 @@ pub mod memory;
 pub mod models;
 pub mod config;
 pub mod prompt;
+pub mod profiles;
 pub mod providers;
 pub mod setup;
 pub mod resources;

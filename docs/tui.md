@@ -105,12 +105,12 @@
 | `/hotkeys` | 显示当前键位 |
 | `/copy` | 复制最后一条 assistant 消息到系统剪贴板 |
 | `/config` / `/settings` | 设置面板 |
-| `/model [id]` | 无参数打开可搜索选择器；带参数直接切换并保存 |
+| `/model [id]` | 无参数打开选择器；带参数直接切换并保存（先按已配置模型名或模型 id 匹配） |
 | `/resume` | 打开会话选择器 |
 | `/fork [id]` | 从最后一条 user 消息或指定 entry 分叉 |
 | `/scoped-models [patterns]` | 查看/设置 Ctrl+P 循环的模型范围 |
 | `/reload` | 重新加载 settings、资源、主题和键位 |
-| `/models [filter]` | 同一选择器，可预填过滤词 |
+| `/models [filter]` | 同一选择器（已配置模型 + 从预设新建），可预填过滤词 |
 | `/thinking [level]` | 查看/设置 thinking level |
 | `/theme [name|path]` | 内置名、`themes/<name>.json` 或 JSON 文件路径 |
 | `/compact` | 手动压缩上下文（异步，完成后通知） |
@@ -150,15 +150,21 @@
 
 ## 设置面板
 
-`/config` 或 `/settings` 打开，字段：Model、Base URL、API Key、Max tokens、Temperature、Max turns、Context tokens、Thinking、Font size (px)、Provider、Theme、Compaction、Reserve tokens、Keep recent、Scoped models。
+`/config` 或 `/settings` 打开，字段：Profile、Model、Provider、Base URL、API Key、Max tokens、Temperature、Context tokens、Thinking、Max turns、Compaction、Reserve tokens、Keep recent、Scoped models、Work dir、Session dir、Mode、Theme、Font size (px)、Color、Verbose。
+
+- `Profile` 一行选的是**已配置模型**：输入已有名字并 `Enter`，模型、端点、Key、上下文一起换掉；输入一个**新名字**则以当前这套值新建一条（这就是把本地模型存下来的地方，见 [configuration.md](configuration.md#已配置模型-model-profiles)）。
+- `Model`/`Base URL`/`API Key`/`Context tokens` 四行是选中那条的镜像：改完保存会写回该条目。清空 `Profile` 就退回自定义（这四行只影响当前配置，不进条目列表）。
 
 ## 模型选择器
 
-`/model` 和 `/models` 打开可搜索的模型列表（当前目录 291 条）：
+`/model` 和 `/models` 打开选择器，分两级：
 
-- 直接输入过滤 id 或 provider，`Up`/`Down`/`PageUp`/`PageDown` 移动，`Enter` 切换并保存，`Esc` 关闭。
-- `/models <text>` 打开时带上过滤词；`/model <id>` 仍然直接切换。
-- 列表显示 id、provider、上下文窗口和 reasoning 标记。
+- 第一级是已配置模型（`*` 标记当前生效的那个）：直接输入过滤名字/模型名/端点，`Enter` 整套生效并保存，`Esc` 关闭。列表末尾两行动作：`+ 从预设新建…`（进第二级，挑一个内置模型后自动建条目并把面板停在 API Key 一行）和 `+ 自定义新建…`（直接开面板，在 `Profile` 一行起个名字）。
+- 第二级是内置预设列表，显示 id、provider、上下文窗口和 reasoning 标记；`Esc` 退回第一级。
+- 在已配置列表上按 `Delete` 删掉高亮的那条（删的正好是当前生效的，就退回自定义，扁平字段不动）。
+- 还没配过任何模型时（全新安装）直接打开第二级，免得面对空列表。
+- `/models <text>` 打开时带上过滤词；`/model <name|id>` 直接切换：名字匹配已配置模型就用它，模型 id 命中已配置条目就用那条，命中内置目录则新建一条。
+- `Ctrl+P` / `Ctrl+Shift+P` 循环已配置模型；一条都没配时退回内置目录循环。
 
 ## 资源、MCP 与记忆命令
 

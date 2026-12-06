@@ -42,6 +42,23 @@ async fn run() -> Result<()> {
                 if model.reasoning { "  reasoning" } else { "" }
             );
         }
+        // 已配置模型是 `/models` 与设置面板的候选池，列在这里才找得到。
+        let settings = wind_pi::settings::Settings::load().unwrap_or_default();
+        if !settings.model_profiles.is_empty() {
+            println!("\nconfigured models (* = active):");
+            for profile in &settings.model_profiles {
+                let active = settings
+                    .model_profile
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&profile.name));
+                println!(
+                    "{} {:<20} {}",
+                    if active { '*' } else { ' ' },
+                    profile.name,
+                    profile.summary()
+                );
+            }
+        }
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("config") {

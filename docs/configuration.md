@@ -52,6 +52,9 @@
 | 字段 | 类型 | 默认 | 对应参数 |
 | --- | --- | --- | --- |
 | `provider` | string | null（auto） | `--provider` |
+| `model_profile` | string | null（自定义） | — |
+| `model_profiles` | object[] | `[]` | — |
+| `profiles_initialized` | bool | — | — |
 | `model` | string | `deepseek-chat` | `-m/--model` |
 | `base_url` | string | `https://api.deepseek.com/v1` | `--base-url` |
 | `api_key` | string | 空 | `--api-key` |
@@ -66,6 +69,44 @@
 | `compaction.keep_recent_tokens` | number | 20000 | — |
 
 上下文超过 `min(窗口 × 80%, 窗口 - reserve_tokens)` 时，下一次 prompt 前会先摘要旧轮次（阈值与 footer 的 `ctx` 变色点一致）；token 估算对 CJK 按 1 字符 ≈ 1 token 计。`reserve_tokens` 只在它比 20% 窗口更大时才会提前触发，小窗口不会因此掉到 0。
+
+### 已配置模型（model profiles）
+
+`model`/`base_url`/`api_key`/`context_tokens` 只是"此刻生效的一套值"：换模型要同时改四五个字段，从 A 家换到 B 家再换回来，A 家的 Key 已经被冲掉了；本地模型每次都得重填端点和窗口。`model_profiles` 把这套值打包成具名条目，`model_profile` 记住选中的是哪一条：
+
+```json
+{
+  "model_profile": "local-vllm",
+  "model_profiles": [
+    {
+      "name": "deepseek",
+      "model": "deepseek-chat",
+      "preset": "deepseek",
+      "provider": "deepseek",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "sk-...",
+      "context_tokens": null
+    },
+    {
+      "name": "local-vllm",
+      "model": "qwen2.5-coder-7b",
+      "provider": "openai",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "api_key": "local",
+      "context_tokens": 32768
+    }
+  ]
+}
+```
+
+规则：
+
+- 选中一条（`model_profile`）就把它的 `model`/`provider`/`base_url`/`api_key`/`context_tokens` **镜像**到上面的扁平字段，运行期仍然只读扁平字段，所以剪枝、压缩、计费的行为不变。
+- 条目没有 `base_url`（例如只写 `model` 的聚合端点）时沿用当前端点；条目没有 `api_key` 会**清空**扁平字段里的 Key —— 宁可下一次请求报"缺 Key"，也不要把上一家厂商的 Key 发到另一个端点（尤其是 localhost）。
+- 条目没有 `context_tokens` 时上下文窗口取自模型目录（`models.json` / 内置）；本地模型建议写死窗口，否则预算为 0、压缩与剪枝都不生效。
+- `model_profile` 为空 = 自定义：四个扁平字段就是全部真相，不写回任何条目。
+- 老配置（只有扁平字段、没有条目）在**加载时**迁移成一条 `default` 并选中（只在 `api_key` 非空时迁移；全新安装保持自定义）。迁移不改写扁平字段，下次保存时条目才落盘。迁移只做一次（记为 `profiles_initialized`，单个内部标牌），显式把条目删空后不会再凭空造一条。
+- 切换与新增入口：TUI `/models`（见 [tui.md](tui.md#模型选择器)）、设置面板的 `Profile` 一行、`wind-pi config set model-profile <name>`；`config profiles` 列出全部条目与当前生效项，`-m <name|模型 id>` 也能直接选中一条。
 
 ### 工具与扩展
 
@@ -197,9 +238,10 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 
 用途：
 
-- `settings.context_tokens` 为 `null` 时，压缩预算取模型目录的 `context_window`。
-- TUI `/models` 列出已知模型与窗口。
+- `settings.context_tokens` 为 `null` 时，压缩预算与已配置模型的窗口都取自模型目录的 `context_window`。
+- 模型选择器的预设列表、`Ctrl+P` 未配置时的回退循环、`--list-models` 都来自这里。
 - `provider` 字段仅供展示（provider 选择仍由 `provider`/base URL/模型名决定）。
+- 这里是**元数据**：端点与凭据不在这里，而是写在已配置模型里（`config.json.model_profiles`）。想存本地模型就新建一条条目，不要往 `models.json` 塞端点。
 
 内置模型：来自 `src/providers.rs` 的 11 家国内预设，共 30 余个模型——DeepSeek（`deepseek-chat`/`deepseek-reasoner`）、百炼（`qwen-max`/`plus`/`turbo`/`long`）、智谱（`glm-4.6`/`glm-4.5`/`glm-4-plus`/`glm-4-flash`）、月之暗面（`kimi-k2-0905-preview`/`moonshot-v1-*`）、火山方舟（`doubao-*`）、混元、千帆（`ernie-*`）、星火、硅基流动、MiniMax、阶跃星辰。`wind-pi --list-models` 可查完整列表。
 
@@ -207,13 +249,14 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 
 ## 首次配置与 `wind-pi config`
 
-首次启动（缺少 API Key 或工作目录）时，交互终端会先走一遍向导：选服务商 → 选模型 → 填 Key（回车可读该厂商的环境变量）→ 填工作目录 → 保存。非交互场景（`--mode json|rpc`、管道、脚本）不会弹向导，只打印提示。
+首次启动（缺少 API Key 或工作目录）时，交互终端会先走一遍向导：选服务商 → 选模型 → 填 Key（回车可读该厂商的环境变量）→ 填工作目录 → 保存。向导的结果存成一条**已配置模型**（名字就是厂商 id），之后再换模型直接 `/models` 选条目即可。非交互场景（`--mode json|rpc`、管道、脚本）不会弹向导，只打印提示。
 
 ```bash
 wind-pi config                     # 按组显示已设置的值 + 配置/会话路径
 wind-pi config path                # 配置文件路径
 wind-pi config keys [group]        # 列出全部键：类型 / 当前值 / 默认值
 wind-pi config list                # 11 家预设及其模型、端点、Key 环境变量
+wind-pi config profiles            # 已配置模型（* = 当前生效）
 wind-pi config get <key>           # 取单个设置
 wind-pi config set <key> <value>   # 改单个设置并保存
 wind-pi config setup               # 重走向导
@@ -223,6 +266,9 @@ wind-pi config setup               # 重走向导
 - 空值表示清除并回到默认：`wind-pi config set allow-any ""`；数字型键也接受 `none`。
 - `provider` 接受预设 id 或别名（`qwen`/`kimi`/`glm`/`doubao`/`ernie`/`sf`…），切换后端点跟着换；当前模型不在新厂商名下时自动换成该厂商的第一个模型。
 - `workdir` 必须是已存在的目录，否则拒绝写入；`model`、`base-url` 不接受空值。
+- `config set model-profile <name>` 选一条已配置模型；名字不存在就以当前值新建一条（接着用 `config set model|base-url|api-key|context-tokens` 改的就是这一条）。写 `""` 退回自定义。
+- `model`/`provider`/`base-url`/`api-key`/`context-tokens` 改的是**当前生效**的值，并同步回选中的条目；不选条目（`model_profile` 为空）时就只改扁平字段。
+- `-m/--model` 也接受已配置模型名：命中条目就地把端点/Key/上下文一起换掉。
 - `config set` 只写全局 `config.json`；项目级配置请编辑 `<cwd>/.wind-pi/settings.json`。
 
 分组名：`model`、`tools`、`scope`、`session`、`interface`，例如 `wind-pi config keys scope`。
@@ -233,7 +279,7 @@ wind-pi config setup               # 重走向导
 
 | 页 | 内容 |
 | --- | --- |
-| Model | 模型、厂商、端点、Key、token/温度、思考等级、上下文、轮数、压缩参数、场景模型 |
+| Model | 已配置模型（Profile）、模型、厂商、端点、Key、上下文、token/温度、思考等级、轮数、压缩参数、场景模型 |
 | Tools & extensions | 工具选择、组件目录、MCP、技能/模板开关、系统提示、shell |
 | Scope & permission | 允许主机/目录、私有网段、allow-any、风险上限、代理、监听、组件限额、项目信任 |
 | Session & output | 工作目录、会话目录、不落盘、输出模式 |
@@ -243,6 +289,12 @@ wind-pi config setup               # 重走向导
 
 保存只重写面板可见的字段：`proxies`、`component_limits` 这类只能在 `config set` 里改的项保持原值。
 面板与 `config set` 共用同一张字段表（`src/settings/spec.rs`），不存在两处口径不一致。
+
+`Profile` 一行的三种情况：
+
+1. 输入**已存在的名字** → 套用那条的模型/端点/Key/上下文（面板里这四行随之更新），其它行不参与本次保存。
+2. 输入**新名字** → 以面板里当前这套值新建一条并选中。
+3. 留空 → 自定义模式，四行只影响扁平字段，不进条目列表。
 
 ## 密钥存储
 

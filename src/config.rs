@@ -35,7 +35,7 @@ Sessions:
   --name <name>           Name the session
 
 Options:
-  -m, --model <id>        Override the configured model
+  -m, --model <id>        Override the configured model (or pick a configured one)
       --base-url <url>    Override the configured OpenAI-compatible base URL
       --api-key <key>     Override the configured API key
       --provider <name>   auto, a domestic preset (deepseek, dashscope, zhipu,
@@ -92,14 +92,14 @@ Options:
       --no-color          Disable ANSI colors
   -h, --help              Show this help
   -V, --version           Show the version
-      --list-models [search]  List known models and exit
+      --list-models [search]  List known models and the configured ones, then exit
 
 Subcommands:
   auth login|logout|check|status
                           Manage the saved API key
-  config [show|path|keys|list|get|set|setup]
-                          Show or change any saved option, the vendor, the key,
-                          and the work dir
+  config [show|path|keys|list|profiles|get|set|setup]
+                          Show or change any saved option: the configured
+                          models, their keys, the vendor, and the work dir
 
 Environment (override the config file):
   WIND_PI_API_KEY / OPENAI_API_KEY
@@ -151,7 +151,21 @@ impl Overrides {
             settings.provider = Some(provider.clone());
         }
         if let Some(model) = &self.model {
-            settings.model = model.clone();
+            // `-m` 同时接受已配置模型的名字与它内部的模型 id：那样端点、Key、
+            // 上下文跟着一起换，而不是只改一个字符串。
+            if !settings.select_profile(model) {
+                let name = settings
+                    .model_profiles
+                    .iter()
+                    .find(|profile| profile.model.eq_ignore_ascii_case(model))
+                    .map(|profile| profile.name.clone());
+                match name {
+                    Some(name) => {
+                        settings.select_profile(&name);
+                    }
+                    None => settings.model = model.clone(),
+                }
+            }
         }
         if let Some(base_url) = &self.base_url {
             settings.base_url = base_url.clone();

@@ -3,7 +3,7 @@
 本文件是 `wind-pi` 的可配置面与文件落点的完整清单，来源是源码而非文档记忆：
 
 - 命令行：`src/config.rs` 的匹配分支与 `HELP`
-- 设置项：`src/settings/spec.rs`（48 键 / 5 组的唯一登记表）
+- 设置项：`src/settings/spec.rs`（49 键 / 5 组的唯一登记表）；已配置模型见 `src/profiles.rs`
 - 默认值与目录：`src/settings.rs`
 - 资源、会话、组件、MCP：`src/resources.rs`、`src/session.rs`、`src/cli.rs`、`src/mcp.rs`
 
@@ -120,6 +120,7 @@
 | `config path` | — | 打印配置文件绝对路径 |
 | `config keys [组]` | `model` `tools` `scope` `session` `interface` | 列出键与当前值 |
 | `config list`（别名 `providers`） | — | 列出 11 家厂商与模型 |
+| `config profiles`（别名 `profile`） | — | 列出已配置模型与当前生效项 |
 | `config get <键>` | — | 读单个键（Key 打码） |
 | `config set <键> <值>` | — | 写单个键并立即保存 |
 | `config setup`（别名 `init`） | — | 重新走向导 |
@@ -131,14 +132,15 @@
 
 ---
 
-## 2. 设置项（`config.json`，48 项 / 5 组）
+## 2. 设置项（`config.json`，49 项 / 5 组）
 
 类型说明：`text` 文本、`secret` 密钥、`number` 整数、`bool` 布尔、`enum` 枚举、`list` 逗号或分号分隔、`path` 路径。
 
-### 2.1 Model（13 项）
+### 2.1 Model（14 项）
 
 | 键 | 类型 | 默认 | 说明 | 对应参数 |
 |---|---|---|---|---|
+| `model-profile` | text | 空 = 自定义 | 选中的已配置模型名；写一个新名字即新建一条 | — |
 | `model` | text | `deepseek-chat` | 模型 id，不可为空 | `-m/--model` |
 | `provider` | text | 未设置 = `auto` | 厂商预设或 `openai`/`anthropic`/`google`/`bedrock` | `--provider` |
 | `base-url` | text | `https://api.deepseek.com/v1` | OpenAI 兼容端点 | `--base-url` |
@@ -311,7 +313,7 @@
 | `app.interrupt` | `Esc` | 中断当前回合 |
 | `app.quit` | `Ctrl+D` | 退出 |
 | `app.tools.expand` | `Ctrl+O` | 展开/收起工具输出 |
-| `app.model.cycleForward` | `Ctrl+P` | 下一个模型 |
+| `app.model.cycleForward` | `Ctrl+P` | 下一个模型（已配置模型优先） |
 | `app.model.cycleBackward` | `Ctrl+Shift+P` | 上一个模型 |
 | `app.thinking.cycle` | `Shift+Tab` | 切换思考档位 |
 | `app.transcript.clear` | `Ctrl+L` | 清屏 |

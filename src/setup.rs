@@ -20,6 +20,7 @@ pub enum ConfigCommand {
     Path,
     Keys(Option<String>),
     List,
+    Profiles,
     Get(String),
     Set { key: String, value: String },
     Setup,
@@ -39,6 +40,7 @@ pub fn parse_args(args: &[String]) -> Result<ConfigCommand> {
         "path" => Ok(ConfigCommand::Path),
         "keys" => Ok(ConfigCommand::Keys(args.get(1).map(|value| value.to_string()))),
         "list" | "providers" => Ok(ConfigCommand::List),
+        "profiles" | "profile" => Ok(ConfigCommand::Profiles),
         "setup" | "init" => Ok(ConfigCommand::Setup),
         "help" | "-h" | "--help" => Ok(ConfigCommand::Help),
         "get" => {
@@ -63,9 +65,35 @@ pub fn parse_args(args: &[String]) -> Result<ConfigCommand> {
             })
         }
         other => bail!(
-            "unknown config command: {other}. Use show, path, keys, list, get, set, setup, or help."
+            "unknown config command: {other}. Use show, path, keys, list, profiles, get, set, setup, or help."
         ),
     }
+}
+
+/// Lists the configured models (`model_profiles`) and marks the active one.
+fn print_profiles(settings: &Settings) {
+    if settings.model_profiles.is_empty() {
+        println!("还没有已配置模型：现在用的是自定义这一套");
+        println!("  model:    {}", settings.model);
+        println!("  base URL: {}", settings.base_url);
+        println!("  新增：在 TUI 里 /models");
+        return;
+    }
+    println!("已配置模型（{} 条，* = 当前生效）：", settings.model_profiles.len());
+    for profile in &settings.model_profiles {
+        let active = settings
+            .model_profile
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&profile.name));
+        println!(
+            " {} {:<16} {}",
+            if active { '*' } else { ' ' },
+            profile.name,
+            profile.summary()
+        );
+    }
+    println!("\n切换：wind-pi config set model-profile <name>（或在 TUI 里 /models）");
+    println!("新增：TUI /models → “从预设新建”，或在设置面板的 Profile 一行写个新名字");
 }
 
 /// Keys whose empty value is meaningful (it clears the setting).
@@ -125,6 +153,11 @@ pub fn run(command: ConfigCommand) -> Result<i32> {
             }
             Ok(0)
         }
+        ConfigCommand::Profiles => {
+            let settings = Settings::load().unwrap_or_default();
+            print_profiles(&settings);
+            Ok(0)
+        }
         ConfigCommand::Get(key) => {
             let mut settings = Settings::load_layered(&cwd).unwrap_or_default();
             settings.apply_env();
@@ -169,6 +202,7 @@ Usage:
   wind-pi config path                Print the config file path
   wind-pi config keys [group]        List keys, types, current and default values
   wind-pi config list                List domestic vendors and their models
+  wind-pi config profiles            List the configured models and which one is active
   wind-pi config get <key>           Print one setting
   wind-pi config set <key> <value>   Change one setting and save it
   wind-pi config setup               Re-run the interactive setup
@@ -439,7 +473,12 @@ fn write_key(settings: &mut Settings, key: &str, value: &str) -> Result<()> {
             Some(key) => key.set(settings, value),
             None => bail!("unknown config key: {other}; run `wind-pi config keys`"),
         },
-    }
+    }?;
+    // A key that binds the model (model / provider / base-url / api-key /
+    // context-tokens) has to land in the selected profile too, otherwise the
+    // next start re-applies the entry and silently undoes the change.
+    settings.sync_active_profile();
+    Ok(())
 }
 
 /// Prints `prompt` and reads one line; empty input yields `default`.
@@ -488,6 +527,11 @@ pub fn run_wizard(current: &Settings, cwd: &Path) -> Result<Settings> {
         let key = ask(&hint, "")?;
         let key = if key.is_empty() { env_key } else { key };
         settings.api_key = key.trim().to_string();
+        // 向导的结果存成一条已配置模型：之后换模型就是换条目，不用再改五六个
+        // 扁平字段，也不会把这一家的 Key 冲到另一家身上。
+        let name = crate::profiles::unique_name(preset.id, &settings.model_profiles);
+        let profile = crate::profiles::ModelProfile::from_settings(&name, &settings);
+        settings.upsert_profile(profile, true);
         changed = true;
     }
 
