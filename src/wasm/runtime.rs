@@ -17,7 +17,9 @@ use crate::wasm::bindings::wt::Plugin;
 use crate::wasm::bindings::wt::windtoolkit::wt::types::{
     DetailBody, PromptSection, ToolError, ToolRequest,
 };
-use crate::wasm::shared::SharedHost;
+use crate::wasm::shared::{
+    ItemRunner, JOB_RUNNER_CAPABILITY, RunnerEntry, SharedHost,
+};
 use crate::wasm::state::HostState;
 use crate::wasm::tool::{WasmTool, provider_name};
 
@@ -97,6 +99,7 @@ impl WasmComponent {
         linker: &Linker<HostState>,
         data_dir_base: &Path,
         scope: &Scope,
+        runners: &crate::wasm::shared::RunnerRegistry,
     ) -> Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("could not read wasm component {}", path.display()))?;
@@ -112,7 +115,7 @@ impl WasmComponent {
             .and_then(|stem| stem.to_str())
             .unwrap_or("component");
         let probe_dir = data_dir_base.join(sanitize_id(probe_id));
-        let shared = Arc::new(SharedHost::from_scope(scope));
+        let shared = Arc::new(SharedHost::from_scope(scope).with_runners(runners.clone()));
         let probe = build_inner(
             engine,
             &component,
@@ -355,6 +358,54 @@ impl WasmComponent {
             self.pool.ready.notify_one();
         }
     }
+
+    /// How many instances this component may run side by side.
+    pub fn pool_max(&self) -> usize {
+        self.pool.max
+    }
+}
+
+/// Routes batch items into one component tool.
+///
+/// The host calls this from a worker thread with no knowledge of the payload:
+/// the item JSON is passed through as the tool's arguments and the reply is
+/// flattened to JSON for the findings list.
+struct ComponentRunner {
+    component: Arc<WasmComponent>,
+    tool_id: String,
+}
+
+impl ItemRunner for ComponentRunner {
+    fn component_id(&self) -> &str {
+        &self.component.manifest_id
+    }
+
+    fn tool_id(&self) -> &str {
+        &self.tool_id
+    }
+
+    fn run(&self, item: &Value) -> Result<Value, String> {
+        self.component
+            .shared
+            .runners
+            .run_guarded(|| {
+                let reply = self
+                    .component
+                    .call(&self.tool_id, &item.to_string())
+                    .map_err(|error| format!("{error:#}"))?;
+                let value = json!({
+                    "ok": reply.ok,
+                    "summary": reply.summary,
+                    "detail": reply.detail,
+                    "duration_ms": reply.duration_ms,
+                });
+                if reply.ok {
+                    Ok(value)
+                } else {
+                    Err(reply.summary)
+                }
+            })
+    }
 }
 
 fn pool_size(component_id: &str, capabilities: &HashSet<String>, scope: &Scope) -> usize {
@@ -571,8 +622,11 @@ pub fn load_components_many_with_report(
     let mut names = HashSet::new();
     let mut tools: Vec<Box<dyn Tool>> = Vec::new();
     let mut reports: Vec<ComponentReport> = Vec::new();
+    // One runner namespace for the whole load set: a brain component can
+    // submit work to a runner exported by a different component.
+    let runners = crate::wasm::shared::RunnerRegistry::default();
     for path in paths {
-        let component = match WasmComponent::load(&path, &engine, &linker, &data_dir, scope) {
+        let component = match WasmComponent::load(&path, &engine, &linker, &data_dir, scope, &runners) {
             Ok(component) => Arc::new(component),
             Err(error) => {
                 eprintln!("wind-pi: warning: skipping {}: {error:#}", path.display());
@@ -580,6 +634,28 @@ pub fn load_components_many_with_report(
             }
         };
         let mut reported = Vec::new();
+        // Register batch item handlers before exposing the tools, so a component
+        // may hand work to any runner the registry already knows about.
+        for tool in &component.tools {
+            let is_runner = component
+                .tool_capabilities
+                .get(&tool.id)
+                .is_some_and(|set| set.contains(JOB_RUNNER_CAPABILITY));
+            if !is_runner {
+                continue;
+            }
+            let name = format!("{}::{}", component.manifest_id, tool.id);
+            component.shared.runners.register(
+                name,
+                Arc::new(RunnerEntry {
+                    runner: Arc::new(ComponentRunner {
+                        component: component.clone(),
+                        tool_id: tool.id.clone(),
+                    }),
+                    pool_max: component.pool_max(),
+                }),
+            );
+        }
         for tool in &component.tools {
             let name = provider_name(&tool.id);
             if !names.insert(name.clone()) {

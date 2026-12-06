@@ -179,6 +179,8 @@ impl Host for HostState {
             "job_resume" => self.op_job_resume(&value),
             "job_poll" => self.op_job_poll(&value),
             "job_cancel" => self.op_job_cancel(&value),
+            "job_should_stop" => self.op_job_should_stop(&value),
+            "job_report_hit" => self.op_job_report_hit(&value),
             "wordlist_open" => self.op_wordlist_open(&value),
             "wordlist_next" => self.op_wordlist_next(&value),
             "wordlist_seek" => self.op_wordlist_seek(&value),
@@ -220,7 +222,8 @@ fn capability_for(method: &str) -> Option<&'static str> {
         | "session_close" => Some("session"),
         "tcp" | "tcp_batch" => Some("tcp"),
         "tcp_open" | "tcp_step" | "tcp_close" => Some("tcp_stream"),
-        "job_start" | "job_resume" | "job_poll" | "job_cancel" => Some("job"),
+        "job_start" | "job_resume" | "job_poll" | "job_cancel"
+        | "job_should_stop" | "job_report_hit" => Some("job"),
         "wordlist_open" | "wordlist_next" | "wordlist_seek" | "wordlist_close" => Some("wordlist"),
         "udp" => Some("udp"),
         "dns" | "dns_query" => Some("dns"),

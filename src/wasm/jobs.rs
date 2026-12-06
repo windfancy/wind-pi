@@ -17,6 +17,7 @@ use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
 use crate::wasm::http;
 use crate::wasm::net;
 use crate::wasm::proxy::ProxyConfig;
+use crate::wasm::shared::ItemRunner;
 use crate::wasm::state::HostState;
 
 const MAX_FINDINGS: usize = 500;
@@ -53,18 +54,60 @@ struct JobState {
     done_indexes: Vec<usize>,
     dropped: usize,
     findings: Vec<Value>,
+    hits: Vec<Value>,
     error: Option<String>,
     started_ms: u64,
     finished_ms: u64,
 }
 
+/// Generic cooperative-stop control shared by a job's workers.
+///
+/// The host never interprets a payload: a runner marks a job as won through
+/// `record_hit`, and other runners observe it through `should_stop`. This is
+/// the host-side equivalent ofHydra's stop-on-first hit, kept protocol-neutral.
+pub struct JobStop {
+    cancel: AtomicBool,
+    stop_after: usize,
+    hits: AtomicUsize,
+}
+
+impl JobStop {
+    fn new(stop_after: usize) -> Self {
+        Self {
+            cancel: AtomicBool::new(false),
+            stop_after,
+            hits: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn should_stop(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn trigger(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Records a hit. Returns true when this hit is the one that flips the
+    /// job into the stopping state (so the caller can trigger cancellation).
+    fn record_hit(&self) -> bool {
+        let count = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.stop_after > 0 && count >= self.stop_after {
+            self.trigger();
+            return true;
+        }
+        false
+    }
+}
+
 pub struct Job {
     state: Mutex<JobState>,
     cancel: AtomicBool,
+    stop: JobStop,
 }
 
 impl Job {
-    fn new(id: String, kind: String, total: usize) -> Self {
+    fn new(id: String, kind: String, total: usize, stop_after: usize) -> Self {
         Self {
             state: Mutex::new(JobState {
                 id,
@@ -75,12 +118,42 @@ impl Job {
                 done_indexes: Vec::new(),
                 dropped: 0,
                 findings: Vec::new(),
+                hits: Vec::new(),
                 error: None,
                 started_ms: now_ms(),
                 finished_ms: 0,
             }),
             cancel: AtomicBool::new(false),
+            stop: JobStop::new(stop_after),
         }
+    }
+
+    pub fn id(&self) -> String {
+        self.state.lock()
+            .map(|state| state.id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Records a successful hit reported by a runner, then flips the shared
+    /// stop flag when the configured threshold is reached.
+    pub fn record_hit(&self, hit: Value) -> bool {
+        let mut triggered = false;
+        if let Ok(mut state) = self.state.lock() {
+            if state.hits.len() < MAX_FINDINGS {
+                state.hits.push(hit);
+            } else {
+                state.dropped += 1;
+            }
+            triggered = self.stop.record_hit();
+        }
+        if triggered {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        triggered
+    }
+
+    pub fn should_stop(&self) -> bool {
+        self.stop.should_stop()
     }
 
     fn add(&self, finding: Value) {
@@ -114,6 +187,7 @@ impl Job {
             "spec": spec,
             "done": state.done,
             "done_indexes": state.done_indexes,
+            "hits": state.hits,
             "total": state.total,
             "updated_ms": now_ms(),
         })
@@ -131,6 +205,7 @@ impl Job {
             "done": state.done,
             "dropped": state.dropped,
             "findings": state.findings,
+            "hits": state.hits,
             "error": state.error,
             "started_ms": state.started_ms,
             "finished_ms": state.finished_ms,
@@ -163,8 +238,55 @@ impl JobManager {
 
 impl HostState {
     pub fn op_job_start(&mut self, value: &Value) -> Result<String, HostError> {
-        let kind = required_str(value, "kind")?;
+        // A `runner` names a component tool that handles one item at a time.
+        // Without it the batch uses one of the two built-in kinds below.
+        let runner_name = value
+            .get("runner")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let runner: Option<Arc<dyn ItemRunner>> = match &runner_name {
+            Some(name) => {
+                if self.shared.runners.in_runner_context() {
+                    return Err(HostError::Denied(
+                        "a job runner cannot start another plugin job from inside a worker".into(),
+                    ));
+                }
+                let entry = self
+                    .shared
+                    .runners
+                    .resolve(name)
+                    .map_err(HostError::Invalid)?;
+                // Calling into the same single-instance component would wait for
+                // the instance its own caller is holding.
+                if entry.runner.component_id() == self.component_id && entry.pool_max < 2 {
+                    return Err(HostError::Invalid(format!(
+                        "runner {} lives in this single-instance component and would deadlock its own worker; \
+                         raise the component instance limit or move the runner to a stateless component",
+                        entry.runner.tool_id()
+                    )));
+                }
+                Some(entry.runner.clone())
+            }
+            None => None,
+        };
+        let kind = if runner.is_some() {
+            "plugin".to_string()
+        } else {
+            required_str(value, "kind")?
+        };
         let (items, concurrency, rate_per_sec) = match kind.as_str() {
+            "plugin" => {
+                let items = value
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| HostError::Invalid("missing items".into()))?
+                    .clone();
+                let concurrency = clamp_usize(value.get("concurrency"), 1, 64, 4);
+                let rate = clamp_usize(value.get("rate_per_sec"), 0, 1000, 0);
+                (items, concurrency, rate)
+            }
             "http_batch" => {
                 let items = value
                     .get("requests")
@@ -187,7 +309,7 @@ impl HostState {
             }
             other => {
                 return Err(HostError::Invalid(format!(
-                    "unsupported job kind {other}; use http_batch or tcp_batch"
+                    "unsupported job kind {other}; use http_batch, tcp_batch, or runner"
                 )));
             }
         };
@@ -195,6 +317,7 @@ impl HostState {
             return Err(HostError::Invalid("job has no work items".into()));
         }
         let adaptive = value.get("adaptive").and_then(Value::as_bool).unwrap_or(false);
+        let stop_after = clamp_usize(value.get("stop_after"), 0, 10_000, 0);
         let retries = clamp_usize(value.get("retries"), 0, 5, 0);
         let retry_delay_ms = value
             .get("retry_delay_ms")
@@ -225,7 +348,7 @@ impl HostState {
             .filter(|id| !id.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("j{}", manager.next_id));
-        let job = Arc::new(Job::new(id.clone(), kind.clone(), total));
+        let job = Arc::new(Job::new(id.clone(), kind.clone(), total, stop_after));
         manager.jobs.insert(id.clone(), job.clone());
         drop(manager);
         let checkpoint_path = self.data_dir.join("jobs").join(format!("{id}.json"));
@@ -237,6 +360,7 @@ impl HostState {
             run_job(
                 job,
                 kind_for_thread,
+                runner,
                 items,
                 concurrency,
                 rate_per_sec,
@@ -289,6 +413,7 @@ impl HostState {
         let key = match spec.get("kind").and_then(Value::as_str) {
             Some("http_batch") => "requests",
             Some("tcp_batch") => "targets",
+            Some("plugin") => "items",
             other => return Err(HostError::Invalid(format!("bad checkpoint kind {other:?}"))),
         };
         let remaining = spec
@@ -357,12 +482,52 @@ impl HostState {
         job.cancel.store(true, Ordering::Relaxed);
         Ok(json!({ "job_id": id, "status": "cancelling" }).to_string())
     }
+
+    /// Cooperative stop check used from inside a runner.
+    ///
+    /// Returns `{stop: bool}` so the payload shape stays stable as more
+    /// scheduling signals are added. Unknown jobs are never told to stop.
+    pub fn op_job_should_stop(&mut self, value: &Value) -> Result<String, HostError> {
+        let id = required_str(value, "job_id")?;
+        let job = {
+            let manager = self
+                .shared
+                .jobs
+                .lock()
+                .map_err(|_| HostError::Runtime("job manager poisoned".into()))?;
+            manager.get(&id)
+        };
+        let stop = job.map(|job| job.should_stop()).unwrap_or(false);
+        Ok(json!({ "stop": stop }).to_string())
+    }
+
+    /// Reports a successful hit from inside a runner and arms stop-on-hit.
+    pub fn op_job_report_hit(&mut self, value: &Value) -> Result<String, HostError> {
+        let id = required_str(value, "job_id")?;
+        let job = {
+            let manager = self
+                .shared
+                .jobs
+                .lock()
+                .map_err(|_| HostError::Runtime("job manager poisoned".into()))?;
+            manager
+                .get(&id)
+                .ok_or_else(|| HostError::Invalid(format!("job not found: {id}")))?
+        };
+        let mut hit = value.clone();
+        if let Value::Object(map) = &mut hit {
+            map.remove("job_id");
+        }
+        let triggered = job.record_hit(hit);
+        Ok(json!({ "job_id": id, "stop_triggered": triggered }).to_string())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_job(
     job: Arc<Job>,
     kind: String,
+    runner: Option<Arc<dyn ItemRunner>>,
     items: Vec<Value>,
     concurrency: usize,
     rate_per_sec: usize,
@@ -391,6 +556,7 @@ fn run_job(
         let scope = scope.clone();
         let proxy = proxy.clone();
         let kind = kind.clone();
+        let runner = runner.clone();
         let adaptive = adaptive;
         let consecutive_failures = consecutive_failures.clone();
         let cooldown_until = cooldown_until.clone();
@@ -398,16 +564,22 @@ fn run_job(
         let spec = spec.clone();
         workers.push(std::thread::spawn(move || {
             loop {
-                if job.cancel.load(Ordering::Relaxed) {
+                if job.cancel.load(Ordering::Relaxed) || job.should_stop() {
                     break;
                 }
-                let Some((index, item)) = queue
+                let Some((index, mut item)) = queue
                     .lock()
                     .ok()
                     .and_then(|mut queue| queue.pop_front())
                 else {
                     break;
                 };
+                // Runner tools need the job id to report hits / poll stop.
+                // Inject it generically; the host never interprets its meaning.
+                if let Value::Object(map) = &mut item {
+                    map.entry("job_id".to_string())
+                        .or_insert_with(|| Value::String(job.id()));
+                }
                 if circuit_break {
                     loop {
                         let until = cooldown_until.lock().ok().and_then(|value| *value);
@@ -427,10 +599,13 @@ fn run_job(
                 gate.wait();
                 let mut attempt = 0usize;
                 let result = loop {
-                    let result = match kind.as_str() {
-                        "http_batch" => http::run_request(&scope, proxy.as_ref(), &item, None),
-                        "tcp_batch" => net::probe_once(&scope, proxy.as_ref(), &item),
-                        _ => Err("unsupported job kind".to_string()),
+                    let result = match runner.as_ref() {
+                        Some(runner) => runner.run(&item),
+                        None => match kind.as_str() {
+                            "http_batch" => http::run_request(&scope, proxy.as_ref(), &item, None),
+                            "tcp_batch" => net::probe_once(&scope, proxy.as_ref(), &item),
+                            _ => Err(format!("unsupported job kind {kind}")),
+                        },
                     };
                     if result.is_ok() || attempt >= retries {
                         break result;
@@ -698,5 +873,207 @@ mod tests {
         let polled: Value = serde_json::from_str(&polled).unwrap();
         assert_eq!(polled["status"], "done");
         assert_eq!(polled["done"], 2);
+    }
+
+    struct StubRunner {
+        component: &'static str,
+        tool: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ItemRunner for StubRunner {
+        fn component_id(&self) -> &str {
+            self.component
+        }
+
+        fn tool_id(&self) -> &str {
+            self.tool
+        }
+
+        fn run(&self, item: &Value) -> Result<Value, String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(json!({ "echo": item }))
+        }
+    }
+
+    fn register_runner(
+        state: &HostState,
+        name: &str,
+        component: &'static str,
+        tool: &'static str,
+        pool_max: usize,
+    ) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        state.shared.runners.register(
+            name.to_string(),
+            Arc::new(crate::wasm::shared::RunnerEntry {
+                runner: Arc::new(StubRunner {
+                    component,
+                    tool,
+                    calls: calls.clone(),
+                }),
+                pool_max,
+            }),
+        );
+        calls
+    }
+
+    #[test]
+    fn plugin_runner_executes_every_item_and_keeps_order() {
+        let mut state = state();
+        let calls = register_runner(&state, "worker::echo", "worker", "echo", 4);
+        let started = state
+            .op_job_start(&json!({
+                "runner": "worker::echo",
+                "items": [{ "n": 0 }, { "n": 1 }, { "n": 2 }],
+                "concurrency": 2
+            }))
+            .unwrap();
+        assert!(serde_json::from_str::<Value>(&started).unwrap()["total"] == 3);
+        let polled = state
+            .op_job_poll(&json!({ "job_id": "j1", "wait_ms": 3000 }))
+            .unwrap();
+        let polled: Value = serde_json::from_str(&polled).unwrap();
+        assert_eq!(polled["status"], "done");
+        assert_eq!(polled["done"], 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let findings = polled["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0]["result"]["echo"], json!({ "n": 0 }));
+    }
+
+    #[test]
+    fn stop_after_hit_records_hit_and_arms_the_stop_flag() {
+        let mut state = state();
+        register_runner(&state, "worker::echo", "worker", "echo", 4);
+        state
+            .op_job_start(&json!({
+                "runner": "worker::echo",
+                "items": [{ "n": 0 }, { "n": 1 }],
+                "concurrency": 1,
+                "stop_after": 1
+            }))
+            .unwrap();
+
+        let job = state.shared.jobs.lock().unwrap().get("j1").unwrap();
+        assert!(!job.should_stop());
+        assert!(job.record_hit(json!({ "user": "u", "ok": true })));
+        assert!(job.should_stop());
+        let snap = job.snapshot();
+        assert_eq!(snap["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["hits"][0]["user"], json!("u"));
+
+        // A second hit is still recorded even after stop was triggered.
+        job.record_hit(json!({ "user": "v", "ok": true }));
+        assert_eq!(job.snapshot()["hits"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn should_stop_method_observes_the_job_flag() {
+        let mut state = state();
+        register_runner(&state, "worker::echo", "worker", "echo", 4);
+        state
+            .op_job_start(&json!({
+                "runner": "worker::echo",
+                "items": [{ "n": 0 }, { "n": 1 }, { "n": 2 }, { "n": 3 }],
+                "concurrency": 1,
+                "stop_after": 1
+            }))
+            .unwrap();
+        let job = state.shared.jobs.lock().unwrap().get("j1").unwrap();
+        let before: Value = serde_json::from_str(
+            &state.op_job_should_stop(&json!({ "job_id": "j1" })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(before["stop"], false);
+        state
+            .op_job_report_hit(&json!({ "job_id": "j1", "user": "admin" }))
+            .unwrap();
+        let after: Value = serde_json::from_str(
+            &state.op_job_should_stop(&json!({ "job_id": "j1" })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after["stop"], true);
+        assert_eq!(job.snapshot()["hits"][0]["user"], json!("admin"));
+        assert!(job.snapshot()["hits"][0].get("job_id").is_none());
+    }
+
+    #[test]
+    fn runner_from_a_single_instance_component_is_rejected() {
+        let mut state = state();
+        register_runner(&state, "test::echo", "test", "echo", 1);
+        let started = state.op_job_start(&json!({
+            "runner": "test::echo",
+            "items": [{ "n": 0 }]
+        }));
+        let Err(HostError::Invalid(message)) = started else {
+            panic!("expected the job to be rejected");
+        };
+        assert!(message.contains("deadlock"), "{message}");
+    }
+
+    #[test]
+    fn a_runner_cannot_start_another_plugin_job() {
+        let mut state = state();
+        register_runner(&state, "worker::echo", "worker", "echo", 4);
+        let shared = state.shared.clone();
+        let started = shared.runners.run_guarded(|| {
+            state.op_job_start(&json!({
+                "runner": "worker::echo",
+                "items": [{ "n": 0 }]
+            }))
+        });
+        assert!(matches!(started, Err(HostError::Denied(_))));
+    }
+
+    #[test]
+    fn resume_only_runs_the_remaining_plugin_items() {
+        let mut state = state();
+        let calls = register_runner(&state, "worker::echo", "worker", "echo", 4);
+        let jobs_dir = state.data_dir.join("jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        let spec = json!({
+            "kind": "plugin",
+            "runner": "worker::echo",
+            "items": [{ "n": 0 }, { "n": 1 }, { "n": 2 }]
+        });
+        std::fs::write(
+            jobs_dir.join("p1.json"),
+            json!({
+                "job_id": "p1",
+                "kind": "plugin",
+                "status": "running",
+                "spec": spec,
+                "done": 1,
+                "done_indexes": [0],
+                "total": 3,
+                "updated_ms": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resumed = state.op_job_resume(&json!({ "job_id": "p1" })).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&resumed).unwrap()["total"], 2);
+        let polled = state
+            .op_job_poll(&json!({ "job_id": "p1", "wait_ms": 3000 }))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&polled).unwrap()["done"],
+            2
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn unknown_runner_lists_what_is_registered() {
+        let state = state();
+        register_runner(&state, "worker::echo", "worker", "echo", 4);
+        let error = match state.shared.runners.resolve("nope") {
+            Ok(_) => panic!("an unknown runner should not resolve"),
+            Err(error) => error,
+        };
+        assert!(error.contains("worker::echo"), "{error}");
+        assert!(state.shared.runners.resolve("echo").is_ok());
+        assert!(state.shared.runners.resolve("worker").is_ok());
     }
 }

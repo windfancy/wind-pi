@@ -37,7 +37,7 @@ payload.reverse-shell  -> payload_reverse_shell
 | `session_*` | `session` | 命名 Cookie 罐，手动跟随 302 |
 | `tcp` / `tcp_batch` | `tcp` | 单次连接 + payload + banner（可走代理） |
 | `tcp_open` / `tcp_step` / `tcp_close` | `tcp_stream` | 宿主持有 TcpStream/TLS，多轮收发，不透明句柄 + TTL |
-| `job_start` / `job_poll` / `job_cancel` | `job` | 宿主批处理（http_batch/tcp_batch），绕过 30s 工具超时 |
+| `job_start` / `job_poll` / `job_cancel` | `job` | 宿主批处理（`http_batch` / `tcp_batch` / 组件 `runner`），绕过 30s 工具超时 |
 | `wordlist_open` / `wordlist_next` / `wordlist_seek` / `wordlist_close` | `wordlist` | 宿主持有字典，按目录白名单读取并分批下发 |
 | `fs_list` | `fs` | 在 `--allow-dir` 根下递归列文件，按扩展名/路径过滤 |
 | `fs_read` | `fs` | 读取 `--allow-dir` 根下文件；文本/二进制统一返回 |
@@ -54,6 +54,47 @@ payload.reverse-shell  -> payload_reverse_shell
 | `tls_cert` | `tls` | 用 native-tls 握手，x509-parser 解析证书字段 |
 
 每次 `host.call` 都写审计；`Scope` 在 HTTP/TCP/UDP 入口校验。能力检查以当前工具的 `capabilities` 为准，组件 manifest 的并集只用于装载展示。
+
+## 批量任务交给插件：`job-runner`
+
+宿主只负责调度（队列、并发、限速、重试、熔断、checkpoint、取消、findings 回收），**不认识工作项的含义**。工作项怎么处理和怎么判定，由组件自己声明：
+
+1. 在 `core.tools()` 里导出一个工具，`capabilities` 加上标记串 `job-runner`。
+2. 调用 `host.call("job_start", {...})` 时用 `runner` 指定该工具，`items` 传任意 JSON 数组。
+
+```json
+{
+  "runner": "recon::probe-one",
+  "items": [{ "host": "10.0.0.1", "port": 22 }, { "host": "10.0.0.2", "port": 22 }],
+  "concurrency": 8,
+  "rate_per_sec": 20,
+  "retries": 1,
+  "circuit_break": true
+}
+```
+
+每个 item 会作为该工具的参数原样传入（`args = item`）。工具返回 `tool-reply.ok` 为真时记为成功，`ok = false` 或 trap 记为失败（失败会按 `retries` 重试）。findings 里每条形如：
+
+```json
+{ "index": 0, "ok": true, "result": { "summary": "...", "detail": {...}, "duration_ms": 42 } }
+```
+
+`runner` 可以写全名 `component::tool`、工具 id，或组件 id（唯一时）。约束：
+
+- **同一组件的单实例场景会被拒绝**：若 runner 属于发起调用的组件本身且其实例池为 1（声明了 `session` / `store` / `kv`，或被 `component-limits.instances` 限制为 1），worker 会等不到实例，`job_start` 直接返回 `invalid`。
+- **runner 内不能再开 job**：worker 线程里调用 `job_start` 返回 `denied`。
+- **断点续跑**：`kind` 记为 `plugin`，checkpoint 里的 `items` 只保留未完成的项，`job_resume` 按 `done_indexes` 过滤后重跑。
+- 发起方仍需声明 `job` 能力；runner 工具自己用什么能力由它在 `tool-spec.capabilities` 里声明。
+- **runner 注册表是进程级的**：一个组件注册的 runner 可以被另一个组件提交的任务使用（brain/heads 分离）。各组件的流/job/kv 仍然隔离，只有 runner 命名空间共享。
+
+### 协作式停止（stop_after / hits）
+
+调度器在把 item 交给 runner 前注入 `job_id`。runner 可在自己的循环里：
+
+- `host.call("job_should_stop", {"job_id": "..."})` → `{"stop": bool}`，读到 true 就提前收尾；
+- `host.call("job_report_hit", {"job_id": "...", ...})` → `{"stop_triggered": bool}`，报告命中。
+
+`job_start` 的 `stop_after: N`（0 = 不限）表示累计 N 次命中后自动置停止标志；worker 只在批次之间检查，正在运行的批次由 runner 通过 `job_should_stop` 协作退出。命中记录在 `job_poll` 的 `hits` 数组和 checkpoint 里；其他字段与 findings 一致（上限 500）。这是协议中性的调度原语，`job_should_stop` 需要 `job` 能力。
 
 ## Scope
 
