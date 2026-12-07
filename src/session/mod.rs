@@ -155,6 +155,22 @@ pub struct SessionManager {
     data: SessionData,
     leaf: Option<String>,
     path: PathBuf,
+    /// Set when a write had to continue in a new session because another
+    /// instance moved the leaf. Taken by the front end, which shows it.
+    fork_notice: Option<ForkNotice>,
+}
+
+/// Why a write landed in a different session than the one that was open.
+///
+/// Emitted when the store reports [`StoreError::Diverged`]: another instance
+/// appended to the session after this one loaded it, so continuing here would
+/// silently overwrite that instance's branch. The write is retried on a fork
+/// of the other instance's leaf instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkNotice {
+    pub from: SessionId,
+    pub to: SessionId,
+    pub remote_leaf: Option<String>,
 }
 
 /// One row in a session listing.
@@ -213,6 +229,7 @@ impl SessionManager {
                 version: 0,
             },
             leaf: None,
+            fork_notice: None,
             path,
         })
     }
@@ -243,6 +260,7 @@ impl SessionManager {
             data,
             leaf,
             path,
+            fork_notice: None,
         })
     }
 
@@ -259,17 +277,73 @@ impl SessionManager {
 
     /// Appends a prepared entry; used by `append` and `fork`.
     fn write_entry(&mut self, entry: SessionEntry) -> Result<()> {
-        let version = self.store.append(&self.id, &entry, self.data.version)?;
-        self.data.version = version;
+        match self.store.append(&self.id, &entry, self.data.version) {
+            Ok(version) => {
+                self.data.version = version;
+                self.record(entry);
+                self.clear_stale_leaf()
+            }
+            Err(error) => match divergence(&error) {
+                Some(remote_leaf) => self.continue_on_a_fork(entry, remote_leaf),
+                None => Err(error),
+            },
+        }
+    }
+
+    /// Records an entry that the store has already accepted.
+    fn record(&mut self, entry: SessionEntry) {
         self.leaf = Some(entry.id.clone());
         self.data.entries.push(entry);
-        // A recorded checkout leaf is only needed until the next append; after
-        // that the last entry is the leaf again, so drop it before it goes stale.
+    }
+
+    /// A recorded checkout leaf is only needed until the next append; after
+    /// that the last entry is the leaf again, so drop it before it goes stale.
+    fn clear_stale_leaf(&mut self) -> Result<()> {
         if self.data.header.leaf_id.is_some() {
             self.data.header.leaf_id = None;
             self.sync_header()?;
         }
         Ok(())
+    }
+
+    /// Retries a diverged write in a fork of the other instance's branch.
+    fn continue_on_a_fork(
+        &mut self,
+        entry: SessionEntry,
+        remote_leaf: Option<String>,
+    ) -> Result<()> {
+        let from = self.id.clone();
+        let cwd = PathBuf::from(&self.data.header.cwd);
+        let latest = Self::open_with(self.store.clone(), &from)?;
+        let mut forked = match remote_leaf.as_deref() {
+            Some(leaf) if latest.data.entries.iter().any(|known| known.id == leaf) => {
+                latest.fork_at_to(self.store.clone(), &cwd, leaf)?
+            }
+            _ => latest.fork_to(self.store.clone(), &cwd)?,
+        };
+        let to = forked.id.clone();
+        // The entry was built against this session's leaf, which no longer
+        // exists on the branch the write is continuing from.
+        let mut entry = entry;
+        entry.parent_id = forked.leaf.clone();
+        // Write into the fork directly instead of recursing: a second
+        // divergence here would mean the fork was stolen within milliseconds,
+        // and failing loudly beats an unbounded retry loop.
+        let version = forked.store.append(&to, &entry, forked.data.version)?;
+        forked.data.version = version;
+        forked.record(entry);
+        forked.fork_notice = Some(ForkNotice {
+            from,
+            to,
+            remote_leaf,
+        });
+        *self = forked;
+        Ok(())
+    }
+
+    /// Takes the pending fork notice, if a write had to move to a new session.
+    pub fn take_fork_notice(&mut self) -> Option<ForkNotice> {
+        self.fork_notice.take()
     }
 
     /// Persists the active leaf through the store.
@@ -678,6 +752,14 @@ impl SessionManager {
     /// Sessions for `cwd`, most recently modified first.
     pub fn list(sessions_dir: &Path, cwd: &Path) -> Result<Vec<SessionSummary>> {
         JsonlStore::new(sessions_dir).list(&cwd.to_string_lossy())
+    }
+}
+
+/// The remote leaf when the store says another instance wrote first.
+fn divergence(error: &anyhow::Error) -> Option<Option<String>> {
+    match error.downcast_ref::<StoreError>() {
+        Some(StoreError::Diverged { remote_leaf }) => Some(remote_leaf.clone()),
+        _ => None,
     }
 }
 
@@ -1590,6 +1672,60 @@ mod hardening_tests {
             .filter(|name| name.contains(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A write that loses the compare-and-swap continues in a fork instead of
+/// failing, which is what makes several instances on one project usable.
+#[cfg(test)]
+mod fork_on_divergence_tests {
+    use super::*;
+    use crate::session::SqliteStore;
+
+    fn user(text: &str) -> Message {
+        Message::User {
+            content: text.to_string(),
+            images: Vec::new(),
+            timestamp: 0,
+        }
+    }
+
+    #[test]
+    fn a_diverged_write_continues_on_a_fork_of_the_other_branch() {
+        let dir = crate::test_support::temp_dir("session-fork-divergence");
+        let db = dir.join("sessions.db");
+        let store: Arc<dyn SessionStore> = Arc::new(SqliteStore::open(&db).unwrap());
+        let mut first = SessionManager::create_with(store.clone(), Path::new("/work"), None).unwrap();
+        let mut second = SessionManager::open_with(store.clone(), first.id()).unwrap();
+
+        first.append_message(user("from the first instance")).unwrap();
+        // `second` still holds the version from before that append.
+        second.append_message(user("from the second instance")).unwrap();
+
+        let notice = second.take_fork_notice().expect("the write forked");
+        assert_eq!(notice.from, *first.id());
+        assert_eq!(second.id(), &notice.to);
+        assert_ne!(second.id(), first.id());
+
+        // The fork carries the other instance's branch plus this write.
+        assert_eq!(second.messages().len(), 2);
+        // The session the first instance owns is untouched.
+        let reloaded = SessionManager::open_with(store.clone(), first.id()).unwrap();
+        assert_eq!(reloaded.messages().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_without_a_divergence_leaves_no_notice() {
+        let dir = crate::test_support::temp_dir("session-no-divergence");
+        let db = dir.join("sessions.db");
+        let store: Arc<dyn SessionStore> = Arc::new(SqliteStore::open(&db).unwrap());
+        let mut session = SessionManager::create_with(store, Path::new("/work"), None).unwrap();
+        session.append_message(user("first")).unwrap();
+        session.append_message(user("second")).unwrap();
+        assert_eq!(session.take_fork_notice(), None);
+        assert_eq!(session.messages().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

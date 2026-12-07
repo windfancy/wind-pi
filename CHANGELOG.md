@@ -221,6 +221,13 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Changed
 
+- A write that loses the compare-and-swap no longer fails. When another
+  instance appended to the session first, the store reports `Diverged` with the
+  leaf that instance left, and the write continues in a fork of that leaf; the
+  interface reports the new session id (TUI notice, stderr in the
+  non-interactive modes). Handing the user an error to resolve is exactly the
+  moment multi-instance use stops being worth it.
+
 - Sessions persist through a `SessionStore` port (`src/session/store.rs`).
   `JsonlStore` is the file backend and still the default, and the domain in
   `src/session/mod.rs` no longer touches the filesystem, so a database backend

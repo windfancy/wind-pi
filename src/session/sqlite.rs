@@ -407,13 +407,31 @@ fn read_version_and_leaf(
     tx: &rusqlite::Transaction<'_>,
     id: &SessionId,
 ) -> Result<Option<(i64, Option<String>)>> {
-    Ok(tx
+    let row: Option<(i64, String)> = tx
         .query_row(
-            "SELECT version, leaf_id FROM sessions WHERE id = ?1",
+            "SELECT version, header_json FROM sessions WHERE id = ?1",
             params![id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?)
+        .optional()?;
+    let Some((version, header_json)) = row else {
+        return Ok(None);
+    };
+    let header: SessionHeader = serde_json::from_str(&header_json)
+        .with_context(|| format!("corrupt header in session {id}"))?;
+    // The header only carries a leaf after a checkout; otherwise the last
+    // entry is the leaf, and a stale writer must be told which one to fork at.
+    let leaf = match header.leaf_id {
+        Some(leaf) => Some(leaf),
+        None => tx
+            .query_row(
+                "SELECT id FROM entries WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
+    Ok(Some((version, leaf)))
 }
 
 /// Rewrites the stored header with a new active leaf, so the verbatim copy

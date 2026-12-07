@@ -630,10 +630,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                     images: Vec::new(),
                                     timestamp: now_millis(),
                                 };
-                                if let Some(session) = &session
-                                    && let Ok(mut manager) = session.lock() {
-                                        let _ = manager.append_message(message.clone());
-                                    }
+                                append_to_session(&session, &message, &ui_tx);
                                 let mut guard = context.lock().await;
                                 guard.messages.push(message);
                                 drop(guard);
@@ -1535,6 +1532,43 @@ fn spawn_memory_extraction(
 }
 
 /// Everything an agent task needs; the transcript is shared across runs.
+/// Appends a message through the session lock and turns a fork into a notice.
+///
+/// A write can land in a different session: another instance appended while
+/// this one was open, so the store refused the write and the manager continued
+/// on a fork of the other instance's branch. The user must know, otherwise the
+/// transcript silently stops matching the file they think they are in.
+fn append_to_session(
+    session: &Option<Arc<StdMutex<SessionManager>>>,
+    message: &Message,
+    ui_tx: &UnboundedSender<UiEvent>,
+) {
+    let Some(session) = session else {
+        return;
+    };
+    let Ok(mut manager) = session.lock() else {
+        return;
+    };
+    if let Err(error) = manager.append_message(message.clone()) {
+        let _ = ui_tx.send(UiEvent::Notice(format!(
+            "could not save the session: {error:#}"
+        )));
+        return;
+    }
+    if let Some(notice) = manager.take_fork_notice() {
+        let _ = ui_tx.send(UiEvent::Notice(format!(
+            "another instance changed session {}; continued in a new session {}",
+            short_id(&notice.from),
+            short_id(&notice.to)
+        )));
+    }
+}
+
+/// First eight characters of a session id, enough to recognise one in a notice.
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
 struct Session {
     provider: Arc<AnyProvider>,
     tools: Arc<ToolRegistry>,
@@ -1625,13 +1659,7 @@ impl Session {
                 images,
                 timestamp: now_millis(),
             };
-            if let Some(session) = &session
-                && let Ok(mut manager) = session.lock()
-                    && let Err(error) = manager.append_message(user.clone()) {
-                        let _ = ui_tx.send(UiEvent::Notice(format!(
-                            "could not save the session: {error:#}"
-                        )));
-                    }
+            append_to_session(&session, &user, &ui_tx);
             guard.messages.push(user);
             let result = run_agent_loop(
                 &*provider,
@@ -1801,13 +1829,7 @@ impl AgentListener for ChannelListener {
     }
 
     fn on_message(&mut self, message: &Message) {
-        if let Some(session) = &self.session
-            && let Ok(mut manager) = session.lock()
-                && let Err(error) = manager.append_message(message.clone()) {
-                    let _ = self.tx.send(UiEvent::Notice(format!(
-                        "could not save the session: {error:#}"
-                    )));
-                }
+        append_to_session(&self.session, message, &self.tx);
     }
 
     fn on_assistant_message(&mut self, message: &AssistantMessage) {

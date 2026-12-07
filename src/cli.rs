@@ -214,6 +214,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
                 content: system_prompt.clone(),
                 timestamp: now_millis(),
             })?;
+            report_fork(session);
         }
     let messages = session
         .as_ref()
@@ -525,10 +526,9 @@ async fn run_once(
         timestamp: now_millis(),
     };
     if let Some(session) = &listener.session {
-        session
-            .lock()
-            .expect("session lock")
-            .append_message(user.clone())?;
+        let mut guard = session.lock().expect("session lock");
+        guard.append_message(user.clone())?;
+        report_fork(&mut guard);
     }
     context.messages.push(user);
 
@@ -566,10 +566,14 @@ impl AgentListener for ConsoleListener {
 
     fn on_message(&mut self, message: &Message) {
         if let Some(session) = &self.session
-            && let Ok(mut guard) = session.lock()
-                && let Err(error) = guard.append_message(message.clone()) {
-                    eprintln!("wind-pi: warning: could not save the session: {error:#}");
+            && let Ok(mut guard) = session.lock() {
+                match guard.append_message(message.clone()) {
+                    Ok(()) => report_fork(&mut guard),
+                    Err(error) => {
+                        eprintln!("wind-pi: warning: could not save the session: {error:#}");
+                    }
                 }
+            }
     }
 
     fn on_tool_start(&mut self, call: &ToolCall) {
@@ -929,10 +933,30 @@ impl AgentListener for JsonListener<'_> {
         }
         if let AgentEvent::MessageEnd { message } = event
             && let Some(session) = self.session
-                && let Ok(mut guard) = session.lock() {
-                    let _ = guard.append_message(message.clone());
-                }
+            && let Ok(mut guard) = session.lock()
+            && guard.append_message(message.clone()).is_ok()
+        {
+            report_fork(&mut guard);
+        }
     }
+}
+
+/// Reports a write that moved to a fork because another instance changed the
+/// session first. The non-interactive modes have no notice channel, so this
+/// goes to stderr; the transcript continues in the new session either way.
+fn report_fork(manager: &mut SessionManager) {
+    let Some(notice) = manager.take_fork_notice() else {
+        return;
+    };
+    eprintln!(
+        "wind-pi: note: another instance changed session {}; continued in {}",
+        short_session_id(&notice.from),
+        short_session_id(&notice.to)
+    );
+}
+
+fn short_session_id(id: &str) -> String {
+    id.chars().take(8).collect()
 }
 
 fn event_json(event: &AgentEvent<'_>) -> Option<Value> {

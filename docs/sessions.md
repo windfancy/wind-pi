@@ -39,7 +39,8 @@
 - WAL + `BEGIN IMMEDIATE`：多个实例可以同时追加同一会话；每次写是毫秒级短事务，
   等待上限 5 秒（`busy_timeout`），超时返回 busy，不会无限等待。
 - `sessions.version` 是乐观并发令牌：拿旧版本号写会得到 `Diverged`（带对方 leaf），
-  不会静默覆盖别人的分支。
+  不会静默覆盖别人的分支。宿主收到 `Diverged` 后把这一条写到对方叶的分叉上，
+  并在 TUI notice（非交互模式是 stderr）里给出新会话 id。
 - `header_json` 原样保存第一行 header，`entries.data_json` 原样保存每个 entry，
   所以 `export` 出来的 JSONL 与文件后端逐字节相同。
 - 库内多项目共享一个文件，按 `cwd` 列过滤；列表里的消息数是近似值（`message_count`）。
