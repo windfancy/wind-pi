@@ -248,13 +248,6 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Changed
 
-- A component tool whose declared capability the host does not implement is
-  not registered, and `/components` says why. Before this, it was registered
-  and every call failed with `denied`, which reads like an authorization
-  problem rather than a contract mismatch. `CAPABILITIES` sits beside
-  `capability_for`, and a test walks every host method to keep the two from
-  drifting apart.
-
 - Component compilation is cached. `Component::new` ran Cranelift on every
   start, so installing components made every launch pay for it: seven
   components took about 3 seconds. The precompiled artifact is now written to
