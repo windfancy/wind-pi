@@ -17,6 +17,7 @@ mod tls;
 mod tool;
 mod wasi;
 mod wordlist;
+pub mod watch;
 
 pub use crate::risk::RiskLevel;
 

@@ -32,6 +32,7 @@ Sessions:
   --no-session            Do not persist this run
   --session-dir <dir>     Session storage directory
   --store <backend>       Session store: sqlite (default) or jsonl
+      --watch-components  Reload components when their directory changes (TUI only)
   --reflector <mode>      Retry after a broken turn: rule (default) or none
   --fork <id|path>        Copy a session into a new one
   --name <name>           Name the session
@@ -232,6 +233,8 @@ pub struct Config {
     pub no_builtin_tools: bool,
     pub components_dir: Option<PathBuf>,
     pub no_components: bool,
+    /// Reload components when their directory changes (`--watch-components`).
+    pub watch_components: bool,
     pub no_mcp: bool,
     /// Inject remembered facts (and allow `/remember` to write them).
     pub memory: bool,
@@ -362,6 +365,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         env::var_os("WIND_PI_COMPONENTS").map(PathBuf::from)
     });
     let mut no_components = settings.no_components.unwrap_or(false);
+    let mut watch_components = false;
     let mut no_mcp = settings.no_mcp.unwrap_or(false);
     let mut system_prompt = settings.system_prompt.clone();
     let mut append_system_prompt = settings.append_system_prompt.clone().unwrap_or_default();
@@ -488,6 +492,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             }
             "--session-dir" => session_dir = Some(PathBuf::from(next_value(&mut args, &arg)?)),
             "--store" => store = StoreChoice::parse(&next_value(&mut args, &arg)?)?,
+            "--watch-components" => watch_components = true,
             "--reflector" => {
                 let value = next_value(&mut args, &arg)?;
                 reflector = crate::agent::reflect::Reflector::parse(&value)
@@ -607,6 +612,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         no_builtin_tools,
         components_dir,
         no_components,
+        watch_components,
         no_mcp,
         memory,
         system_prompt,

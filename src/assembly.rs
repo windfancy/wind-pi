@@ -38,27 +38,8 @@ pub async fn build_tools(config: &Config, trusted: bool) -> Result<Tools> {
         ToolRegistry::coding_agent()
     };
 
-    let mut components = Vec::new();
-    if !config.no_tools && !config.no_components {
-        let dirs = component_dirs(config, trusted);
-        let scope = crate::wasm::Scope {
-            allow_any: config.allow_any,
-            allow_private: config.allow_private,
-            allow_hosts: config.allow_hosts.clone(),
-            proxies: config.proxies.clone(),
-            read_roots: config.read_roots.clone(),
-            listen_any: config.listen_any,
-            net_probe: config.net_probe.clone(),
-            component_limits: config.component_limits.clone(),
-        };
-        let (wasm_tools, reports) = crate::wasm::load_components_many_with_report(
-            &dirs,
-            report_dir(&config.cwd),
-            &scope,
-        );
-        components = reports;
-        registry.extend(wasm_tools);
-    }
+    let (wasm_tools, components) = load_components(config, trusted);
+    registry.extend(wasm_tools);
     let mut registry = registry.with_risk_limit(config.allow_risk);
 
     let mut servers = Vec::new();
@@ -96,6 +77,34 @@ pub fn build_provider(settings: &Settings, config: &Config) -> Result<crate::ai:
         &settings.model,
     )?
     .with_refresh(settings.key_refresh(&config.cwd)))
+}
+
+/// Loads only the component tools.
+///
+/// Used at startup and by the watcher: a reload must not re-run the built-in
+/// construction or reconnect every MCP server.
+pub fn load_components(
+    config: &Config,
+    trusted: bool,
+) -> (Vec<Box<dyn crate::tools::Tool>>, Vec<ComponentReport>) {
+    if config.no_tools || config.no_components {
+        return (Vec::new(), Vec::new());
+    }
+    let scope = crate::wasm::Scope {
+        allow_any: config.allow_any,
+        allow_private: config.allow_private,
+        allow_hosts: config.allow_hosts.clone(),
+        proxies: config.proxies.clone(),
+        read_roots: config.read_roots.clone(),
+        listen_any: config.listen_any,
+        net_probe: config.net_probe.clone(),
+        component_limits: config.component_limits.clone(),
+    };
+    crate::wasm::load_components_many_with_report(
+        &component_dirs(config, trusted),
+        report_dir(&config.cwd),
+        &scope,
+    )
 }
 
 /// Component directories: an explicit `--components` wins; otherwise the

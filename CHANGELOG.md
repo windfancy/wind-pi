@@ -8,6 +8,15 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Added
 
+- `--watch-components` reloads components when their directory changes (TUI
+  only, off by default). A `notify` watcher reports that the directory moved;
+  400ms of quiet folds one editor save into one rescan, and the rescan rebuilds
+  only the component tools — built-ins and MCP servers are untouched, and the
+  compile cache makes it milliseconds. Tools are diffed by name and every name
+  in the new scan is reinstalled, because an upgrade keeps its name. A call
+  already running holds its own `Arc<dyn Tool>`, so nothing is torn down
+  mid-call; the new list is used from the next request.
+
 - `/instances` lists the processes that wrote through the session database in
   the last five minutes, with their session counts and last write. Every append
   also records one row in `events` and sets `sessions.owner_token`, so the list

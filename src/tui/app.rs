@@ -310,6 +310,8 @@ pub enum UiEvent {
     ApprovalRequest(ApprovalRequest),
     QuestionRequest(QuestionRequest),
     PromptDone(Result<(), String>),
+    /// A watched component directory changed; the loop reloads the tools.
+    ComponentsChanged,
 }
 
 /// What the interface asks the event loop to do next.
@@ -1371,6 +1373,9 @@ impl App {
                 self.mark_dirty();
                 self.follow = true;
             }
+            // The loop reloads the tools and then tells the interface; this arm
+            // exists so the variants stay exhaustive.
+            UiEvent::ComponentsChanged => {}
         }
     }
 

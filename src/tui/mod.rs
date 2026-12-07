@@ -136,6 +136,22 @@ pub async fn run(input: TuiSession) -> Result<()> {
     {
         app.open_resume_panel(sessions);
     }
+    if config.watch_components && !config.no_components {
+        let dirs = crate::assembly::component_dirs(&config, trusted);
+        match crate::wasm::watch::ComponentWatcher::start(&dirs) {
+            Ok(watcher) => {
+                let tx = session_state.ui_tx.clone();
+                std::thread::spawn(move || {
+                    while watcher.wait(std::time::Duration::from_secs(1)) {
+                        if tx.send(UiEvent::ComponentsChanged).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            Err(error) => app.push_notice(format!("component watcher: {error:#}")),
+        }
+    }
     let mut terminal = TerminalSession::new(initial_font)?;
     if let Some(warning) = terminal.font_warning() {
         app.push_notice(warning.to_string());
@@ -980,8 +996,12 @@ pub async fn run(input: TuiSession) -> Result<()> {
                 }
             }
             ui_event = ui_rx.recv() => {
-                if let Some(ui_event) = ui_event {
-                    app.handle_ui_event(ui_event);
+                match ui_event {
+                    Some(UiEvent::ComponentsChanged) => {
+                        reload_components(&mut app, &session_state, &config, trusted);
+                    }
+                    Some(ui_event) => app.handle_ui_event(ui_event),
+                    None => {}
                 }
             }
             // The elapsed-time readout is the only thing that changes without
@@ -1559,6 +1579,44 @@ fn spawn_memory_extraction(
 }
 
 /// Everything an agent task needs; the transcript is shared across runs.
+/// Reloads the component tools after a watched directory changed.
+///
+/// Only the component tools are replaced: the built-ins and MCP servers are
+/// untouched, and a call already running keeps its `Arc`, so nothing is torn
+/// down mid-call.
+fn reload_components(
+    app: &mut App,
+    session_state: &Session,
+    config: &crate::config::Config,
+    trusted: bool,
+) {
+    let previous: Vec<String> = app
+        .components
+        .iter()
+        .flat_map(|component| component.tools.iter().map(|tool| tool.name.clone()))
+        .collect();
+    let (next_tools, reports) = crate::assembly::load_components(config, trusted);
+    let next: Vec<String> = next_tools
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    let plan = crate::wasm::watch::plan_reload(&previous, &next);
+    let Some(summary) = plan.summary() else {
+        debug_assert!(previous.is_empty() && next.is_empty());
+        return;
+    };
+    for name in &plan.removed {
+        session_state.tools.remove(name);
+    }
+    for tool in next_tools {
+        let name = tool.name().to_string();
+        session_state.tools.remove(&name);
+        session_state.tools.push(tool);
+    }
+    app.components = reports;
+    app.push_notice(format!("components changed: {summary}"));
+}
+
 /// One line per process that recently wrote through this store.
 fn render_instances(rows: &[crate::session::store::InstanceRow]) -> String {
     let now = std::time::SystemTime::now()
