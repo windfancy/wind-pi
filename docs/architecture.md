@@ -60,7 +60,8 @@
 | `src/agent/reflect.rs` | 轮末反思：截断/中断/重复调用的纠正 | `Reflector`、`Reflect` |
 | `src/agent/plan.rs` | 计划节点与七态，纯领域（持久化在 session entry） | `Plan`、`PlanNode`、`NodeStatus` |
 | `src/agent/summary.rs` | 工具调用一行摘要 | `summarize_call` |
-| `src/tools/mod.rs` | Tool trait、注册表、文件锁、原子写 | `Tool`、`ToolRegistry`、`ToolOutput` |
+| `src/tools/mod.rs` | Tool trait、注册表（名字索引 + 声明缓存）、文件锁、原子写 | `Tool`、`ToolRegistry`、`ToolOutput` |
+| `src/tools/gate.rs` | 风险门：内置/WASM/MCP 工具的唯一判定点 | `Gate`、`Admission` |
 | `src/tools/*.rs` | 工具实现 | — |
 | `src/tools/question.rs` | `ask_question` 与前端提问通道 | `AskQuestionTool` |
 | `src/wasm/*.rs` | WASM 组件加载、`WasmTool`、最小 WASI shim | `load_components`、`WasmComponent`、`provider_name` |
