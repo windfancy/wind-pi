@@ -383,8 +383,10 @@ impl SessionStore for SqliteStore {
         Ok(rows
             .into_iter()
             .map(|(id, name, messages, updated_at)| SessionSummary {
-                // A database has no per-session file; the id is what the                // interface shows and what delete takes.
+                // A database has no per-session file; the id is the handle and
+                // the short form is what the picker shows.
                 path: PathBuf::from(&id),
+                label: id.chars().take(8).collect(),
                 id,
                 name,
                 messages: messages as usize,

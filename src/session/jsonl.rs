@@ -209,8 +209,13 @@ impl SessionStore for JsonlStore {
             let branch = branch_of(&entries, header.leaf_id.as_deref().or_else(|| {
                 entries.last().map(|entry| entry.id.as_str())
             }));
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| header.id.clone());
             summaries.push(SessionSummary {
                 path,
+                label,
                 id: header.id.clone(),
                 name: session_name(&branch),
                 messages: messages_of(&branch).len(),

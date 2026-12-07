@@ -206,7 +206,10 @@ pub struct ForkNotice {
 /// One row in a session listing.
 #[derive(Debug, Clone)]
 pub struct SessionSummary {
+    /// Backend handle: a file path for the JSONL backend, the id for SQLite.
     pub path: PathBuf,
+    /// What the picker shows: a readable handle, not a UUID.
+    pub label: String,
     pub id: String,
     pub name: Option<String>,
     pub messages: usize,

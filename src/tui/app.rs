@@ -410,11 +410,7 @@ impl ResumeState {
                 let label = session.name.as_deref().unwrap_or(&session.id);
                 label.to_ascii_lowercase().contains(&filter)
                     || session.id.to_ascii_lowercase().contains(&filter)
-                    || session
-                        .path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&filter)
+                    || session.label.to_ascii_lowercase().contains(&filter)
             })
             .collect()
     }
@@ -3214,6 +3210,7 @@ mod tests {
         app.open_resume_panel(vec![
             SessionSummary {
                 path: PathBuf::from("/a.jsonl"),
+                label: "a.jsonl".to_string(),
                 id: "a".to_string(),
                 name: Some("first".to_string()),
                 messages: 2,
@@ -3221,6 +3218,7 @@ mod tests {
             },
             SessionSummary {
                 path: PathBuf::from("/b.jsonl"),
+                label: "b.jsonl".to_string(),
                 id: "b".to_string(),
                 name: None,
                 messages: 3,
@@ -3242,6 +3240,7 @@ mod tests {
         let sessions = vec![
             SessionSummary {
                 path: PathBuf::from("/a.jsonl"),
+                label: "s".to_string(),
                 id: "aaa".to_string(),
                 name: Some("alpha".to_string()),
                 messages: 1,
@@ -3249,6 +3248,7 @@ mod tests {
             },
             SessionSummary {
                 path: PathBuf::from("/b.jsonl"),
+                label: "s".to_string(),
                 id: "bbb".to_string(),
                 name: Some("beta".to_string()),
                 messages: 2,
@@ -3268,6 +3268,7 @@ mod tests {
         app.open_resume_panel(vec![
             SessionSummary {
                 path: PathBuf::from("/a.jsonl"),
+                label: "s".to_string(),
                 id: "aaa".to_string(),
                 name: Some("alpha".to_string()),
                 messages: 1,

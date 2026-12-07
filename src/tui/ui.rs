@@ -419,7 +419,7 @@ fn render_resume(
             format!(
                 " {label:<32} {:>3} msgs  {}",
                 session.messages,
-                session.path.display()
+                session.label
             ),
             style,
         ));
