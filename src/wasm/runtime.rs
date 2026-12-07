@@ -68,13 +68,12 @@ pub struct WasmComponent {
     linker: Linker<HostState>,
     component: Component,
     pool: Pool,
-    component_id: String,
+    pub component_id: String,
     data_dir: PathBuf,
     scope: Scope,
     shared: Arc<SharedHost>,
     capabilities: HashSet<String>,
     tool_capabilities: HashMap<String, HashSet<String>>,
-    pub manifest_id: String,
     pub tools: Vec<WitTool>,
     /// What this component wants added to the system prompt, already rendered.
     /// Read once during discovery: the contract says `prompt-sections` is pure.
@@ -210,14 +209,13 @@ impl WasmComponent {
                 store,
                 instance,
                 poisoned,
-            }, pool_size(&manifest.id, &capabilities, &scope)),
+            }, pool_size(&manifest.id, &capabilities, scope)),
             component_id: manifest.id.clone(),
             data_dir,
             scope: scope.clone(),
             shared,
             capabilities,
             tool_capabilities,
-            manifest_id: manifest.id,
             tools: tool_specs
                 .into_iter()
                 .map(|tool| WitTool {
@@ -377,7 +375,7 @@ struct ComponentRunner {
 
 impl ItemRunner for ComponentRunner {
     fn component_id(&self) -> &str {
-        &self.component.manifest_id
+        &self.component.component_id
     }
 
     fn tool_id(&self) -> &str {
@@ -644,7 +642,7 @@ pub fn load_components_many_with_report(
             if !is_runner {
                 continue;
             }
-            let name = format!("{}::{}", component.manifest_id, tool.id);
+            let name = format!("{}::{}", component.component_id, tool.id);
             component.shared.runners.register(
                 name,
                 Arc::new(RunnerEntry {
@@ -661,7 +659,7 @@ pub fn load_components_many_with_report(
             if !names.insert(name.clone()) {
                 eprintln!(
                     "wind-pi: warning: skipping {}.{}: duplicate tool name {}",
-                    component.manifest_id, tool.id, name
+                    component.component_id, tool.id, name
                 );
                 continue;
             }
@@ -682,7 +680,7 @@ pub fn load_components_many_with_report(
             )));
         }
         reports.push(ComponentReport {
-            id: component.manifest_id.clone(),
+            id: component.component_id.clone(),
             path: path.display().to_string(),
             tools: reported,
             prompt_section: component.prompt_section.clone(),

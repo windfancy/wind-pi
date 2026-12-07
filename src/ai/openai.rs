@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::ai::Provider;
+use crate::ai::retry;
 use crate::ai::sse;
 use crate::ai::ChatRequest;
 use crate::ai::event::AssistantEvent;
@@ -22,6 +23,9 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Streams assistant responses from a `{base_url}/chat/completions` endpoint.
 pub struct OpenAiProvider {
     client: Client,
+    /// Re-fetches `api_key` when the endpoint rejects it, when
+    /// `api_key_command` is configured.
+    refresh: Option<crate::credentials::SharedKey>,
 }
 
 impl OpenAiProvider {
@@ -30,7 +34,16 @@ impl OpenAiProvider {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .context("failed to create the HTTP client")?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            refresh: None,
+        })
+    }
+
+    /// Installs the credential refresher for this provider.
+    pub fn with_refresh(mut self, refresh: Option<crate::credentials::SharedKey>) -> Self {
+        self.refresh = refresh;
+        self
     }
 }
 
@@ -50,11 +63,13 @@ impl Provider for OpenAiProvider {
         let body = build_request_body(model, &request);
         let client = self.client.clone();
         let url = format!("{}/chat/completions", model.base_url.trim_end_matches('/'));
-        let api_key = model.api_key.clone();
+        let refresh = self.refresh.clone();
+        let model_key = model.api_key.clone();
         async move {
             let (sender, receiver) = unbounded_channel();
             tokio::spawn(async move {
-                if let Err(error) = pump(&client, &url, &api_key, body, &sender).await {
+                let mut key = crate::credentials::RequestKey::new(refresh.as_deref(), &model_key);
+                if let Err(error) = pump(&client, &url, &mut key, body, &sender).await {
                     let _ = sender.send(AssistantEvent::Error {
                         message: format!("{error:#}"),
                     });
@@ -69,11 +84,11 @@ impl Provider for OpenAiProvider {
 async fn pump(
     client: &Client,
     url: &str,
-    api_key: &str,
+    key: &mut crate::credentials::RequestKey<'_>,
     body: Value,
     sender: &UnboundedSender<AssistantEvent>,
 ) -> Result<()> {
-    let response = send_request(client, url, api_key, body).await?;
+    let response = send_request(client, url, key, &body).await?;
 
     let mut decoder = StreamDecoder::default();
     let mut open = true;
@@ -88,29 +103,59 @@ async fn pump(
     Ok(())
 }
 
-/// Posts the request, retrying once for compatibility errors and once for
-/// transient server failures.
+/// Posts the request, retrying once for compatibility errors and then following
+/// the shared transient-failure policy, and once more with a fresh credential
+/// when the endpoint rejects the key.
 async fn send_request(
     client: &Client,
     url: &str,
-    api_key: &str,
-    body: Value,
+    key: &mut crate::credentials::RequestKey<'_>,
+    body: &Value,
 ) -> Result<reqwest::Response> {
-    let mut body = body;
-    let mut compatibility_retry = false;
-    let mut transient_retry = false;
+    let mut refreshed = false;
     loop {
-        let response = client
-            .post(url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-            .context("request to the model endpoint failed")?;
+        let error = match send_request_once(client, url, key.current(), body).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        // One refetch per request: if the helper hands back the same rejected
+        // key, another attempt would only repeat the same 401.
+        if refreshed || !retry::is_auth_failure(&error.to_string()) || !key.refresh().await? {
+            return Err(error);
+        }
+        refreshed = true;
+    }
+}
+
+/// One request: compatibility downgrade plus the transient-failure policy.
+async fn send_request_once(
+    client: &Client,
+    url: &str,
+    api_key: &str,
+    body: &Value,
+) -> Result<reqwest::Response> {
+    let mut body = body.clone();
+    let mut compatibility_retry = false;
+    let mut attempt = 0u32;
+    loop {
+        let response = match retry::send_once(|| client.post(url).bearer_auth(api_key).json(&body)).await {
+            Ok(response) => response,
+            Err(error) => {
+                // A connection failure or a silent endpoint is worth another
+                // attempt; the body (if any) never arrived, so nothing is lost.
+                if attempt + 1 < retry::MAX_ATTEMPTS {
+                    tokio::time::sleep(retry::delay(attempt, None)).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(error);
+            }
+        };
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
+        let retry_after = retry::retry_after_of(&response);
         let text = response.text().await.unwrap_or_default();
 
         if !compatibility_retry
@@ -121,11 +166,9 @@ async fn send_request(
             body = compatibility_body(&body);
             continue;
         }
-        if !transient_retry
-            && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-        {
-            transient_retry = true;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        if retry::is_transient(status) && attempt + 1 < retry::MAX_ATTEMPTS {
+            tokio::time::sleep(retry::delay(attempt, retry_after.as_deref())).await;
+            attempt += 1;
             continue;
         }
         bail!(

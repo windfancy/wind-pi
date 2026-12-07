@@ -1,4 +1,4 @@
-//! System prompt construction, using pi's section layout.
+//! System prompt construction.
 
 use std::path::{Path, PathBuf};
 

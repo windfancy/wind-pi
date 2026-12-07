@@ -68,7 +68,6 @@ pub fn project_resources(cwd: &Path) -> Vec<PathBuf> {
         ".wind-pi/skills",
         ".wind-pi/prompt-templates",
         ".wind-pi/keybindings.json",
-        ".pi-rust/settings.json",
         "Component",
         "components",
     ] {

@@ -47,6 +47,20 @@ pub struct Settings {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    /// A command whose first output line is used as the API key when `api_key`
+    /// is empty (`api-key-command`). Lets a vault or an expiring subscription
+    /// token supply the key without this program knowing the flow. Never
+    /// written back into the config file.
+    pub api_key_command: Option<String>,
+    /// The key as the command produced it.
+    ///
+    /// Only that exact key may be refreshed: an explicit key (file, flag,
+    /// environment, or typed into the settings panel) must win over the helper,
+    /// and re-running the helper would silently override it. Comparing the
+    /// values, rather than remembering a flag, keeps that true even when the
+    /// key is replaced after startup.
+    #[serde(skip)]
+    pub command_key: Option<String>,
     /// 已配置模型：每个条目自带模型名、端点、Key 与上下文窗口。
     /// 面板与 `/models` 只从这些条目里选，见 [`crate::profiles`]。
     pub model_profiles: Vec<ModelProfile>,
@@ -113,6 +127,8 @@ pub struct Settings {
     // --- session and output ---
     /// Session storage directory (`--session-dir`).
     pub session_dir: Option<String>,
+    /// Session backend (`--store`): `jsonl` or `sqlite`.
+    pub store: Option<String>,
     pub no_session: Option<bool>,
     /// `text` / `json` / `rpc` (`--mode`).
     pub mode: Option<String>,
@@ -142,6 +158,8 @@ impl Default for Settings {
             model: DEFAULT_MODEL.to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
             api_key: String::new(),
+            api_key_command: None,
+            command_key: None,
             model_profiles: Vec::new(),
             model_profile: None,
             profiles_initialized: false,
@@ -181,6 +199,7 @@ impl Default for Settings {
             component_limits: None,
             approve: None,
             session_dir: None,
+            store: None,
             no_session: None,
             mode: None,
             verbose: None,
@@ -196,8 +215,7 @@ impl Settings {
     }
 
     /// Loads global settings and merges `<cwd>/.wind-pi/settings.json` over
-    /// them, like pi's global/project settings layering. A pre-rename
-    /// `<cwd>/.pi-rust/settings.json` is still honored as a fallback.
+    /// them, the same global-then-project layering the CLI uses.
     pub fn load_layered(cwd: &Path) -> Result<Self> {
         let settings = Self::load()?;
         let mut base = serde_json::to_value(&settings).context("could not encode settings")?;
@@ -262,15 +280,14 @@ impl Settings {
 
     /// The config file path.
     ///
-    /// `WIND_PI_HOME` (or the legacy `PI_RUST_HOME`) names the directory
-    /// directly. Otherwise the first writable candidate wins: the directory
-    /// holding the executable (the release layout — `config.json`, `skills/`,
-    /// `components/`, `sessions/` all sit beside the binary), then
-    /// `~/.wind-pi`, then `%APPDATA%\wind-pi` on Windows, then the working
-    /// directory — so a sandbox that blocks the home directory still finds a
-    /// place to save.
+    /// `WIND_PI_HOME` names the directory directly. Otherwise the first
+    /// writable candidate wins: the directory holding the executable (the
+    /// release layout — `config.json`, `skills/`, `components/`, `sessions/`
+    /// all sit beside the binary), then `~/.wind-pi`, then
+    /// `%APPDATA%\wind-pi` on Windows, then the working directory — so a
+    /// sandbox that blocks the home directory still finds a place to save.
     pub fn default_path() -> PathBuf {
-        if let Some(home) = env::var_os("WIND_PI_HOME").or_else(|| env::var_os("PI_RUST_HOME")) {
+        if let Some(home) = env::var_os("WIND_PI_HOME") {
             return PathBuf::from(home).join("config.json");
         }
         let dirs = config_dirs();
@@ -286,66 +303,114 @@ impl Settings {
     }
 
     /// Applies `WIND_PI_*` and `OPENAI_*` overrides for this process.
-    /// Legacy `PI_RUST_*` names are still accepted as a fallback.
     pub fn apply_env(&mut self) {
-        if let Some(value) = env_value(&["WIND_PI_PROVIDER", "PI_RUST_PROVIDER"]) {
+        if let Some(value) = env_value(&["WIND_PI_PROVIDER"]) {
             self.provider = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_THEME", "PI_RUST_THEME"]) {
+        if let Some(value) = env_value(&["WIND_PI_THEME"]) {
             self.theme = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_MODEL", "PI_RUST_MODEL"]) {
+        if let Some(value) = env_value(&["WIND_PI_MODEL"]) {
             self.model = value;
         }
-        if let Some(value) = env_value(&["WIND_PI_BASE_URL", "PI_RUST_BASE_URL", "OPENAI_BASE_URL"]) {
+        if let Some(value) = env_value(&["WIND_PI_BASE_URL", "OPENAI_BASE_URL"]) {
             self.base_url = value;
         }
-        if let Some(value) = env_value(&["WIND_PI_API_KEY", "PI_RUST_API_KEY", "OPENAI_API_KEY"]) {
+        if let Some(value) = env_value(&["WIND_PI_API_KEY", "OPENAI_API_KEY"]) {
             self.api_key = value;
         }
-        if let Some(value) = env_value(&["WIND_PI_THINKING", "PI_RUST_THINKING"]) {
+        if let Some(value) = env_value(&["WIND_PI_THINKING"]) {
             self.thinking = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_FONT_SIZE", "PI_RUST_FONT_SIZE"])
+        if let Some(value) = env_value(&["WIND_PI_FONT_SIZE"])
             .and_then(|value| value.parse().ok())
         {
             self.font_size = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_MAX_TURNS", "PI_RUST_MAX_TURNS"])
+        if let Some(value) = env_value(&["WIND_PI_MAX_TURNS"])
             .and_then(|value| value.parse().ok())
         {
             self.max_turns = value;
         }
-        if let Some(value) = env_value(&["WIND_PI_CONTEXT_TOKENS", "PI_RUST_CONTEXT_TOKENS"])
+        if let Some(value) = env_value(&["WIND_PI_CONTEXT_TOKENS"])
             .and_then(|value| value.parse().ok())
         {
             self.context_tokens = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_WORKDIR", "PI_RUST_WORKDIR"]) {
+        if let Some(value) = env_value(&["WIND_PI_WORKDIR"]) {
             self.workdir = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_COMPONENTS", "PI_RUST_COMPONENTS"]) {
+        if let Some(value) = env_value(&["WIND_PI_COMPONENTS"]) {
             self.components = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_SHELL", "PI_RUST_SHELL"]) {
+        if let Some(value) = env_value(&["WIND_PI_SHELL"]) {
             self.shell = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_ALLOW_RISK", "PI_RUST_ALLOW_RISK"]) {
+        if let Some(value) = env_value(&["WIND_PI_ALLOW_RISK"]) {
             self.allow_risk = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_ALLOW_HOST", "PI_RUST_ALLOW_HOST"]) {
+        if let Some(value) = env_value(&["WIND_PI_ALLOW_HOST"]) {
             self.allow_hosts = Some(split_list(&value));
         }
-        if let Some(value) = env_value(&["WIND_PI_ALLOW_DIR", "PI_RUST_ALLOW_DIR"]) {
+        if let Some(value) = env_value(&["WIND_PI_ALLOW_DIR"]) {
             self.allow_dirs = Some(split_list(&value));
         }
-        if let Some(value) = env_value(&["WIND_PI_MODE", "PI_RUST_MODE"]) {
+        if let Some(value) = env_value(&["WIND_PI_MODE"]) {
             self.mode = Some(value);
         }
         // `NO_COLOR` is a cross-tool convention: any value means "no colour".
         if env::var_os("NO_COLOR").is_some() {
             self.color = Some(false);
         }
+    }
+
+    /// Resolves the API key from `api_key_command` when no key is configured.
+    ///
+    /// Runs once per process, before the first request. An explicit `api_key`
+    /// (setting, flag or environment) always wins: the command is a fallback,
+    /// not an override, so a bad helper cannot lock someone out of their own
+    /// configuration. The key stays in memory; it is never written back.
+    ///
+    /// Returns the warning to print when the command fails. A failure is not
+    /// fatal: the run continues and reports a missing key where it matters,
+    /// which is a clearer error than "the credential helper broke".
+    pub async fn resolve_api_key_command(&mut self) -> Option<String> {
+        if !self.api_key.trim().is_empty() {
+            return None;
+        }
+        let command = self.api_key_command.as_deref()?.trim().to_string();
+        if command.is_empty() {
+            return None;
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        match crate::tools::bash::capture_command(&command, &cwd).await {
+            Ok(key) => {
+                self.api_key = key.clone();
+                self.command_key = Some(key);
+                None
+            }
+            Err(error) => Some(format!("api-key-command failed: {error:#}")),
+        }
+    }
+
+    /// The refresher a provider keeps, when the key came from the command.
+    ///
+    /// An explicit `api_key` never produces one: a rejected explicit key is a
+    /// configuration mistake the user has to fix, and re-running a helper they
+    /// did not ask for would hide it.
+    pub fn key_refresh(&self, cwd: &std::path::Path) -> Option<crate::credentials::SharedKey> {
+        if self.command_key.as_deref() != Some(self.api_key.as_str()) {
+            return None;
+        }
+        let command = self.api_key_command.as_deref()?.trim();
+        if command.is_empty() {
+            return None;
+        }
+        Some(std::sync::Arc::new(crate::credentials::RefreshingKey::new(
+            command,
+            cwd.to_path_buf(),
+            self.api_key.clone(),
+        )))
     }
 
     pub fn to_model(&self) -> Model {
@@ -559,9 +624,7 @@ fn home_dir() -> Option<PathBuf> {
 /// The executable's own directory comes first so a deployed copy is
 /// self-contained: `config.json`, `skills/`, `prompt-templates/`,
 /// `components/` and `sessions/` are all resolved relative to the directory
-/// returned here. The per-user locations follow as fallbacks, and the
-/// pre-rename `.pi-rust` ones are appended so an existing setup keeps working
-/// (the new `.wind-pi` locations are always tried first).
+/// returned here. The per-user locations follow as fallbacks.
 fn config_dirs() -> Vec<PathBuf> {
     #[cfg(windows)]
     let app_data = env::var_os("APPDATA").map(PathBuf::from);
@@ -575,8 +638,8 @@ fn config_dirs() -> Vec<PathBuf> {
     )
 }
 
-/// The order and legacy mapping of [`config_dirs`], with every input explicit
-/// so the precedence is testable without touching the real environment.
+/// The order of [`config_dirs`], with every input explicit so the precedence is
+/// testable without touching the real environment.
 fn config_dirs_for(
     exe: Option<PathBuf>,
     home: Option<PathBuf>,
@@ -598,14 +661,6 @@ fn config_dirs_for(
     if let Some(cwd) = cwd {
         dirs.push(cwd.join(".wind-pi"));
     }
-    // Only the dotted `.wind-pi` entries have a `.pi-rust` predecessor; the
-    // executable directory is never renamed.
-    let legacy: Vec<PathBuf> = dirs
-        .iter()
-        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some(".wind-pi"))
-        .map(|dir| legacy_dir(dir))
-        .collect();
-    dirs.extend(legacy);
     dirs
 }
 
@@ -643,23 +698,9 @@ fn is_cargo_build_dir(dir: &Path) -> bool {
     }
 }
 
-/// Maps `<root>/.wind-pi` to `<root>/.pi-rust` (the pre-rename directory).
-fn legacy_dir(dir: &Path) -> PathBuf {
-    dir.with_file_name(".pi-rust")
-}
-
-/// `<cwd>/.wind-pi/settings.json`, falling back to the pre-rename
-/// `<cwd>/.pi-rust/settings.json` when the new file is absent.
+/// `<cwd>/.wind-pi/settings.json`.
 fn project_settings_path(cwd: &Path) -> PathBuf {
-    let project = cwd.join(".wind-pi").join("settings.json");
-    if project.exists() {
-        return project;
-    }
-    let legacy = cwd.join(".pi-rust").join("settings.json");
-    if legacy.exists() {
-        return legacy;
-    }
-    project
+    cwd.join(".wind-pi").join("settings.json")
 }
 
 fn env_value(names: &[&str]) -> Option<String> {
@@ -771,6 +812,49 @@ fn merge_json(base: &mut serde_json::Value, overlay: &serde_json::Value) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_command_supplies_the_key_when_none_is_set() {
+        let mut settings = Settings {
+            api_key_command: Some("echo sk-from-command".to_string()),
+            ..Settings::default()
+        };
+        assert_eq!(settings.resolve_api_key_command().await, None);
+        assert_eq!(settings.api_key, "sk-from-command");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_key_is_never_overwritten() {
+        // The command would fail, so any attempt to run it shows up as a warning.
+        let mut settings = Settings {
+            api_key: "sk-explicit".to_string(),
+            api_key_command: Some("exit 1".to_string()),
+            ..Settings::default()
+        };
+        assert_eq!(settings.resolve_api_key_command().await, None);
+        assert_eq!(settings.api_key, "sk-explicit");
+    }
+
+    #[tokio::test]
+    async fn a_failing_command_warns_and_leaves_the_key_empty() {
+        let mut settings = Settings {
+            api_key_command: Some("exit 1".to_string()),
+            ..Settings::default()
+        };
+        let warning = settings
+            .resolve_api_key_command()
+            .await
+            .expect("a failed helper is reported");
+        assert!(warning.contains("api-key-command failed"), "{warning}");
+        assert!(settings.api_key.is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_command_nothing_runs() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.resolve_api_key_command().await, None);
+        assert!(settings.api_key.is_empty());
+    }
+
     #[test]
     fn the_executable_directory_comes_before_the_per_user_ones() {
         let dirs = config_dirs_for(
@@ -786,10 +870,6 @@ mod tests {
                 PathBuf::from("/home/u/.wind-pi"),
                 PathBuf::from("/home/u/.config/wind-pi"),
                 PathBuf::from("/work/.wind-pi"),
-                // Only the dotted entries have a pre-rename predecessor; the
-                // executable directory would otherwise map to its parent.
-                PathBuf::from("/home/u/.pi-rust"),
-                PathBuf::from("/work/.pi-rust"),
             ]
         );
     }

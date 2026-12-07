@@ -4,15 +4,15 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use reqwest::{Client, StatusCode};
+use anyhow::{Context, Result};
+use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::ai::ChatRequest;
 use crate::ai::Provider;
 use crate::ai::event::AssistantEvent;
-use crate::ai::openai::format_error_body;
+use crate::ai::retry;
 use crate::ai::sse;
 use crate::ai::types::{Content, Message, Model, StopReason, Usage};
 
@@ -23,6 +23,9 @@ const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// Streams assistant responses from an Anthropic Messages endpoint.
 pub struct AnthropicProvider {
     client: Client,
+    /// Re-fetches `api_key` when the endpoint rejects it, when
+    /// `api_key_command` is configured.
+    refresh: Option<crate::credentials::SharedKey>,
 }
 
 impl AnthropicProvider {
@@ -31,7 +34,16 @@ impl AnthropicProvider {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .context("failed to create the HTTP client")?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            refresh: None,
+        })
+    }
+
+    /// Installs the credential refresher for this provider.
+    pub fn with_refresh(mut self, refresh: Option<crate::credentials::SharedKey>) -> Self {
+        self.refresh = refresh;
+        self
     }
 }
 
@@ -49,11 +61,13 @@ impl Provider for AnthropicProvider {
         let body = build_request_body(model, &request);
         let client = self.client.clone();
         let url = format!("{}/messages", model.base_url.trim_end_matches('/'));
-        let api_key = model.api_key.clone();
+        let refresh = self.refresh.clone();
+        let model_key = model.api_key.clone();
         async move {
             let (sender, receiver) = unbounded_channel();
             tokio::spawn(async move {
-                if let Err(error) = pump(&client, &url, &api_key, body, &sender).await {
+                let mut key = crate::credentials::RequestKey::new(refresh.as_deref(), &model_key);
+                if let Err(error) = pump(&client, &url, &mut key, body, &sender).await {
                     let _ = sender.send(AssistantEvent::Error {
                         message: format!("{error:#}"),
                     });
@@ -67,11 +81,20 @@ impl Provider for AnthropicProvider {
 async fn pump(
     client: &Client,
     url: &str,
-    api_key: &str,
+    key: &mut crate::credentials::RequestKey<'_>,
     body: Value,
     sender: &UnboundedSender<AssistantEvent>,
 ) -> Result<()> {
-    let response = send_request(client, url, api_key, body).await?;
+    let response = match send_request(client, url, key, body.clone()).await {
+        Ok(response) => response,
+        // A gateway that only speaks the plain form rejects the whole request
+        // because of one unknown field. Retry once without cache markers rather
+        // than failing a session over an optimisation.
+        Err(error) if is_cache_rejection(&error) => {
+            send_request(client, url, key, without_cache_markers(body)).await?
+        }
+        Err(error) => return Err(error),
+    };
     let mut decoder = AnthropicDecoder::default();
     let mut open = true;
     sse::read_lines(response, STREAM_IDLE_TIMEOUT, |line| {
@@ -88,35 +111,28 @@ async fn pump(
 async fn send_request(
     client: &Client,
     url: &str,
-    api_key: &str,
+    key: &mut crate::credentials::RequestKey<'_>,
     body: Value,
 ) -> Result<reqwest::Response> {
-    let mut transient_retry = false;
+    let mut refreshed = false;
     loop {
-        let response = client
-            .post(url)
-            .header("x-api-key", api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body)
-            .send()
-            .await
-            .context("request to the model endpoint failed")?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
+        let current = key.current().to_string();
+        let result = retry::send(|| {
+            client
+                .post(url)
+                .header("x-api-key", &current)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .json(&body)
+        })
+        .await;
+        let error = match result {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        if refreshed || !retry::is_auth_failure(&error.to_string()) || !key.refresh().await? {
+            return Err(error);
         }
-        let text = response.text().await.unwrap_or_default();
-        if !transient_retry
-            && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-        {
-            transient_retry = true;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        }
-        bail!(
-            "model endpoint returned HTTP {status}: {}",
-            format_error_body(&text)
-        );
+        refreshed = true;
     }
 }
 
@@ -127,6 +143,39 @@ fn send_all(sender: &UnboundedSender<AssistantEvent>, events: Vec<AssistantEvent
         }
     }
     true
+}
+
+/// Whether the endpoint rejected the request because of `cache_control`.
+///
+/// Only a 400 counts: a 401/429/500 has nothing to do with the field, and
+/// retrying those without caching would hide the real error.
+fn is_cache_rejection(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    text.contains("http 400") && text.contains("cache_control")
+}
+
+/// The same request with the cache breakpoint removed.
+///
+/// A single text block collapses back to the plain string form, which is what
+/// endpoints predating prompt caching expect; anything else keeps the block
+/// list and only loses the marker.
+fn without_cache_markers(mut body: Value) -> Value {
+    let Some(blocks) = body.get_mut("system").and_then(Value::as_array_mut) else {
+        return body;
+    };
+    let single_text = blocks.len() == 1 && blocks[0].get("type") == Some(&json!("text"));
+    if single_text
+        && let Some(text) = blocks[0].get("text").cloned()
+    {
+        body["system"] = text;
+        return body;
+    }
+    for block in blocks {
+        if let Some(object) = block.as_object_mut() {
+            object.remove("cache_control");
+        }
+    }
+    body
 }
 
 /// Builds an Anthropic Messages request body.
@@ -224,7 +273,15 @@ fn build_request_body(model: &Model, request: &ChatRequest<'_>) -> Value {
         "stream": true,
     });
     if !request.system_prompt.is_empty() {
-        body["system"] = json!(request.system_prompt);
+        // Tools and system are the stable prefix of a session: one breakpoint
+        // on the system block caches both of them (the API orders the cacheable
+        // prefixes tools → system → messages). The transcript is deliberately
+        // left uncached — it changes on every turn.
+        body["system"] = json!([{
+            "type": "text",
+            "text": request.system_prompt,
+            "cache_control": { "type": "ephemeral" },
+        }]);
     }
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request
@@ -244,17 +301,21 @@ fn build_request_body(model: &Model, request: &ChatRequest<'_>) -> Value {
         body["temperature"] = json!(temperature);
     }
     if let Some(thinking) = model.thinking.as_deref() {
-        let budget = match thinking {
-            "minimal" => Some(1_024),
-            "low" => Some(2_048),
-            "medium" => Some(4_096),
-            "high" | "xhigh" | "max" => Some(8_192),
-            _ => None,
-        };
+        // `models.json` may tune a level for one model; the table below is the
+        // fallback, so behaviour for every shipped model stays as it was.
+        let budget = crate::models::ModelCatalog::global()
+            .thinking_budget_override(&model.id, thinking)
+            .or(match thinking {
+                "minimal" => Some(1_024),
+                "low" => Some(2_048),
+                "medium" => Some(4_096),
+                "high" | "xhigh" | "max" => Some(8_192),
+                _ => None,
+            });
         if let Some(budget) = budget {
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
             let max_tokens = body["max_tokens"].as_u64().unwrap_or(DEFAULT_MAX_TOKENS as u64);
-            body["max_tokens"] = json!(max_tokens.max(budget + 1_024));
+            body["max_tokens"] = json!(max_tokens.max(u64::from(budget) + 1_024));
             // Extended thinking requires the provider default temperature.
             if let Some(object) = body.as_object_mut() {
                 object.remove("temperature");
@@ -506,6 +567,7 @@ fn map_stop_reason(reason: &str) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::ToolSpec;
     use crate::ai::types::{AssistantMessage, ToolCall};
 
     fn decode(lines: &[&str]) -> Vec<AssistantEvent> {
@@ -644,12 +706,84 @@ mod tests {
             thinking: None,
         };
         let body = build_request_body(&model, &request);
-        assert_eq!(body["system"], "you are a test");
+        assert_eq!(body["system"][0]["text"], "you are a test");
+        assert_eq!(body["system"][0]["type"], "text");
+        // One breakpoint on the system block caches tools + system together.
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
         let wire = body["messages"].as_array().unwrap();
         assert_eq!(wire.len(), 3);
         assert_eq!(wire[1]["content"][1]["type"], "tool_use");
         assert_eq!(wire[2]["content"][0]["type"], "tool_result");
+    }
+
+    #[test]
+    fn the_cacheable_prefix_is_identical_between_turns() {
+        let model = Model {
+            id: "claude".to_string(),
+            base_url: "https://api.anthropic.com/v1".to_string(),
+            api_key: "key".to_string(),
+            max_tokens: None,
+            temperature: None,
+            thinking: None,
+        };
+        let tools = vec![ToolSpec {
+            name: "read".to_string(),
+            brief: None,
+            description: "read a file".to_string(),
+            parameters: json!({ "type": "object" }),
+        }];
+        let first = vec![Message::User {
+            content: "one".to_string(),
+            images: Vec::new(),
+            timestamp: 0,
+        }];
+        let second = vec![
+            first[0].clone(),
+            Message::User {
+                content: "two".to_string(),
+                images: Vec::new(),
+                timestamp: 1,
+            },
+        ];
+        let build = |messages: &[Message]| {
+            build_request_body(
+                &model,
+                &ChatRequest {
+                    system_prompt: "stable",
+                    messages,
+                    tools: &tools,
+                },
+            )
+        };
+        let a = build(&first);
+        let b = build(&second);
+        // Anything dynamic inside the cached prefix would silently turn every
+        // request into a cache miss.
+        assert_eq!(a["system"], b["system"]);
+        assert_eq!(a["tools"], b["tools"]);
+        assert_ne!(a["messages"], b["messages"], "the transcript still grows");
+    }
+
+    #[test]
+    fn cache_markers_are_dropped_for_a_plain_endpoint() {
+        let body = json!({
+            "system": [{ "type": "text", "text": "sys", "cache_control": { "type": "ephemeral" } }],
+            "messages": [],
+        });
+        assert_eq!(without_cache_markers(body)["system"], json!("sys"));
+    }
+
+    #[test]
+    fn a_400_about_cache_control_is_the_only_one_downgraded() {
+        let cache = anyhow::anyhow!(
+            "model endpoint returned HTTP 400 Bad Request: unrecognized field cache_control"
+        );
+        assert!(is_cache_rejection(&cache));
+        let auth = anyhow::anyhow!("model endpoint returned HTTP 401 Unauthorized: bad key");
+        assert!(!is_cache_rejection(&auth));
+        let other = anyhow::anyhow!("model endpoint returned HTTP 400 Bad Request: bad model");
+        assert!(!is_cache_rejection(&other));
     }
 
     #[test]

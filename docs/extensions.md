@@ -183,7 +183,7 @@ fn execute(...) -> ToolFuture;          // spawn_blocking + core.call
 - `core.call` 的 `summary` 进入模型上下文，`detail` 进入 `ToolOutput.details`；
 - `ok:false` 映射为 `ToolOutput::error`；
 - trap 后实例标记 poisoned，下次调用重建；
-- 单次调用有 fuel / epoch deadline（30s），内存上限 2 GiB（CVE 索引解析）。
+- 单次调用有 fuel / epoch deadline（30s），单实例内存默认 512 MiB（`--component-limit` 可改，wt.cve 解析索引时可调大）。
 
 ## 待做
 
@@ -191,7 +191,7 @@ fn execute(...) -> ToolFuture;          // spawn_blocking + core.call
 
 ## 非目标
 
-- 不实现 pi 的 TypeScript/jiti 进程内扩展。
+- 不实现进程内的 TypeScript / JS 扩展（宿主不嵌 JavaScript 运行时）。
 - 不执行任意原生代码。
 - 不提供无限制的文件系统或 socket 访问。
 

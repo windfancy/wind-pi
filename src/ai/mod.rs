@@ -5,6 +5,7 @@ pub mod bedrock;
 pub mod event;
 pub mod google;
 pub mod openai;
+pub mod retry;
 pub mod sse;
 pub mod types;
 
@@ -51,6 +52,20 @@ pub enum AnyProvider {
 }
 
 impl AnyProvider {
+    /// Installs the credential refresher on every backend that authenticates
+    /// with an API key.
+    ///
+    /// Bedrock signs requests with AWS credentials, not with `api_key`, so a
+    /// token helper has nothing to refresh there.
+    pub fn with_refresh(self, refresh: Option<crate::credentials::SharedKey>) -> Self {
+        match self {
+            Self::OpenAi(provider) => Self::OpenAi(provider.with_refresh(refresh)),
+            Self::Anthropic(provider) => Self::Anthropic(provider.with_refresh(refresh)),
+            Self::Google(provider) => Self::Google(provider.with_refresh(refresh)),
+            bedrock @ Self::Bedrock(_) => bedrock,
+        }
+    }
+
     /// Picks a provider from the explicit setting, or infers it from the base
     /// URL and model name (`auto`).
     pub fn for_model(provider: Option<&str>, base_url: &str, model: &str) -> Result<Self> {

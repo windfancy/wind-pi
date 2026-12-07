@@ -13,11 +13,40 @@ use crate::agent::summary::summarize_call;
 use crate::agent::{AgentConfig, AgentContext, AgentEvent, AgentListener, run_agent_loop};
 use crate::ai::AnyProvider;
 use crate::ai::types::{AssistantMessage, Message, ToolCall, now_millis};
-use crate::config::{Config, Mode, SessionChoice};
+use crate::config::{Config, Mode, SessionChoice, StoreChoice};
 use crate::prompt::{append_sections, build_system_prompt, load_context_files};
-use crate::session::SessionManager;
+use crate::session::{JsonlStore, SessionManager, SessionStore, SqliteStore};
 use crate::settings::Settings;
 use crate::tools::{ToolOutput, ToolRegistry};
+
+/// Writes one line to stdout, ignoring a closed pipe.
+///
+/// `println!` panics when stdout is gone, and stdout being gone is normal:
+/// `wind-pi --mode json … | head -1` closes the pipe while the run continues.
+/// A downstream reader that stopped listening is not a reason to print a panic
+/// and exit 101, so every write on the stdout path goes through here.
+fn emit_line(text: &str) {
+    let mut out = io::stdout();
+    let _ = writeln!(out, "{text}");
+    let _ = out.flush();
+}
+
+/// Writes text without a newline, for streamed deltas.
+fn emit_text(text: &str) {
+    let mut out = io::stdout();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+/// [`emit_line`] with `println!`-style formatting.
+///
+/// It exists so the JSON lines below read like the `println!` they replaced
+/// without inheriting the panic on a closed pipe.
+macro_rules! emit {
+    ($($arg:tt)*) => {
+        emit_line(&format!($($arg)*))
+    };
+}
 
 /// Runs the configured invocation.
 pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
@@ -49,7 +78,27 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
             &config.cwd,
         ),
     };
-    let mut session = open_session(&config, &sessions_dir)?;
+    // A fresh database on a directory that still holds JSONL sessions would
+    // look like "all my sessions are gone". Import is explicit, so say so.
+    let fresh_database =
+        config.store == StoreChoice::Sqlite && !sessions_dir.join("sessions.db").exists();
+    let legacy_sessions = if fresh_database {
+        legacy_session_count(&sessions_dir)
+    } else {
+        0
+    };
+    let store = session_store(&config, &sessions_dir)?;
+    let legacy_notice = (legacy_sessions > 0).then(|| {
+        format!(
+            "{legacy_sessions} JSONL session(s) in {} are not in the database; \
+             run `wind-pi sessions import` to copy them",
+            sessions_dir.display()
+        )
+    });
+    if let Some(notice) = &legacy_notice {
+        eprintln!("wind-pi: warning: {notice}");
+    }
+    let mut session = open_session(&config, &sessions_dir, store.clone())?;
     if let Some(name) = &config.session_name
         && let Some(session) = &mut session {
             session.set_name(name)?;
@@ -110,11 +159,16 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
         }
     }
     let tools = Arc::new(registry);
-    let provider = Arc::new(AnyProvider::for_model(
-        settings.provider.as_deref(),
-        &settings.base_url,
-        &settings.model,
-    )?);
+    let provider = Arc::new(
+        AnyProvider::for_model(
+            settings.provider.as_deref(),
+            &settings.base_url,
+            &settings.model,
+        )?
+        // A key from `api_key_command` is the one credential that can be
+        // fetched again, so an expired token no longer needs a restart.
+        .with_refresh(settings.key_refresh(&config.cwd)),
+    );
     let mut system_prompt = if let Some(custom) = &config.system_prompt {
         custom.clone()
     } else {
@@ -223,6 +277,8 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
                     settings,
                     tools,
                     provider,
+                    store,
+                    notices: legacy_notice.into_iter().collect(),
                     session,
                     system_prompt,
                     messages,
@@ -321,29 +377,60 @@ fn normalized_selection(selection: &crate::tools::ToolSelection) -> crate::tools
     }
 }
 
+/// Every `.jsonl` file directly inside a session directory.
+fn legacy_session_count(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.path().extension().and_then(|extension| extension.to_str()) == Some("jsonl")
+        })
+        .count()
+}
+
+/// The session backend selected on the command line or in settings.
+fn session_store(config: &Config, sessions_dir: &Path) -> Result<Arc<dyn SessionStore>> {
+    match config.store {
+        StoreChoice::Jsonl => Ok(Arc::new(JsonlStore::new(sessions_dir))),
+        StoreChoice::Sqlite => Ok(Arc::new(SqliteStore::open(
+            sessions_dir.join("sessions.db"),
+        )?)),
+    }
+}
+
 /// Opens or creates the session selected on the command line.
-fn open_session(config: &Config, sessions_dir: &Path) -> Result<Option<SessionManager>> {
+fn open_session(
+    config: &Config,
+    sessions_dir: &Path,
+    store: Arc<dyn SessionStore>,
+) -> Result<Option<SessionManager>> {
+    // The backend is already built by the caller; the directory is kept for
+    // the JSONL default and for the error path below.
+    let _ = sessions_dir;
+    let cwd = config.cwd.to_string_lossy();
     if config.fork.is_some() {
-        let source = match &config.session {
-            SessionChoice::Open(open) => SessionManager::find(sessions_dir, &config.cwd, open)?,
+        let source_id = match &config.session {
+            SessionChoice::Open(open) => store.find(&cwd, open)?,
             SessionChoice::None => bail!("--fork cannot be used with --no-session"),
-            _ => SessionManager::last_session(sessions_dir, &config.cwd)?
+            _ => store
+                .last(&cwd)?
                 .context("no session to fork in this directory")?,
         };
-        return SessionManager::fork(&source, &config.cwd, sessions_dir).map(Some);
+        let source = SessionManager::open_with(store.clone(), &source_id)?;
+        return source.fork_to(store, &config.cwd).map(Some);
     }
     match &config.session {
         SessionChoice::None => Ok(None),
-        SessionChoice::New => SessionManager::create(&config.cwd, sessions_dir, None).map(Some),
-        SessionChoice::Continue | SessionChoice::Resume => {
-            match SessionManager::last_session(sessions_dir, &config.cwd)? {
-                Some(path) => SessionManager::open(&path).map(Some),
-                None => SessionManager::create(&config.cwd, sessions_dir, None).map(Some),
-            }
-        }
+        SessionChoice::New => SessionManager::create_with(store, &config.cwd, None).map(Some),
+        SessionChoice::Continue | SessionChoice::Resume => match store.last(&cwd)? {
+            Some(id) => SessionManager::open_with(store, &id).map(Some),
+            None => SessionManager::create_with(store, &config.cwd, None).map(Some),
+        },
         SessionChoice::Open(reference) => {
-            let path = SessionManager::find(sessions_dir, &config.cwd, reference)?;
-            SessionManager::open(&path).map(Some)
+            let id = store.find(&cwd, reference)?;
+            SessionManager::open_with(store, &id).map(Some)
         }
     }
 }
@@ -377,9 +464,9 @@ async fn run_once(
                 &tool_context,
             )
             .await;
-        print!("{}", output.text);
+        emit_text(&output.text);
         if !output.text.ends_with('\n') {
-            println!();
+            emit_text("\n");
         }
         if output.is_error {
             bail!("command failed");
@@ -465,13 +552,12 @@ struct ConsoleListener {
 
 impl AgentListener for ConsoleListener {
     fn on_text_delta(&mut self, delta: &str) {
-        print!("{delta}");
-        let _ = io::stdout().flush();
+        emit_text(delta);
     }
 
     fn on_assistant_message(&mut self, message: &AssistantMessage) {
         if message.tool_calls().is_empty() {
-            println!();
+            emit_text("\n");
             if message.usage.total() > 0 {
                 eprintln!("[{}]", message.usage.summary());
             }
@@ -524,7 +610,7 @@ async fn run_json(
     if let Some(session) = &session {
         let header = serde_json::to_string(&session.lock().expect("session lock").header())
             .context("could not encode the session header")?;
-        println!("{header}");
+        emit_line(&header);
     }
 
     let mut agent_context = AgentContext { messages };
@@ -625,7 +711,7 @@ async fn run_rpc(
         let command: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(error) => {
-                println!(
+                emit!(
                     "{}",
                     json!({
                         "type": "response",
@@ -649,7 +735,7 @@ async fn run_rpc(
         match command_type.as_str() {
             "prompt" => {
                 let Some(message) = message_text else {
-                    println!(
+                    emit!(
                         "{}",
                         json!({
                             "type": "response",
@@ -661,7 +747,7 @@ async fn run_rpc(
                     continue;
                 };
                 if running.load(std::sync::atomic::Ordering::SeqCst) {
-                    println!(
+                    emit!(
                         "{}",
                         json!({
                             "type": "response",
@@ -733,11 +819,11 @@ async fn run_rpc(
                     .await;
                     running.store(false, std::sync::atomic::Ordering::SeqCst);
                     match result {
-                        Ok(()) => println!(
+                        Ok(()) => emit!(
                             "{}",
                             json!({ "type": "response", "command": "prompt", "success": true })
                         ),
-                        Err(error) => println!(
+                        Err(error) => emit!(
                             "{}",
                             json!({
                                 "type": "response",
@@ -757,7 +843,7 @@ async fn run_rpc(
                     }
                     None => false,
                 };
-                println!(
+                emit!(
                     "{}",
                     json!({
                         "type": "response",
@@ -769,7 +855,7 @@ async fn run_rpc(
             }
             "steer" | "follow_up" => {
                 let Some(message) = message_text else {
-                    println!(
+                    emit!(
                         "{}",
                         json!({
                             "type": "response",
@@ -790,7 +876,7 @@ async fn run_rpc(
                 } else {
                     queue.follow_up(user);
                 }
-                println!(
+                emit!(
                     "{}",
                     json!({ "type": "response", "command": command_type, "success": true })
                 );
@@ -799,14 +885,14 @@ async fn run_rpc(
                 if let Some(token) = &cancel {
                     token.cancel();
                 }
-                println!(
+                emit!(
                     "{}",
                     json!({ "type": "response", "command": "shutdown", "success": true })
                 );
                 return Ok(());
             }
             other => {
-                println!(
+                emit!(
                     "{}",
                     json!({
                         "type": "response",
@@ -935,6 +1021,40 @@ mod output_tests {
             "date: {date}"
         );
         assert_eq!(date, crate::session::today_stamp());
+    }
+
+    #[test]
+    fn the_default_store_is_sqlite() {
+        let crate::config::Invocation::Run(config) =
+            crate::config::parse(Vec::<String>::new()).unwrap()
+        else {
+            panic!("no arguments is a run");
+        };
+        assert_eq!(config.store, StoreChoice::Sqlite);
+    }
+
+    /// `--store sqlite` must pick the database backend and create it inside
+    /// the session directory, with no per-session file.
+    #[test]
+    fn the_store_choice_selects_the_backend() {
+        let dir = crate::test_support::temp_dir("cli-store-choice");
+        let crate::config::Invocation::Run(config) = crate::config::parse([
+            "--store".to_string(),
+            "sqlite".to_string(),
+            "--session-dir".to_string(),
+            dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap()
+        else {
+            panic!("these arguments are a run");
+        };
+        let store = session_store(&config, &dir).unwrap();
+        let session = SessionManager::create_with(store.clone(), &config.cwd, None).unwrap();
+        assert!(dir.join("sessions.db").is_file());
+        assert!(store.location(session.id()).is_none());
+        let reopened = SessionManager::open_with(store, session.id()).unwrap();
+        assert_eq!(reopened.id(), session.id());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

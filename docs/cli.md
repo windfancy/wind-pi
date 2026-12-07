@@ -59,6 +59,7 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `--session <id\|path>` | 打开指定会话（ID 前缀或文件路径） |
 | `--no-session` | 不持久化 |
 | `--session-dir <dir>` | 会话目录（默认 `<cwd>/sessions`） |
+| `--store <backend>` | 会话后端：`sqlite`（默认，`<session_dir>/sessions.db`，WAL，多实例可同时写）或 `jsonl` |
 | `--fork <id\|path>` | 从已有会话复制出新会话 |
 | `--name <name>` | 设置会话名 |
 
@@ -145,6 +146,19 @@ wind-pi auth status [--json]
 - `check`：是否已配置；未配置时退出码 1。`--json` 输出结构化结果。
 - `status`：provider/model/base URL/掩码 key/配置路径。
 
+## sessions 子命令
+
+```
+wind-pi sessions import [--from <dir>] [--into <db>] [--dry-run]
+```
+
+把 JSONL 会话目录迁入 SQLite 库（默认后端）。`--from` 默认 `<cwd>/sessions`，
+`--into` 默认 `<from>/sessions.db`；目标库里已有的 id 跳过，所以重复执行安全，
+部分失败后直接重跑即可。`--dry-run` 只报告不写。有失败文件时退出码 1。
+
+在还有 JSONL 文件、而库为空的目录里首次启动，会在 stderr（TUI 里是 notice）
+提醒运行这条命令，而不是静默地看起来没有会话。
+
 ## config 子命令
 
 ```
@@ -192,8 +206,6 @@ wind-pi config setup
 | `GITHUB_API_URL` | `/share` 的 API 地址覆盖 |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` | Bedrock |
 
-旧名 `PI_RUST_*`（改名前的前缀）仍被接受，优先级低于同名 `WIND_PI_*`。
-
 优先级：命令行 > 环境变量 > 项目 settings > 全局 settings > 内置默认。
 
 ## 退出码
@@ -202,6 +214,17 @@ wind-pi config setup
 | --- | --- |
 | 0 | 成功 |
 | 1 | 错误（缺 key、provider 失败、`auth check` 未配置等） |
+
+## 管道
+
+- stdout 只放结果：`text` 模式是回答与 `!command` 输出，`json`/`rpc` 模式是每行一个 JSON 对象；诊断、进度、warning 全写 stderr。
+- **下游关掉管道不算错误**：`wind-pi --mode json … | head -1` 中途关闭读取端时，进程不 panic、退出码仍是 0，不会输出栈回溯。
+- 非 TTY 的 stdin 不会让程序卡住：一次性模式不读 stdin（`!command` 的输入来自参数），`rpc` 模式读到 EOF 即结束。
+
+```bash
+wind-pi --mode json "列出 tools 目录" | head -3
+wind-pi --mode json "..." | jq -r 'select(.type=="message_end")'
+```
 
 ## 示例
 

@@ -21,6 +21,35 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  weight:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - run: cargo build --release
+      # A predictable weight is part of what this tool promises: a single
+      # binary with no runtime, a startup that does not phone home, and a
+      # dependency list that only grows on purpose. Both numbers are budgets,
+      # not measurements of today — raise them here when the growth is intended.
+      - name: Binary size budget
+        run: |
+          size=$(stat -c%s target/release/wind-pi)
+          echo "release binary: ${size} bytes"
+          if [ "$size" -gt 31457280 ]; then
+            echo "::error::the release binary exceeds the 30 MiB budget"
+            exit 1
+          fi
+      - name: Dependency budget
+        run: |
+          count=$(cargo tree --depth 1 --prefix none | grep -v '^wind-pi ' | sort -u | grep -c .)
+          echo "top-level dependencies: ${count}"
+          if [ "$count" -gt 30 ]; then
+            echo "::error::a new top-level dependency needs its own justification in the PR"
+            exit 1
+          fi
+
   package:
     needs: test
     runs-on: ubuntu-latest

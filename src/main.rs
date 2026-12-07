@@ -77,6 +77,28 @@ async fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("sessions") {
+        match args.get(1).map(String::as_str) {
+            Some("import") => {
+                let Some(command) = wind_pi::session::import::parse_args(&args[2..])? else {
+                    print!("{}", wind_pi::session::import::HELP);
+                    return Ok(());
+                };
+                let code = wind_pi::session::import::run(command)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            Some("-h" | "--help") | None => print!("{}", wind_pi::session::import::HELP),
+            Some(other) => {
+                anyhow::bail!(
+                    "unknown sessions command: {other}\n\n{}",
+                    wind_pi::session::import::HELP
+                );
+            }
+        }
+        return Ok(());
+    }
 
     // Settings are loaded before parsing so a saved option behaves exactly like
     // its command-line flag; explicit arguments still win.

@@ -68,21 +68,40 @@ async fn run_loop<P: Provider>(
             stream_with_retry(provider, model, config, context, &tool_specs).await?;
 
         let mut builder = ResponseBuilder::default();
+        let mut aborted = false;
         loop {
             tokio::select! {
                 biased;
-                _ = config.cancel.cancelled() => bail!("aborted"),
+                _ = config.cancel.cancelled() => {
+                    aborted = true;
+                    break;
+                }
                 event = events.recv() => match event {
                     Some(event) => builder.apply(event, listener)?,
                     None => break,
                 },
             }
         }
-        if builder.stop_reason.is_none() {
-            bail!("the model stream ended before the response was complete");
+        if aborted {
+            builder.mark_incomplete("aborted", StopReason::Aborted);
+        } else if builder.stop_reason.is_none() {
+            // The stream closed without a completion marker. Keep what arrived
+            // and mark it, instead of discarding a turn that may already hold
+            // the user's answer.
+            builder.mark_incomplete(
+                "the model stream ended before the response was complete",
+                StopReason::Error,
+            );
         }
 
         let message = builder.finish(provider.name(), model);
+        // A failure that produced nothing is just a failure: appending an empty
+        // assistant message would only add noise to the transcript.
+        if message.content.is_empty()
+            && let Some(reason) = message.error_message.as_deref()
+        {
+            bail!("{reason}");
+        }
         let tool_calls = message.tool_calls();
         let assistant_entry = Message::Assistant(message.clone());
         context.messages.push(assistant_entry.clone());
@@ -357,10 +376,17 @@ struct ResponseBuilder {
     pending: HashMap<usize, PendingToolCall>,
     stop_reason: Option<StopReason>,
     usage: Usage,
+    /// Why the response is incomplete, if it is.
+    failure: Option<String>,
 }
 
 impl ResponseBuilder {
     fn apply(&mut self, event: AssistantEvent, listener: &mut dyn AgentListener) -> Result<()> {
+        // Everything after a failure is noise: the provider reports one error
+        // and then closes the stream.
+        if self.failure.is_some() {
+            return Ok(());
+        }
         match event {
             AssistantEvent::TextDelta { delta } => {
                 listener.on_event(AgentEvent::TextDelta { delta: &delta });
@@ -406,9 +432,27 @@ impl ResponseBuilder {
                 self.stop_reason = Some(stop_reason);
                 self.usage = usage;
             }
-            AssistantEvent::Error { message } => bail!("{message}"),
+            AssistantEvent::Error { message } => {
+                self.mark_incomplete(&message, StopReason::Error);
+            }
         }
         Ok(())
+    }
+
+    /// Ends the response early while keeping what already arrived.
+    ///
+    /// Tool calls are dropped on purpose: a call whose arguments may have been
+    /// cut off must not reach the transcript, because the next request would
+    /// then carry a `tool_call` that never produces a result and every provider
+    /// rejects that shape.
+    fn mark_incomplete(&mut self, reason: &str, stop_reason: StopReason) {
+        if self.failure.is_none() {
+            self.failure = Some(reason.to_string());
+        }
+        self.stop_reason = Some(stop_reason);
+        self.content
+            .retain(|content| !matches!(content, Content::ToolCall(_)));
+        self.pending.clear();
     }
 
     fn finish(self, provider: &str, model: &Model) -> AssistantMessage {
@@ -418,7 +462,7 @@ impl ResponseBuilder {
             model: model.id.clone(),
             usage: self.usage,
             stop_reason: self.stop_reason.unwrap_or(StopReason::Stop),
-            error_message: None,
+            error_message: self.failure,
             timestamp: now_millis(),
         }
     }
@@ -462,7 +506,7 @@ mod tests {
     use crate::tools::write::WriteTool;
     use crate::tools::{Tool, ToolFuture};
 
-    /// A provider that replays scripted event batches, like pi's faux provider.
+    /// A provider that replays scripted event batches, one batch per request.
     struct ScriptedProvider {
         scripts: Mutex<VecDeque<Vec<AssistantEvent>>>,
     }
@@ -828,6 +872,113 @@ mod tests {
 
         assert!(error.to_string().contains("upstream failed"));
         assert!(context.messages.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn keeps_partial_text_when_the_stream_breaks() {
+        let dir = unique_dir("partial");
+        let provider = ScriptedProvider::new(vec![vec![
+            AssistantEvent::TextDelta {
+                delta: "half an answer".to_string(),
+            },
+            AssistantEvent::Error {
+                message: "connection reset".to_string(),
+            },
+        ]]);
+        let tools = ToolRegistry::new(vec![]);
+        let mut context = AgentContext::new();
+        let mut listener = Recorder::default();
+
+        let error = run_agent_loop(
+            &provider,
+            &test_model(),
+            &tools,
+            &config(&dir, 5),
+            &mut context,
+            &mut listener,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("connection reset"));
+        assert_eq!(context.messages.len(), 1, "the partial turn is kept");
+        let Message::Assistant(message) = &context.messages[0] else {
+            panic!("expected an assistant message");
+        };
+        assert_eq!(message.text(), "half an answer");
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(message.error_message.as_deref(), Some("connection reset"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_broken_stream_never_leaves_a_call_without_its_result() {
+        let dir = unique_dir("partial-call");
+        // A complete call arrives, then the stream dies. Executing it would put
+        // a `tool_call` in the transcript with no result behind it, which every
+        // provider rejects on the next request.
+        let provider = ScriptedProvider::new(vec![vec![
+            AssistantEvent::ToolCallStart {
+                index: 0,
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+            },
+            AssistantEvent::ToolCallEnd {
+                index: 0,
+                arguments: json!({ "path": "a.txt" }).to_string(),
+            },
+            AssistantEvent::Error {
+                message: "connection reset".to_string(),
+            },
+        ]]);
+        let tools = ToolRegistry::new(vec![]);
+        let mut context = AgentContext::new();
+        let mut listener = Recorder::default();
+
+        let _ = run_agent_loop(
+            &provider,
+            &test_model(),
+            &tools,
+            &config(&dir, 5),
+            &mut context,
+            &mut listener,
+        )
+        .await
+        .unwrap_err();
+
+        // Nothing arrived but the call itself, so nothing is kept at all.
+        assert!(context.messages.is_empty(), "empty turns are not appended");
+        assert!(listener.tool_calls.is_empty(), "the call was never executed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_without_a_marker_keeps_its_text() {
+        let dir = unique_dir("no-marker");
+        let provider = ScriptedProvider::new(vec![vec![AssistantEvent::TextDelta {
+            delta: "truncated".to_string(),
+        }]]);
+        let tools = ToolRegistry::new(vec![]);
+        let mut context = AgentContext::new();
+        let mut listener = Recorder::default();
+
+        let error = run_agent_loop(
+            &provider,
+            &test_model(),
+            &tools,
+            &config(&dir, 5),
+            &mut context,
+            &mut listener,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("before the response was complete"));
+        let Message::Assistant(message) = &context.messages[0] else {
+            panic!("expected an assistant message");
+        };
+        assert_eq!(message.text(), "truncated");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,6 +1,6 @@
 # wind-pi 文档
 
-wind-pi 是用 Rust 复刻 pi 核心功能的极简编码智能体。本文档描述当前实现的行为，不描述计划中的功能（计划见 [roadmap.md](roadmap.md)）。
+wind-pi 是用 Rust 写的极简编码智能体：单二进制、无运行时依赖、启动不联网。本文档描述当前实现的行为，不描述计划中的功能（计划见 [roadmap.md](roadmap.md)）。
 
 ## 阅读顺序
 
@@ -17,14 +17,15 @@ wind-pi 是用 Rust 复刻 pi 核心功能的极简编码智能体。本文档�
 | [mcp.md](mcp.md) | MCP 服务器与项目信任 |
 | [memory.md](memory.md) | 跨会话记忆：开关、文件格式、写入时机与命令 |
 | [extensions.md](extensions.md) | WASM 组件工具（Phase 2：网络/存储能力） |
+| [boundaries.md](boundaries.md) | 三层边界：信任（加载什么）、Scope（目标在哪）、隔离（执行时被限制了什么） |
 | [development.md](development.md) | 构建、测试、CI、代码地图、调试 |
-| [roadmap.md](roadmap.md) | 与 pi 的差距、已完成/待办、已知限制 |
+| [roadmap.md](roadmap.md) | 能力边界（做什么、不做什么、为什么）、后续计划、已知限制 |
 
 ## 快速约定
 
 - 二进制名：`wind-pi`。
 - 配置目录：默认 **exe 所在目录**（`config.json`、`skills/`、`components/` 与程序同级），可被 `WIND_PI_HOME` 覆盖；不可写时回退到 `~/.wind-pi`、`%APPDATA%\wind-pi` 或当前目录的 `.wind-pi`。
 - 交互界面：TUI（默认）；`--mode json|rpc` 用于自动化。
-- 消息、会话、事件格式尽量对齐 pi（camelCase、content blocks、`toolResult` 角色、JSONL 树）。
+- 消息与会话格式：camelCase 字段、content blocks、`toolResult` 角色、JSONL 树；格式一改就是会话不兼容，因此按协议对待。
 - 项目资源（settings、MCP、组件、skills）需要信任后才加载。
 - 依赖全部精确固定版本；CI 在 `.github/workflows/ci.yml`。

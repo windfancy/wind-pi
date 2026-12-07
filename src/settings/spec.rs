@@ -99,6 +99,7 @@ pub enum SettingKey {
     Provider,
     BaseUrl,
     ApiKey,
+    ApiKeyCommand,
     MaxTokens,
     Temperature,
     Thinking,
@@ -150,15 +151,16 @@ pub enum SettingKey {
 }
 
 /// Index just past each group's last key. Must match [`SettingKey::ALL`].
-const GROUP_ENDS: [usize; 5] = [14, 30, 41, 45, 49];
+const GROUP_ENDS: [usize; 5] = [15, 31, 42, 46, 50];
 
 impl SettingKey {
-    pub const ALL: [SettingKey; 49] = [
+    pub const ALL: [SettingKey; 50] = [
         SettingKey::Model,
         SettingKey::ModelProfile,
         SettingKey::Provider,
         SettingKey::BaseUrl,
         SettingKey::ApiKey,
+        SettingKey::ApiKeyCommand,
         SettingKey::MaxTokens,
         SettingKey::Temperature,
         SettingKey::Thinking,
@@ -293,6 +295,7 @@ impl SettingKey {
     pub fn kind(self) -> Kind {
         match self {
             SettingKey::ApiKey => Kind::Secret,
+            SettingKey::ApiKeyCommand => Kind::Text,
             SettingKey::Model
             | SettingKey::ModelProfile
             | SettingKey::Provider
@@ -336,6 +339,7 @@ impl SettingKey {
             SettingKey::Provider => "Provider",
             SettingKey::BaseUrl => "Base URL",
             SettingKey::ApiKey => "API Key",
+            SettingKey::ApiKeyCommand => "API Key command",
             SettingKey::MaxTokens => "Max tokens",
             SettingKey::Temperature => "Temperature",
             SettingKey::Thinking => "Thinking",
@@ -391,6 +395,7 @@ impl SettingKey {
             SettingKey::Provider => settings.provider.clone().unwrap_or_default(),
             SettingKey::BaseUrl => settings.base_url.clone(),
             SettingKey::ApiKey => settings.api_key.clone(),
+            SettingKey::ApiKeyCommand => settings.api_key_command.clone().unwrap_or_default(),
             SettingKey::MaxTokens => optional_number(settings.max_tokens),
             SettingKey::Temperature => optional_number(settings.temperature),
             SettingKey::Thinking => settings.thinking.clone().unwrap_or_default(),
@@ -469,6 +474,15 @@ impl SettingKey {
             }
             SettingKey::ApiKey => {
                 settings.api_key = raw.trim().to_string();
+                Ok(())
+            }
+            SettingKey::ApiKeyCommand => {
+                let trimmed = raw.trim();
+                settings.api_key_command = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
                 Ok(())
             }
             SettingKey::MaxTokens => number(&mut settings.max_tokens, raw, "max tokens"),

@@ -86,6 +86,7 @@ Keys:
   Pasting multi-line text joins it with spaces
   Ctrl+Up / Ctrl+Down scroll the transcript
   Ctrl+O toggles full tool output, Tab expands the transcript tools
+  Ctrl+G opens the composed prompt in $VISUAL / $EDITOR
   Enter applies the highlighted completion when the menu is open";
 
 const HOTKEYS: &str = "Keys:
@@ -100,6 +101,7 @@ const HOTKEYS: &str = "Keys:
   PageUp/PageDown scroll
   Ctrl+Home / Ctrl+End top / bottom
   Ctrl+L clear transcript
+  Ctrl+G edit the prompt in $VISUAL / $EDITOR
   Ctrl+C abort / clear / quit";
 
 /// One visible transcript entry.
@@ -321,6 +323,8 @@ pub enum Action {
     SetName(String),
     NewSession,
     Compact,
+    /// Hand the composed prompt to `$EDITOR` and take the result back.
+    ExternalEditor,
     Shell(String),
     Export(Option<String>),
     Clone,
@@ -609,19 +613,6 @@ impl App {
                     self.apply_completion();
                     return Action::None;
                 }
-                KeyCode::PageUp => {
-                    if let Some(completion) = &mut self.completion {
-                        completion.index = completion.index.saturating_sub(5);
-                    }
-                    return Action::None;
-                }
-                KeyCode::PageDown => {
-                    if let Some(completion) = &mut self.completion {
-                        completion.index =
-                            (completion.index + 5).min(completion.items.len().saturating_sub(1));
-                    }
-                    return Action::None;
-                }
                 KeyCode::Tab => {
                     self.apply_completion();
                     return Action::None;
@@ -670,6 +661,12 @@ impl App {
                 self.expand_tools = !self.expand_tools;
                 self.mark_dirty();
                 Action::None
+            }
+            _ if self.keys.matches(KeyAction::ExternalEditor, &key) => {
+                // The arm sits with the other actions, above character input:
+                // a prompt being composed is exactly when this is useful, so it
+                // must not be swallowed as a literal `ctrl+g`.
+                Action::ExternalEditor
             }
             KeyCode::Tab => {
                 self.expand_tools = !self.expand_tools;
@@ -724,17 +721,11 @@ impl App {
                 let text = self.input.take();
                 self.submit(text)
             }
-            KeyCode::Char(character) if !control => {
-                self.input.insert_char(character);
-                self.update_completion();
-                Action::None
-            }
             KeyCode::Backspace => {
                 self.input.backspace();
                 self.update_completion();
                 Action::None
-            }
-            KeyCode::Delete => {
+            }            KeyCode::Delete => {
                 self.input.delete();
                 self.update_completion();
                 Action::None
@@ -789,6 +780,14 @@ impl App {
             }
             _ if self.keys.matches(KeyAction::ScrollPageDown, &key) => {
                 self.scroll_down(10);
+                Action::None
+            }
+            // Character input comes last: a binding the user moved onto a plain
+            // character (`k` for line-up, say) has to reach its action, and an
+            // arm above it would turn every such keystroke into text.
+            KeyCode::Char(character) if !control => {
+                self.input.insert_char(character);
+                self.update_completion();
                 Action::None
             }
             _ => Action::None,
@@ -1804,6 +1803,11 @@ impl App {
     }
 
     /// Recomputes the completion popup from the current input.
+    /// Recomputes the completion menu after the text changed.
+    pub(crate) fn refresh_completion(&mut self) {
+        self.update_completion();
+    }
+
     fn update_completion(&mut self) {
         self.completion = None;
         let text = self.input.text();
@@ -3943,6 +3947,17 @@ mod completion_tests {
     }
 
     #[test]
+    fn ctrl_g_asks_for_the_external_editor() {
+        let mut app = new_app();
+        type_text(&mut app, "half a prompt");
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::ExternalEditor), "{action:?}");
+        // The prompt stays in the input box: the editor result replaces it, it
+        // never submits on its own.
+        assert_eq!(app.input.text(), "half a prompt");
+    }
+
+    #[test]
     fn switching_profiles_replaces_the_endpoint_and_the_key() {
         let dir = crate::test_support::temp_dir("app-profiles");
         let mut settings = Settings {
@@ -4100,5 +4115,30 @@ mod completion_tests {
         let completion = app.completion.as_ref().expect("command candidates");
         assert!(completion.items.iter().any(|item| item == "/settings"));
         assert!(completion.items.iter().any(|item| item == "/quit"));
+    }
+
+    #[test]
+    fn a_scroll_binding_on_a_plain_character_still_scrolls() {
+        let dir = crate::test_support::temp_dir("app-char-binding");
+        let path = dir.join("keybindings.json");
+        std::fs::write(&path, r#"{"app.scroll.pageDown": "n"}"#).unwrap();
+        let (keys, warnings) = KeyBindings::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut app = new_app();
+        app.set_keybindings(keys);
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.scroll, 10);
+        assert!(app.input.text().is_empty(), "the prompt must not eat the key");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_keys_scroll_the_transcript_while_completions_are_open() {
+        let mut app = new_app();
+        type_text(&mut app, "/thi");
+        assert!(app.completion.is_some());
+        app.handle_key(key(KeyCode::PageDown));
+        assert_eq!(app.scroll, 10);
+        assert!(app.completion.is_some(), "the list stays open");
     }
 }

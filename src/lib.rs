@@ -1,13 +1,14 @@
-//! wind-pi: a minimal coding agent in Rust, modeled on pi.
+//! wind-pi: a minimal coding agent in Rust.
 //!
-//! The layers mirror pi's packages: `ai` (messages, models, streaming providers),
-//! `agent` (the tool-calling loop), `tools` (file and shell tools), plus the CLI.
+//! The layers are `ai` (messages, models, streaming providers), `agent` (the
+//! tool-calling loop), `tools` (file and shell tools), plus the CLI.
 
 pub mod agent;
 pub mod auth;
 pub mod ai;
 pub mod cli;
 pub mod compaction;
+pub mod credentials;
 pub mod input;
 pub mod keybindings;
 pub mod mcp;

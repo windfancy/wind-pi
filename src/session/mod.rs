@@ -1,9 +1,22 @@
-//! Persistent sessions: pi-compatible JSONL files with an entry tree.
+//! Persistent sessions: an entry tree with a pluggable store.
+//!
+//! The domain here — entries, branched transcripts, exports — knows nothing
+//! about files or rows. Everything that persists goes through
+//! [`SessionStore`]; [`JsonlStore`] is the file backend and the default.
+
+pub mod import;
+pub mod jsonl;
+pub mod sqlite;
+pub mod store;
+
+pub use jsonl::JsonlStore;
+pub use sqlite::SqliteStore;
+pub use store::{SessionData, SessionId, SessionStore, StoreError};
 
 use std::collections::HashMap;
-use std::fs::{OpenOptions, read_to_string};
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -11,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ai::types::{Message, now_millis};
 
-/// Current session format version, matching pi's tree format.
+/// Current session format version.
 pub const SESSION_VERSION: u32 = 3;
 
 /// First line of a session file; metadata only, not part of the entry tree.
@@ -26,7 +39,8 @@ pub struct SessionHeader {
     #[serde(rename = "parentSession", skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
     /// Active leaf after a `/tree` checkout. Cleared by the next append, which
-    /// makes the last entry the leaf again. pi ignores this field.
+    /// makes the last entry the leaf again. A reader that does not know the
+    /// field ignores it.
     #[serde(rename = "leafId", skip_serializing_if = "Option::is_none")]
     pub leaf_id: Option<String>,
 }
@@ -130,12 +144,17 @@ fn entry_summary(data: &EntryData) -> String {
     }
 }
 
-/// A session loaded from disk, with its active branch and file path.
+/// A session held in memory, with its active branch and its store.
+///
+/// `path` is the backend location, for display and export. A database backend
+/// has no per-session path, so callers that only need identity use
+/// [`SessionManager::id`].
 pub struct SessionManager {
-    path: PathBuf,
-    header: SessionHeader,
-    entries: Vec<SessionEntry>,
+    store: Arc<dyn SessionStore>,
+    id: SessionId,
+    data: SessionData,
     leaf: Option<String>,
+    path: PathBuf,
 }
 
 /// One row in a session listing.
@@ -163,65 +182,67 @@ impl SessionManager {
     /// Every project shares one flat directory, so the session name has to carry
     /// the whole story: `2026-01-01_09-30-15_1a2b3c4d.jsonl`.
     pub fn create(cwd: &Path, sessions_dir: &Path, parent: Option<&Path>) -> Result<Self> {
-        std::fs::create_dir_all(sessions_dir)
-            .with_context(|| format!("could not create {}", sessions_dir.display()))?;
+        let store: Arc<dyn SessionStore> = Arc::new(JsonlStore::new(sessions_dir));
+        Self::create_with(store, cwd, parent)
+    }
+
+    /// Creates a session in an explicitly chosen backend.
+    pub fn create_with(
+        store: Arc<dyn SessionStore>,
+        cwd: &Path,
+        parent: Option<&Path>,
+    ) -> Result<Self> {
         let id = session_id();
-        let timestamp = ms_to_iso(now_millis());
-        let path = sessions_dir.join(format!("{}_{}.jsonl", file_stamp(), slug(&id)));
         let header = SessionHeader {
             kind: "session".to_string(),
             version: SESSION_VERSION,
-            id,
-            timestamp,
+            id: id.clone(),
+            timestamp: ms_to_iso(now_millis()),
             cwd: cwd.to_string_lossy().into_owned(),
             parent_session: parent.map(|path| path.to_string_lossy().into_owned()),
             leaf_id: None,
         };
-        let line = serde_json::to_string(&header).context("could not encode the session header")?;
-        std::fs::write(&path, format!("{line}\n"))
-            .with_context(|| format!("could not write {}", path.display()))?;
+        let id = store.create(&header)?;
+        let path = store.location(&id).unwrap_or_default();
         Ok(Self {
-            path,
-            header,
-            entries: Vec::new(),
+            store,
+            id,
+            data: SessionData {
+                header,
+                entries: Vec::new(),
+                version: 0,
+            },
             leaf: None,
+            path,
         })
     }
 
     /// Loads an existing session file.
     pub fn open(path: &Path) -> Result<Self> {
-        let text = read_to_string(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
-        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-        let header_line = lines
-            .next()
-            .with_context(|| format!("{} is empty", path.display()))?;
-        let header: SessionHeader = serde_json::from_str(header_line)
-            .with_context(|| format!("could not parse the session header in {}", path.display()))?;
-        if header.kind != "session" {
-            bail!("{} is not a session file", path.display());
-        }
-        let mut entries = Vec::new();
-        for (index, line) in lines.enumerate() {
-            let entry: SessionEntry = serde_json::from_str(line).with_context(|| {
-                format!(
-                    "could not parse entry {} in {}",
-                    index + 1,
-                    path.display()
-                )
-            })?;
-            entries.push(entry);
-        }
-        let leaf = header
+        let header = read_header(path)
+            .with_context(|| format!("could not read the header of {}", path.display()))?;
+        let sessions_dir = path.parent().unwrap_or(Path::new("."));
+        let store: Arc<dyn SessionStore> = Arc::new(JsonlStore::new(sessions_dir));
+        Self::open_with(store, &header.id)
+    }
+
+    /// Loads a session from an explicitly chosen backend.
+    pub fn open_with(store: Arc<dyn SessionStore>, id: &str) -> Result<Self> {
+        let id = id.to_string();
+        let data = store.load(&id)?;
+        let leaf = data
+            .header
             .leaf_id
             .clone()
-            .filter(|id| entries.iter().any(|entry| entry.id == *id))
-            .or_else(|| entries.last().map(|entry| entry.id.clone()));
+            .filter(|leaf| data.entries.iter().any(|entry| entry.id == *leaf))
+            .or_else(|| data.entries.last().map(|entry| entry.id.clone()));
+        let path = store.location(&id).unwrap_or_default();
         Ok(Self {
-            path: path.to_path_buf(),
-            header,
-            entries,
+            store,
+            id,
+            data,
             leaf,
+            path,
         })
     }
 
@@ -238,49 +259,75 @@ impl SessionManager {
 
     /// Appends a prepared entry; used by `append` and `fork`.
     fn write_entry(&mut self, entry: SessionEntry) -> Result<()> {
-        let line = serde_json::to_string(&entry).context("could not encode a session entry")?;
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .with_context(|| format!("could not append to {}", self.path.display()))?;
-        writeln!(file, "{line}")
-            .with_context(|| format!("could not append to {}", self.path.display()))?;
+        let version = self.store.append(&self.id, &entry, self.data.version)?;
+        self.data.version = version;
         self.leaf = Some(entry.id.clone());
-        self.entries.push(entry);
+        self.data.entries.push(entry);
         // A recorded checkout leaf is only needed until the next append; after
         // that the last entry is the leaf again, so drop it before it goes stale.
-        if self.header.leaf_id.is_some() {
-            self.header.leaf_id = None;
-            self.rewrite()?;
+        if self.data.header.leaf_id.is_some() {
+            self.data.header.leaf_id = None;
+            self.sync_header()?;
         }
         Ok(())
     }
 
-    /// Rewrites the header and entries; used to persist the active leaf.
-    fn rewrite(&self) -> Result<()> {
-        let mut text = serde_json::to_string(&self.header)
-            .context("could not encode the session header")?;
-        text.push('\n');
-        for entry in &self.entries {
-            text.push_str(&serde_json::to_string(entry).context("could not encode a session entry")?);
-            text.push('\n');
-        }
-        let temp = self.path.with_extension("jsonl.tmp");
-        std::fs::write(&temp, text).with_context(|| format!("could not write {}", temp.display()))?;
-        std::fs::rename(&temp, &self.path)
-            .with_context(|| format!("could not replace {}", self.path.display()))
+    /// Persists the active leaf through the store.
+    fn sync_header(&mut self) -> Result<()> {
+        let version = self
+            .store
+            .set_leaf(&self.id, self.data.header.leaf_id.as_deref(), self.data.version)?;
+        self.data.version = version;
+        Ok(())
     }
 
-    /// Copies a session's tree into a new session for `cwd` (pi's `/fork`).
+    /// Copies a session's tree into a new session for `cwd` (used by `/fork`).
     pub fn fork(source: &Path, cwd: &Path, sessions_dir: &Path) -> Result<Self> {
         let source_session = Self::open(source)?;
         let mut session = Self::create(cwd, sessions_dir, Some(source))?;
-        for entry in &source_session.entries {
+        for entry in &source_session.data.entries {
             session.write_entry(entry.clone())?;
         }
         session.leaf = source_session.leaf.clone();
-        session.header.leaf_id = source_session.leaf.clone();
-        session.rewrite()?;
+        session.data.header.leaf_id = source_session.leaf.clone();
+        session.sync_header()?;
+        Ok(session)
+    }
+
+    /// Copies this session's tree into a new session on `store`.
+    ///
+    /// The path-based [`SessionManager::fork`] cannot serve a backend without
+    /// per-session files, so callers that hold a store use this instead.
+    pub fn fork_to(&self, store: Arc<dyn SessionStore>, cwd: &Path) -> Result<Self> {
+        let parent = PathBuf::from(&self.id);
+        let mut session = Self::create_with(store, cwd, Some(parent.as_path()))?;
+        for entry in &self.data.entries {
+            session.write_entry(entry.clone())?;
+        }
+        session.leaf = self.leaf.clone();
+        session.data.header.leaf_id = self.leaf.clone();
+        session.sync_header()?;
+        Ok(session)
+    }
+
+    /// Copies the active branch up to `entry_id` into a new session on `store`.
+    pub fn fork_at_to(
+        &self,
+        store: Arc<dyn SessionStore>,
+        cwd: &Path,
+        entry_id: &str,
+    ) -> Result<Self> {
+        let branch = self.branch();
+        let Some(position) = branch.iter().position(|entry| entry.id == entry_id) else {
+            bail!("session entry not found: {entry_id}");
+        };
+        let parent = PathBuf::from(&self.id);
+        let mut session = Self::create_with(store, cwd, Some(parent.as_path()))?;
+        for entry in &branch[..=position] {
+            session.write_entry((*entry).clone())?;
+        }
+        session.leaf = Some(entry_id.to_string());
+        session.sync_header()?;
         Ok(session)
     }
 
@@ -310,23 +357,11 @@ impl SessionManager {
         if direct.is_file() {
             return Ok(direct.to_path_buf());
         }
-        let cwd_text = cwd.to_string_lossy();
-        if sessions_dir.is_dir() {
-            for item in std::fs::read_dir(sessions_dir)? {
-                let path = item?.path();
-                let matches = path.extension().and_then(|extension| extension.to_str())
-                    == Some("jsonl")
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.contains(reference))
-                    && header_cwd(&path).as_deref() == Some(cwd_text.as_ref());
-                if matches {
-                    return Ok(path);
-                }
-            }
-        }
-        bail!("session not found: {reference}")
+        let store = JsonlStore::new(sessions_dir);
+        let id = store.find(&cwd.to_string_lossy(), reference)?;
+        store
+            .location(&id)
+            .ok_or_else(|| anyhow::anyhow!("session not found: {reference}"))
     }
 
     /// Records a message on the active branch.
@@ -336,72 +371,12 @@ impl SessionManager {
 
     /// Every entry on the active branch, root first.
     pub fn branch(&self) -> Vec<&SessionEntry> {
-        let by_id: HashMap<&str, &SessionEntry> = self
-            .entries
-            .iter()
-            .map(|entry| (entry.id.as_str(), entry))
-            .collect();
-        let mut chain = Vec::new();
-        let mut current = self.leaf.as_deref();
-        while let Some(id) = current {
-            let Some(entry) = by_id.get(id) else {
-                break;
-            };
-            chain.push(*entry);
-            current = entry.parent_id.as_deref();
-        }
-        chain.reverse();
-        chain
+        branch_of(&self.data.entries, self.leaf.as_deref())
     }
 
     /// Conversation messages on the active branch; system entries are skipped.
     pub fn messages(&self) -> Vec<Message> {
-        let branch = self.branch();
-        let compaction = branch.iter().rev().find_map(|entry| match &entry.data {
-            EntryData::Compaction {
-                summary,
-                first_kept_entry_id,
-                ..
-            } => Some((summary.clone(), first_kept_entry_id.clone())),
-            _ => None,
-        });
-
-        let mut messages = Vec::new();
-        if let Some((summary, _)) = &compaction {
-            messages.push(Message::User {
-                content: format!("Summary of earlier conversation:\n{summary}"),
-                images: Vec::new(),
-                timestamp: 0,
-            });
-        }
-        let keep_from = compaction.as_ref().map(|(_, id)| id.as_str());
-        let mut keeping = compaction.is_none();
-        for entry in &branch {
-            if !keeping {
-                if Some(entry.id.as_str()) == keep_from {
-                    keeping = true;
-                } else {
-                    continue;
-                }
-            }
-            match &entry.data {
-                EntryData::Message { message } => {
-                    if matches!(message, Message::System { .. }) {
-                        continue;
-                    }
-                    messages.push(message.clone());
-                }
-                EntryData::BranchSummary { summary } => {
-                    messages.push(Message::User {
-                        content: format!("Summary of the abandoned branch:\n{summary}"),
-                        images: Vec::new(),
-                        timestamp: 0,
-                    });
-                }
-                _ => {}
-            }
-        }
-        messages
+        messages_of(&self.branch())
     }
 
     /// Records a summary of the branch being left during tree navigation.
@@ -446,15 +421,23 @@ impl SessionManager {
             })
             .collect();
 
-        let mut first_kept = entries.last().map(|(id, _)| id.to_string()).unwrap_or_default();
+        let mut start = entries.len().saturating_sub(1);
         let mut tokens = 0u64;
-        for (id, message) in entries.iter().rev() {
+        for (index, (_, message)) in entries.iter().enumerate().rev() {
             tokens += crate::compaction::estimate_message_tokens(message);
-            first_kept = (*id).to_string();
+            start = index;
             if tokens >= keep_recent_tokens {
                 break;
             }
         }
+        // The budget picks a candidate; the transcript format decides whether
+        // the cut may actually fall there. See `compaction::align_cut`.
+        let refs: Vec<&Message> = entries.iter().map(|(_, message)| *message).collect();
+        let aligned = crate::compaction::align_cut(&refs, start);
+        let first_kept = entries
+            .get(aligned)
+            .map(|(id, _)| (*id).to_string())
+            .unwrap_or_default();
 
         self.append(EntryData::Compaction {
             summary: summary.to_string(),
@@ -498,8 +481,19 @@ impl SessionManager {
         })
     }
 
+    /// The session identity, independent of the backend.
+    pub fn id(&self) -> &SessionId {
+        &self.id
+    }
+
+    /// The backend location, for display; empty for a database backend.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Deletes the session through its store.
+    pub fn delete(&self) -> Result<()> {
+        self.store.delete(&self.id)
     }
 
     /// Exports the session as JSONL, or as a small HTML page when the
@@ -513,9 +507,11 @@ impl SessionManager {
             std::fs::write(destination, self.export_html())
                 .with_context(|| format!("could not write {}", destination.display()))
         } else {
-            std::fs::copy(&self.path, destination)
-                .with_context(|| format!("could not export to {}", destination.display()))?;
-            Ok(())
+            // Through the store, so export also works on a backend that has no
+            // file to copy.
+            let text = self.store.export_jsonl(&self.id)?;
+            std::fs::write(destination, text)
+                .with_context(|| format!("could not export to {}", destination.display()))
         }
     }
 
@@ -587,21 +583,21 @@ impl SessionManager {
     }
 
     pub fn header(&self) -> &SessionHeader {
-        &self.header
+        &self.data.header
     }
 
     pub fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.data.entries.len()
     }
 
     /// Every entry as a depth-first tree row, for the interactive `/tree` panel.
     pub fn tree_rows(&self) -> Vec<TreeRow> {
         use std::collections::HashSet;
         let on_branch: HashSet<&str> = self.branch().iter().map(|entry| entry.id.as_str()).collect();
-        let ids: HashSet<&str> = self.entries.iter().map(|entry| entry.id.as_str()).collect();
+        let ids: HashSet<&str> = self.data.entries.iter().map(|entry| entry.id.as_str()).collect();
         let mut children: HashMap<&str, Vec<&SessionEntry>> = HashMap::new();
         let mut roots: Vec<&SessionEntry> = Vec::new();
-        for entry in &self.entries {
+        for entry in &self.data.entries {
             match entry.parent_id.as_deref() {
                 Some(parent) if ids.contains(parent) => {
                     children.entry(parent).or_default().push(entry);
@@ -631,12 +627,12 @@ impl SessionManager {
 
     /// Moves the active leaf to an existing entry, so later appends branch there.
     pub fn checkout(&mut self, id: &str) -> Result<()> {
-        if !self.entries.iter().any(|entry| entry.id == id) {
+        if !self.data.entries.iter().any(|entry| entry.id == id) {
             bail!("entry not found: {id}");
         }
         self.leaf = Some(id.to_string());
-        self.header.leaf_id = Some(id.to_string());
-        self.rewrite()?;
+        self.data.header.leaf_id = Some(id.to_string());
+        self.sync_header()?;
         Ok(())
     }
 
@@ -674,86 +670,141 @@ impl SessionManager {
 
     /// The most recently modified session for `cwd`.
     pub fn last_session(sessions_dir: &Path, cwd: &Path) -> Result<Option<PathBuf>> {
-        if !sessions_dir.is_dir() {
-            return Ok(None);
-        }
-        let cwd_text = cwd.to_string_lossy();
-        let mut newest: Option<(u64, PathBuf)> = None;
-        for item in std::fs::read_dir(sessions_dir)
-            .with_context(|| format!("could not read {}", sessions_dir.display()))?
-        {
-            let item = item?;
-            let path = item.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
-                continue;
-            }
-            if header_cwd(&path).as_deref() != Some(cwd_text.as_ref()) {
-                continue;
-            }
-            let modified = item
-                .metadata()
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or_default();
-            if newest.as_ref().is_none_or(|(newest, _)| modified >= *newest) {
-                newest = Some((modified, path));
-            }
-        }
-        Ok(newest.map(|(_, path)| path))
+        let store = JsonlStore::new(sessions_dir);
+        let id = store.last(&cwd.to_string_lossy())?;
+        Ok(id.and_then(|id| store.location(&id)))
     }
 
     /// Sessions for `cwd`, most recently modified first.
     pub fn list(sessions_dir: &Path, cwd: &Path) -> Result<Vec<SessionSummary>> {
-        if !sessions_dir.is_dir() {
-            return Ok(Vec::new());
-        }
-        let cwd_text = cwd.to_string_lossy();
-        let mut summaries = Vec::new();
-        for item in std::fs::read_dir(sessions_dir)? {
-            let item = item?;
-            let path = item.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let modified_ms = item
-                .metadata()
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or_default();
-            let Ok(session) = Self::open(&path) else {
-                continue;
-            };
-            if session.header.cwd != cwd_text {
-                continue;
-            }
-            summaries.push(SessionSummary {
-                path,
-                id: session.header.id.clone(),
-                name: session.name(),
-                messages: session.messages().len(),
-                modified_ms,
-            });
-        }
-        summaries.sort_by_key(|summary| std::cmp::Reverse(summary.modified_ms));
-        Ok(summaries)
+        JsonlStore::new(sessions_dir).list(&cwd.to_string_lossy())
     }
 }
 
-/// The project a session file belongs to, read from its header line.
-///
-/// Sessions are no longer split into one directory per project, so a flat listing
-/// has to ask the header which project a file came from. Only the first line is
-/// read: an active session file can be megabytes long.
-fn header_cwd(path: &Path) -> Option<String> {
+/// Walks parents from `leaf` back to the root, returning the active branch.
+pub(super) fn branch_of<'a>(
+    entries: &'a [SessionEntry],
+    leaf: Option<&str>,
+) -> Vec<&'a SessionEntry> {
+    let by_id: HashMap<&str, &SessionEntry> = entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let mut chain = Vec::new();
+    let mut current = leaf;
+    while let Some(id) = current {
+        let Some(entry) = by_id.get(id) else {
+            break;
+        };
+        chain.push(*entry);
+        current = entry.parent_id.as_deref();
+    }
+    chain.reverse();
+    chain
+}
+
+/// Conversation messages on a branch; system entries and pre-compaction
+/// history are skipped.
+pub(super) fn messages_of(branch: &[&SessionEntry]) -> Vec<Message> {
+    let compaction = branch.iter().rev().find_map(|entry| match &entry.data {
+        EntryData::Compaction {
+            summary,
+            first_kept_entry_id,
+            ..
+        } => Some((summary.clone(), first_kept_entry_id.clone())),
+        _ => None,
+    });
+
+    let mut messages = Vec::new();
+    if let Some((summary, _)) = &compaction {
+        messages.push(Message::User {
+            content: format!("{}\n{summary}", crate::compaction::SUMMARY_PREFIX),
+            images: Vec::new(),
+            timestamp: 0,
+        });
+    }
+    let keep_from = compaction.as_ref().map(|(_, id)| id.as_str());
+    let mut keeping = compaction.is_none();
+    for entry in branch {
+        if !keeping {
+            if Some(entry.id.as_str()) == keep_from {
+                keeping = true;
+            } else {
+                continue;
+            }
+        }
+        match &entry.data {
+            EntryData::Message { message } => {
+                if matches!(message, Message::System { .. }) {
+                    continue;
+                }
+                messages.push(message.clone());
+            }
+            EntryData::BranchSummary { summary } => {
+                messages.push(Message::User {
+                    content: format!("Summary of the abandoned branch:\n{summary}"),
+                    images: Vec::new(),
+                    timestamp: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
+/// The latest `session_info` name on a branch.
+pub(super) fn session_name(branch: &[&SessionEntry]) -> Option<String> {
+    branch.iter().rev().find_map(|entry| match &entry.data {
+        EntryData::SessionInfo { name } => Some(name.clone()),
+        _ => None,
+    })
+}
+
+/// Parses a whole session file, tolerating one torn trailing line.
+pub(crate) fn read_session(path: &Path) -> Result<(SessionHeader, Vec<SessionEntry>)> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let mut lines = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .peekable();
+    let header_line = lines
+        .next()
+        .with_context(|| format!("{} is empty", path.display()))?;
+    let header: SessionHeader = serde_json::from_str(header_line)
+        .with_context(|| format!("could not parse the session header in {}", path.display()))?;
+    if header.kind != "session" {
+        bail!("{} is not a session file", path.display());
+    }
+    let mut entries = Vec::new();
+    let mut index = 0usize;
+    while let Some(line) = lines.next() {
+        index += 1;
+        let is_last = lines.peek().is_none();
+        match serde_json::from_str::<SessionEntry>(line) {
+            Ok(entry) => entries.push(entry),
+            // A torn tail is what a concurrent append looks like from the
+            // reader's side. Dropping the one unparseable trailing line beats
+            // refusing to open the session at all; a broken line anywhere else
+            // is still a real corruption error.
+            Err(_) if is_last => break,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("could not parse entry {} in {}", index, path.display())
+                });
+            }
+        }
+    }
+    Ok((header, entries))
+}
+
+/// Reads the first line of a session file, for listings and path discovery.
+pub(super) fn read_header(path: &Path) -> Option<SessionHeader> {
     let file = std::fs::File::open(path).ok()?;
     let mut line = String::new();
     std::io::BufReader::new(file).read_line(&mut line).ok()?;
-    let header: SessionHeader = serde_json::from_str(line.trim()).ok()?;
-    Some(header.cwd)
+    serde_json::from_str(line.trim()).ok()
 }
 
 fn slug(id: &str) -> String {
@@ -801,8 +852,8 @@ fn session_id() -> String {
 /// `YYYY-MM-DD_HH-MM-SS` in the machine's local time zone, used as the session
 /// file name prefix so a directory listing reads as a timeline.
 ///
-/// The header timestamp stays UTC ISO 8601 (pi compatibility); only the file
-/// name follows the user's clock.
+/// The header timestamp stays UTC ISO 8601 so a session file reads the same on
+/// any machine; only the file name follows the user's clock.
 fn file_stamp() -> String {
     let (year, month, day, hour, minute, second) = local_parts().unwrap_or_else(utc_parts);
     format!("{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}")
@@ -874,7 +925,7 @@ fn utc_parts() -> (i64, u32, u32, u32, u32, u32) {
     )
 }
 
-/// Formats Unix milliseconds as pi's ISO 8601 UTC timestamp.
+/// Formats Unix milliseconds as an ISO 8601 UTC timestamp.
 fn ms_to_iso(milliseconds: i64) -> String {
     let seconds = milliseconds.div_euclid(1000);
     let millis = milliseconds.rem_euclid(1000);
@@ -1135,8 +1186,8 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_pi_style_session() {
-        let dir = temp_dir("session-pi");
+    fn reads_a_known_good_session() {
+        let dir = temp_dir("session-read");
         let path = dir.join("sample.jsonl");
         let lines = [
             r#"{"type":"session","version":3,"id":"uuid","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/project"}"#,
@@ -1445,6 +1496,100 @@ mod branch_summary_tests {
 
         let reopened = SessionManager::open(session.path()).unwrap();
         assert_eq!(reopened.messages().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Guards for concurrent use: a second instance appending while this one reads,
+/// and creation that must never truncate a file someone else just made.
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::ai::types::Message;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        crate::test_support::temp_dir(name)
+    }
+
+    fn user(text: &str) -> Message {
+        Message::User {
+            content: text.to_string(),
+            images: Vec::new(),
+            timestamp: now_millis(),
+        }
+    }
+
+    #[test]
+    fn a_torn_last_line_is_dropped() {
+        let dir = temp_dir("session-torn-tail");
+        let mut session = SessionManager::create(Path::new("/work"), &dir, None).unwrap();
+        session.append_message(user("kept")).unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("{\"id\":\"half\",\"parentId\":\"x\",\"timestamp\":\"t\",\"type\":\"mess");
+        std::fs::write(&path, text).unwrap();
+
+        let reopened = SessionManager::open(&path).unwrap();
+        assert_eq!(reopened.messages().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_line_in_the_middle_is_still_an_error() {
+        let dir = temp_dir("session-broken-middle");
+        let mut session = SessionManager::create(Path::new("/work"), &dir, None).unwrap();
+        session.append_message(user("one")).unwrap();
+        session.append_message(user("two")).unwrap();
+        let path = session.path().to_path_buf();
+        drop(session);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.insert(1, "{broken");
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        assert!(SessionManager::open(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_never_truncates_an_existing_file() {
+        let dir = temp_dir("session-create-exclusive");
+        let mut created = Vec::new();
+        for _ in 0..64 {
+            created.push(SessionManager::create(Path::new("/work"), &dir, None).unwrap());
+        }
+        let unique: std::collections::HashSet<PathBuf> = created
+            .iter()
+            .map(|session| session.path().to_path_buf())
+            .collect();
+        assert_eq!(unique.len(), created.len());
+        for session in &created {
+            let text = std::fs::read_to_string(session.path()).unwrap();
+            assert_eq!(text.lines().count(), 1, "only the header is written");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_leaves_no_temp_file() {
+        let dir = temp_dir("session-rewrite-temp");
+        let mut session = SessionManager::create(Path::new("/work"), &dir, None).unwrap();
+        session.append_message(user("one")).unwrap();
+        session.append_message(user("two")).unwrap();
+        let first = session.branch()[0].id.clone();
+        session.checkout(&first).unwrap();
+        session.append_message(user("three")).unwrap();
+
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

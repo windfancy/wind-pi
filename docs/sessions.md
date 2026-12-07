@@ -1,16 +1,49 @@
 # 会话与协议
 
-## 存储布局
+会话通过 `SessionStore` 端口（`src/session/store.rs`）持久化，默认后端是
+`<session_dir>/sessions.db`（SQLite，见下）。`--store jsonl` 切回文件后端，
+下面的目录布局只在那个后端适用。
+
+## 存储布局（`--store jsonl`）
 
 ```
 <session_dir>/<YYYY-MM-DD>_<HH-MM-SS>_<session_id8>.jsonl
 ```
-
 - `<path>`：会话创建时的工作目录，记录在 header 的 `cwd` 字段；不再用于分目录。
-- `<YYYY-MM-DD>_<HH-MM-SS>`：创建时刻的本机本地时间（文件头的时间戳仍是 UTC ISO 8601，保持 pi 兼容）。
+- `<YYYY-MM-DD>_<HH-MM-SS>`：创建时刻的本机本地时间（文件头的时间戳仍是 UTC ISO 8601，跟随时区无关）。
 - `<session_id8>`：UUID v4，文件名里取前 8 位十六进制。
 - 默认 `<session_dir>` 为 `<cwd>/sessions`（工作目录下），可用 `--session-dir` 覆盖；`<cwd>/sessions` 不可写时回退到 `<cwd>/.wind-pi/sessions`。
 - 所有项目的会话平铺在同一个目录里，不再按 `cwd` 分子目录；归属哪个项目看 header 的 `cwd`，列表、`--continue`、`--session <id>` 都按它过滤。
+
+会话通过 `SessionStore` 端口（`src/session/store.rs`）持久化。默认后端是
+`SqliteStore`（`--store sqlite`）；`JsonlStore` 是文件后端，就是上一节
+描述的目录与文件。域逻辑（entry 树、分支、导出、压缩）在
+`src/session/mod.rs`，不直接碰文件系统。新增后端时实现该 trait 即可，
+`SessionManager::create_with` / `open_with` 接受任意 `Arc<dyn SessionStore>`。
+
+两个后端的能力差异是刻意的：JSONL 没有比较并交换，第二个写者只能靠 leaf
+不一致被发现，适合单实例与网络盘；数据库后端用 `SessionData::version` 做
+乐观并发，冲突时返回 `StoreError::Diverged`。
+
+### SQLite 后端（默认）
+
+```
+<session_dir>/sessions.db          # 主库
+<session_dir>/sessions.db-wal      # WAL 日志
+<session_dir>/sessions.db-shm      # 共享内存索引
+```
+
+- 默认后端；`--store jsonl` 或 `store = "jsonl"` 切回文件后端，`--session-dir` 指向库（或目录）所在位置。
+- 从旧的 JSONL 目录迁移：`wind-pi sessions import [--from <dir>] [--into <db>]`，
+  幂等（已有 id 跳过），`--dry-run` 只报告；首次在还有 JSONL 的目录启动会提醒。
+- WAL + `BEGIN IMMEDIATE`：多个实例可以同时追加同一会话；每次写是毫秒级短事务，
+  等待上限 5 秒（`busy_timeout`），超时返回 busy，不会无限等待。
+- `sessions.version` 是乐观并发令牌：拿旧版本号写会得到 `Diverged`（带对方 leaf），
+  不会静默覆盖别人的分支。
+- `header_json` 原样保存第一行 header，`entries.data_json` 原样保存每个 entry，
+  所以 `export` 出来的 JSONL 与文件后端逐字节相同。
+- 库内多项目共享一个文件，按 `cwd` 列过滤；列表里的消息数是近似值（`message_count`）。
+- 网络盘（SMB/NFS）上 WAL 不可靠，那种场景用 `--store jsonl`。
 
 ## 文件格式
 
@@ -24,7 +57,7 @@ JSONL：第一行是 header，之后每行一个 entry。
 
 `fork`/`clone` 产生的会话带 `parentSession`。header 不参与 entry 树。
 
-`/tree` checkout 后 header 额外带 `leafId`（当前 leaf 的 entry id），重启时按它恢复分支位置；下一次 append 会把 `leafId` 清掉，此时仍以文件最后一条 entry 为 leaf。pi 读取时会忽略这个字段。
+`/tree` checkout 后 header 额外带 `leafId`（当前 leaf 的 entry id），重启时按它恢复分支位置；下一次 append 会把 `leafId` 清掉，此时仍以文件最后一条 entry 为 leaf。不认识这个字段的读取方会忽略它。
 
 TUI 的 `/tree` 打开交互式树：`*` 标记活动分支，输入过滤 id/类型/摘要，`Enter` checkout，`Esc` 关闭。`/fork <id>` 可从句中任意 entry 分叉（复制该 entry 之前在活动分支上的历史）。
 
@@ -94,6 +127,25 @@ content block：
 1. 用当前 provider/model 发送摘要请求，要求结构化摘要（目标、已完成、文件/命令、决策、当前状态、下一步）。
 2. 写入 `compaction` entry：`summary`、`firstKeptEntryId`（保留区间起点）、`tokensBefore`。
 3. 内存中的请求上下文替换为「摘要消息 + 保留区间」。
+
+### 保留区间从哪里切
+
+`keep_recent_tokens` 只给出候选位置，真正落到哪由 transcript 格式决定（`compaction::align_cut`）：
+
+- 切点不会落在 `tool_result` 上：结果必须与发起它的 `assistant` 消息同进同出，否则 provider 会拒绝（结果没有对应的调用）。
+- `assistant` 消息与开启这轮的 user 消息同进同出，避免模型回答一个已经不在上下文里的问题。
+- 两条规则都可能把保留区间撑过预算。这是有意的：超一点还能跑，孤立 `tool_result` 直接报错。
+
+### 摘要里的文件清单
+
+摘要末尾固定附上本轮读过的与改过的文件：
+
+```
+Files read: src/a.rs, src/b.rs
+Files modified: src/c.rs
+```
+
+清单从工具调用参数里用代码提取，不靠模型自己写：摘录用的 transcript 渲染会把过长的参数截断，而上下文最大时恰好最需要这份清单。再次压缩时，上一份摘要里的清单会被解析回来并与新条目合并，因此清单跨多次压缩累积，不需要给会话格式加字段。
 
 重建时 `messages()` 取最后一个 compaction：先放一条 `Summary of earlier conversation` 的 user 消息，再从 `firstKeptEntryId` 开始收集。原始 entry 不删除。
 

@@ -87,7 +87,6 @@ pub fn run(command: AuthCommand) -> Result<i32> {
                 Some(key) => key,
                 None => {
                     let from_env = std::env::var("WIND_PI_API_KEY")
-                        .or_else(|_| std::env::var("PI_RUST_API_KEY"))
                         .or_else(|_| std::env::var("OPENAI_API_KEY"))
                         .ok()
                         .filter(|key| !key.trim().is_empty());

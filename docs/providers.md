@@ -41,7 +41,9 @@ Bedrock 需要 AWS 凭据，`auto` 误判会启动失败；不确定时显式 `-
 | Google | `x-goog-api-key` |
 | Bedrock | SigV4（`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`），区域 `AWS_REGION`/`AWS_DEFAULT_REGION`（默认 us-east-1） |
 
-API key 来源：settings `api_key`、`WIND_PI_API_KEY`/`OPENAI_API_KEY`、`--api-key`、`auth login`。
+API key 来源：settings `api_key`、`WIND_PI_API_KEY`/`OPENAI_API_KEY`、`--api-key`、`auth login`，或 `api_key_command`（Key 为空时执行一条命令取首行）。
+
+Key 被端点拒绝时（`401`/`403`，或 Google 的 `API_KEY_INVALID`）且这个 Key 来自 `api_key_command`，provider 会重跑一次命令并用新 Key 重发该请求，每个请求最多一次；Bedrock 用 AWS 凭据签名，不参与这条路径。详见 [configuration.md](configuration.md#凭据命令api_key_command)。
 
 ## 请求与流
 
@@ -91,12 +93,40 @@ API key 来源：settings `api_key`、`WIND_PI_API_KEY`/`OPENAI_API_KEY`、`--ap
 
 Bedrock Converse 当前不发送 thinking 字段。
 
+单个模型可以用 `models.json` 覆盖某个档位（其余档位仍用上表）：
+
+```json
+[
+  {
+    "id": "claude-sonnet-4-5",
+    "provider": "anthropic",
+    "context_window": 200000,
+    "thinking_budgets": { "high": 16384, "medium": 8192 }
+  }
+]
+```
+
+覆盖只影响带显式 budget 的协议（Anthropic / Google）；OpenAI 系走 `reasoning_effort` 枚举，不看这个字段。
+
+## 提示缓存
+
+Anthropic：system 以 block 数组发送，末尾带 `cache_control: {"type": "ephemeral"}`。缓存的是一条前缀，而接口的顺序是 tools → system → messages，所以这一个断点同时覆盖工具声明与系统提示；对话转录**不进缓存段**，它每轮都变。
+
+- 缓存段必须逐字节稳定：系统提示里任何动态内容（时间戳、当前时间、随机 id）都会让每轮变成未命中。`the_cacheable_prefix_is_identical_between_turns` 守着这条。
+- 网关若只认旧格式，会因未知字段返回 400；只有“400 且错误文本提到 `cache_control`”才会自动去掉断点重试一次，其它 400 照常报错。
+- 命中量来自响应的 `cache_read_input_tokens`，在 `Usage::summary()`（`/session`、footer）里显示为 `cache read`。
+
+OpenAI 兼容端点由服务端自动缓存，客户端不做任何事；DeepSeek 等的 `prompt_cache_hit_tokens` 不单独解析。
+
 ## 重试、超时与错误
 
+- 响应头 90 秒未到：视为失败并重试（只管头部；慢模型不算错，沉默的端点算）。
 - 流空闲 120 秒判定失败（所有 provider）。
-- 429 / 5xx：退避 1 秒重试一次（未开始流之前）。
+- 瞬态失败（429 / 5xx / 408 / 连接失败）：最多三次尝试。服务端给了 delta-seconds 形式的 `Retry-After` 就照办（上限 30 秒），否则指数退避（0.5s 起、8s 封顶）。
+- 4xx 不重试；Bedrock 每次尝试重新用 SigV4 签名，不重发过期头。
 - HTTP 非 2xx：显示服务端 `error.message`（OpenAI/Anthropic/Google/Bedrock 各自的 envelope）。
-- 流在没有结束标记时结束：视为错误（`the response stream ended before completion`）。
+- 流在没有结束标记时结束：保留已收到的文本，把该轮标为 `error` 并附上原因；未完成的 tool call 全部丢弃（下一轮请求里不能出现没有结果的 `tool_call`）。
+- 用户中止（Esc）与上面同一路径：已收到的文本入库，标为 `aborted`。
 - `finish_reason == "length"` 且存在 tool call：整批 tool call 作为错误结果，不执行可能被截断的调用。
 
 ## 自定义端点

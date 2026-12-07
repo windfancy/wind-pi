@@ -1,6 +1,7 @@
 //! TUI front end: terminal lifecycle, event loop, and the agent task bridge.
 
 mod app;
+mod editor;
 mod markdown;
 mod theme;
 mod ui;
@@ -9,6 +10,7 @@ use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -22,11 +24,13 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
+use windows_sys::Win32::Foundation::HANDLE;
+#[cfg(windows)]
 use windows_sys::Win32::System::Console::{
-    CONSOLE_FONT_INFOEX, COORD, ENABLE_EXTENDED_FLAGS, ENABLE_MOUSE_INPUT, ENABLE_QUICK_EDIT_MODE,
-    GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, GetCurrentConsoleFontEx, GetStdHandle,
-    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
-    SetCurrentConsoleFontEx,
+    CONSOLE_FONT_INFOEX, COORD, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT,
+    ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE, GetConsoleCP,
+    GetConsoleMode, GetConsoleOutputCP, GetCurrentConsoleFontEx, GetStdHandle, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP, SetCurrentConsoleFontEx,
 };
 
 use crate::agent::summary::summarize_call;
@@ -46,6 +50,9 @@ pub struct TuiSession {
     pub settings: Settings,
     pub tools: Arc<ToolRegistry>,
     pub provider: Arc<AnyProvider>,
+    pub store: Arc<dyn crate::session::SessionStore>,
+    /// Warnings produced before the interface starts, shown as notices.
+    pub notices: Vec<String>,
     pub session: Option<SessionManager>,
     pub system_prompt: String,
     pub messages: Vec<Message>,
@@ -63,6 +70,8 @@ pub async fn run(input: TuiSession) -> Result<()> {
         settings,
         tools,
         provider,
+        store,
+        notices,
         session,
         system_prompt,
         messages,
@@ -92,6 +101,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         cwd: config.cwd.clone(),
         context: Arc::new(Mutex::new(AgentContext { messages })),
         session: session.clone(),
+        store: store.clone(),
         ui_tx,
     };
     let initial_font = settings.font_size;
@@ -107,6 +117,9 @@ pub async fn run(input: TuiSession) -> Result<()> {
         app.push_notice(warning);
     }
     app.restore_transcript(&restored);
+    for notice in notices {
+        app.push_notice(notice);
+    }
     if let Some((path, name)) = session_info {
         app.session_path = Some(path);
         app.session_name = name;
@@ -116,26 +129,61 @@ pub async fn run(input: TuiSession) -> Result<()> {
         app.settings_field = 2;
         app.settings_error = Some("Set an API key to start. Enter saves, Esc closes.".to_string());
     }
-    if matches!(config.session, crate::config::SessionChoice::Resume) {
-        let sessions_dir = config
-            .session_dir
-            .clone()
-            .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
-        if let Ok(sessions) = SessionManager::list(&sessions_dir, &config.cwd)
-            && sessions.len() > 1 {
-                app.open_resume_panel(sessions);
-            }
+    if matches!(config.session, crate::config::SessionChoice::Resume)
+        && let Ok(sessions) = store.list(&config.cwd.to_string_lossy())
+        && sessions.len() > 1
+    {
+        app.open_resume_panel(sessions);
     }
     let mut terminal = TerminalSession::new(initial_font)?;
     if let Some(warning) = terminal.font_warning() {
         app.push_notice(warning.to_string());
     }
+    if let Some(warning) = terminal.input_warning() {
+        app.push_notice(format!(
+            "console input: {warning}; selecting text with the mouse can still capture keys"
+        ));
+    }
 
     let (key_tx, mut key_rx) = unbounded_channel();
+    let gate = Arc::new(InputGate::default());
+    let reader_gate = Arc::clone(&gate);
     std::thread::spawn(move || {
-        while let Ok(key_event) = event::read() {
-            if key_tx.send(key_event).is_err() {
-                break;
+        loop {
+            // Parked while a child process owns the terminal. Reading here
+            // would race the child for every keystroke, so the loop only
+            // checks `poll` — which consumes nothing — when it is not parked.
+            if reader_gate.paused.load(Ordering::Acquire) {
+                reader_gate.parked.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            reader_gate.parked.store(false, Ordering::Release);
+            match event::poll(Duration::from_millis(100)) {
+                Ok(true) => match event::read() {
+                    Ok(key_event) => {
+                        if key_tx.send(key_event).is_err() {
+                            break;
+                        }
+                    }
+                    // A read can fail while another process holds the input
+                    // buffer or a resize lands mid-record. Retrying keeps the
+                    // keyboard alive; giving up here is what turned one
+                    // transient error into an interface that ignored every key.
+                    Err(_) => {
+                        if key_tx.is_closed() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                },
+                Ok(false) => {}
+                Err(_) => {
+                    if key_tx.is_closed() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         }
     });
@@ -423,11 +471,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                         }
                         Action::Resume => {
-                            let sessions_dir = config
-                                .session_dir
-                                .clone()
-                                .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
-                            match SessionManager::list(&sessions_dir, &config.cwd) {
+                            match session_state.store.list(&config.cwd.to_string_lossy()) {
                                 Ok(sessions) if sessions.is_empty() => {
                                     app.push_notice("no other sessions in this directory");
                                 }
@@ -437,6 +481,39 @@ pub async fn run(input: TuiSession) -> Result<()> {
                         }
                         Action::Submit { text, images } => {
                             session_state.spawn(&mut app, text, images)
+                        }
+                        Action::ExternalEditor => {
+                            // The prompt is composed here and the editor runs
+                            // outside the interface: suspend it first, park the
+                            // input thread so the child gets the keystrokes,
+                            // and take the text back into the input box rather
+                            // than sending it, so Enter is still the only way
+                            // a prompt leaves the interface.
+                            let before = app.input.text();
+                            if let Err(error) = terminal.suspend() {
+                                app.push_error(format!("could not release the terminal: {error}"));
+                            } else {
+                                gate.park();
+                                let edited = editor::edit(&before);
+                                gate.unpark();
+                                // Anything typed while the reader was parked and
+                                // the editor did not consume is stale now.
+                                while key_rx.try_recv().is_ok() {}
+                                terminal.resume(app.settings.font_size)?;
+                                redraw = true;
+                                match edited {
+                                    Ok(text) if text != before => {
+                                        app.input.set_text(&text);
+                                        app.refresh_completion();
+                                        app.push_notice(format!(
+                                            "edited prompt: {} line(s)",
+                                            text.lines().count()
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => app.push_error(error),
+                                }
+                            }
                         }
                         Action::SetName(name) => {
                             if let Some(session) = &session_state.session {
@@ -457,11 +534,11 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             let ending = session_state.context.lock().await.messages.clone();
                             spawn_memory_extraction(&app, &session_state, ending, memory_source(&app));
                             if let Some(session) = &session_state.session {
-                                let sessions_dir = config
-                                    .session_dir
-                                    .clone()
-                                    .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
-                                match SessionManager::create(&config.cwd, &sessions_dir, None) {
+                                match SessionManager::create_with(
+                                    session_state.store.clone(),
+                                    &config.cwd,
+                                    None,
+                                ) {
                                     Ok(manager) => {
                                         let path = manager.path().to_path_buf();
                                         let name = manager.name();
@@ -626,13 +703,11 @@ pub async fn run(input: TuiSession) -> Result<()> {
                         }
                         Action::Clone => {
                             if let Some(session) = &session_state.session {
-                                let sessions_dir = config
-                                    .session_dir
-                                    .clone()
-                                    .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
-                                let source =
-                                    session.lock().expect("session lock").path().to_path_buf();
-                                match SessionManager::fork(&source, &config.cwd, &sessions_dir) {
+                                let cloned = session
+                                    .lock()
+                                    .expect("session lock")
+                                    .fork_to(session_state.store.clone(), &config.cwd);
+                                match cloned {
                                     Ok(manager) => {
                                         let path = manager.path().to_path_buf();
                                         let name = manager.name();
@@ -649,7 +724,10 @@ pub async fn run(input: TuiSession) -> Result<()> {
                         }
                         Action::ResumeSession(path) => {
                             if let Some(session) = &session_state.session {
-                                match SessionManager::open(&path) {
+                                match SessionManager::open_with(
+                                    session_state.store.clone(),
+                                    &path.to_string_lossy(),
+                                ) {
                                     Ok(manager) => {
                                         let messages = manager.messages();
                                         let name = manager.name();
@@ -693,15 +771,11 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                         }
                         Action::Import(source) => {
-                            let sessions_dir = config
-                                .session_dir
-                                .clone()
-                                .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
-                            match SessionManager::fork(
-                                std::path::Path::new(&source),
-                                &config.cwd,
-                                &sessions_dir,
-                            ) {
+                            let imported = SessionManager::open(std::path::Path::new(&source))
+                                .and_then(|origin| {
+                                    origin.fork_to(session_state.store.clone(), &config.cwd)
+                                });
+                            match imported {
                                 Ok(manager) => {
                                     let path = manager.path().to_path_buf();
                                     let messages = manager.messages();
@@ -830,13 +904,12 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                         }
                         Action::DeleteSession(path) => {
-                            match std::fs::remove_file(&path) {
+                            let deleted = session_state
+                                .store
+                                .delete(&path.to_string_lossy().to_string());
+                            match deleted {
                                 Ok(()) => {
-                                    let sessions_dir = config
-                                        .session_dir
-                                        .clone()
-                                        .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
-                                    match SessionManager::list(&sessions_dir, &config.cwd) {
+                                    match session_state.store.list(&config.cwd.to_string_lossy()) {
                                         Ok(sessions) => {
                                             app.refresh_resume(sessions);
                                             app.push_notice(format!(
@@ -856,15 +929,14 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                         }
                         Action::RenameSession { path, name } => {
-                            let result = SessionManager::open(&path)
-                                .and_then(|mut manager| manager.set_name(&name));
+                            let result = SessionManager::open_with(
+                                session_state.store.clone(),
+                                &path.to_string_lossy(),
+                            )
+                            .and_then(|mut manager| manager.set_name(&name));
                             match result {
                                 Ok(()) => {
-                                    let sessions_dir = config
-                                        .session_dir
-                                        .clone()
-                                        .unwrap_or_else(|| SessionManager::default_sessions_dir(&config.cwd));
-                                    match SessionManager::list(&sessions_dir, &config.cwd) {
+                                    match session_state.store.list(&config.cwd.to_string_lossy()) {
                                         Ok(sessions) => {
                                             app.refresh_resume(sessions);
                                             app.push_notice(format!("renamed to {name}"));
@@ -891,6 +963,12 @@ pub async fn run(input: TuiSession) -> Result<()> {
             // The elapsed-time readout is the only thing that changes without
             // an event, so a tick only redraws while a turn is running.
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                // The console input mode is window state shared with every
+                // other process attached to it, and a mode that puts echo,
+                // line input, mouse reporting or quick-edit back makes the
+                // keyboard look dead. Repairing it on the tick means the next
+                // keystroke lands instead of being swallowed.
+                terminal.assert_input_mode();
                 redraw = app.running;
             }
         }
@@ -906,33 +984,48 @@ struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     #[cfg(windows)]
     _utf8: Utf8Console,
-    /// Restored after `Drop` runs, so the console keeps no mouse or quick-edit
-    /// state from this run.
+    /// Repairs the console input mode while the TUI owns the console, and
+    /// restores the mode captured on entry once `Drop` has run.
     #[cfg(windows)]
-    _console: Option<ConsoleInputGuard>,
+    console: Option<ConsoleInputGuard>,
     font_size: Option<u16>,
     font_warning: Option<&'static str>,
+    /// Why the console input mode could not be claimed, if it could not.
+    input_warning: Option<&'static str>,
     #[cfg(windows)]
     original_font: Option<CONSOLE_FONT_INFOEX>,
 }
 
 impl TerminalSession {
     fn new(font_size: Option<u16>) -> Result<Self> {
+        install_panic_hook();
         #[cfg(windows)]
         let utf8 = Utf8Console::enable();
         // Captured before raw mode so restoring it also undoes raw mode's
         // keyboard flags.
         #[cfg(windows)]
-        let console = ConsoleInputGuard::disable();
+        let mut input_warning = None;
+        #[cfg(windows)]
+        let console = match ConsoleInputGuard::disable() {
+            Ok(guard) => Some(guard),
+            Err(reason) => {
+                input_warning = Some(reason);
+                None
+            }
+        };
+        #[cfg(not(windows))]
+        let input_warning: Option<&'static str> = None;
         enable_raw_mode().context("failed to enable raw mode")?;
+        TUI_ACTIVE.store(true, Ordering::Relaxed);
         let mut stdout = io::stdout();
         if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+            TUI_ACTIVE.store(false, Ordering::Relaxed);
             let _ = disable_raw_mode();
             return Err(error).context("failed to enter the alternate screen");
         }
         // Any earlier build could have left the terminal reporting the mouse;
         // that state survives the process, so it is cleared on entry too.
-        let _ = stdout.write_all(MOUSE_REPORTING_OFF.as_bytes());
+        let _ = stdout.write_all(REPORTING_OFF.as_bytes());
         let _ = stdout.flush();
         let terminal =
             Terminal::new(CrosstermBackend::new(stdout)).context("failed to create the terminal")?;
@@ -941,9 +1034,10 @@ impl TerminalSession {
             #[cfg(windows)]
             _utf8: utf8,
             #[cfg(windows)]
-            _console: console,
+            console,
             font_size: None,
             font_warning: None,
+            input_warning,
             #[cfg(windows)]
             original_font: None,
         };
@@ -953,6 +1047,23 @@ impl TerminalSession {
 
     fn font_warning(&self) -> Option<&'static str> {
         self.font_warning
+    }
+
+    fn input_warning(&self) -> Option<&'static str> {
+        self.input_warning
+    }
+
+    /// Puts the console back into the mode the interface needs when something
+    /// else attached to the window changed it.
+    ///
+    /// Without this, a stale writer that turns quick-edit or echo back on
+    /// leaves a running interface whose every keystroke is eaten by the
+    /// console, with nothing in the program able to notice.
+    fn assert_input_mode(&mut self) {
+        #[cfg(windows)]
+        if let Some(console) = self.console.as_mut() {
+            console.assert_clean();
+        }
     }
 
     fn apply_font(&mut self, size: Option<u16>) -> Result<()> {
@@ -1024,6 +1135,61 @@ impl TerminalSession {
             .context("failed to draw the interface")?;
         Ok(())
     }
+
+    /// Gives the terminal back to the shell for a child process.
+    ///
+    /// Raw mode, the alternate screen and bracketed paste are all process
+    /// state that a console editor would misbehave under, and the console input
+    /// mode on Windows is shared with the child: an editor launched with echo
+    /// and line input turned off looks broken. The guard is dropped (restoring
+    /// the mode captured on entry) and rebuilt on resume.
+    fn suspend(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            self.console = None;
+        }
+        disable_raw_mode().context("failed to leave raw mode")?;
+        execute!(
+            self.terminal.backend_mut(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        )
+        .context("failed to leave the alternate screen")?;
+        let _ = self.terminal.show_cursor();
+        Ok(())
+    }
+
+    /// Takes the terminal back after `suspend`.
+    ///
+    /// The alternate screen comes back empty, so the interface repaints from
+    /// its own state rather than trying to keep what the shell scrolled.
+    fn resume(&mut self, font_size: Option<u16>) -> Result<()> {
+        #[cfg(windows)]
+        match ConsoleInputGuard::disable() {
+            Ok(guard) => {
+                self.console = Some(guard);
+                self.input_warning = None;
+            }
+            Err(reason) => self.input_warning = Some(reason),
+        }
+        enable_raw_mode().context("failed to re-enter raw mode")?;
+        execute!(
+            self.terminal.backend_mut(),
+            EnterAlternateScreen,
+            EnableBracketedPaste
+        )
+        .context("failed to re-enter the alternate screen")?;
+        let _ = self
+            .terminal
+            .backend_mut()
+            .write_all(REPORTING_OFF.as_bytes());
+        self.terminal.clear().context("failed to clear the screen")?;
+        // `apply_font` skips work when the size did not change, and the console
+        // it just reclaimed has whatever font the editor left behind.
+        self.font_size = None;
+        self.apply_font(font_size)?;
+        Ok(())
+    }
 }
 
 impl Drop for TerminalSession {
@@ -1033,10 +1199,11 @@ impl Drop for TerminalSession {
             let _ = self.restore_console_font();
         }
         let _ = disable_raw_mode();
+        TUI_ACTIVE.store(false, Ordering::Relaxed);
         let _ = self
             .terminal
             .backend_mut()
-            .write_all(MOUSE_REPORTING_OFF.as_bytes());
+            .write_all(TERMINAL_RESET.as_bytes());
         let _ = execute!(
             self.terminal.backend_mut(),
             DisableBracketedPaste,
@@ -1046,16 +1213,87 @@ impl Drop for TerminalSession {
     }
 }
 
-/// Turns every mouse-reporting mode off: `?1000` press, `?1002` drag, `?1003`
-/// any motion, `?1006` SGR encoding, `?1015` urxvt encoding.
+/// Set while a `TerminalSession` owns the terminal, so the panic hook knows
+/// whether a panic is about to leave the terminal in a mode this process set.
+static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Undoes the reporting modes on panic as well as on exit.
 ///
-/// This interface has no pointer handling at all, but the reporting state lives
+/// A panic on the main thread unwinds through `Drop`, but a panic anywhere else
+/// (a task, a tool) leaves the process alive with the terminal still reporting
+/// focus and bracketed paste. Those modes live in the terminal, not the
+/// process, so the next program inherits them: a shell receives `?2004` markers
+/// around every paste, and a client that does not strip them inserts escape
+/// debris into its prompt. The hook only resets modes, never the screen, so a
+/// caught panic does not destroy the interface that is still running.
+fn install_panic_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if TUI_ACTIVE.load(Ordering::Relaxed) {
+                let mut stdout = io::stdout();
+                let _ = stdout.write_all(TERMINAL_RESET.as_bytes());
+                let _ = stdout.flush();
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// Turns off every reporting mode this interface could have inherited: `?1000`
+/// press, `?1002` drag, `?1003` any motion, `?1006` SGR encoding, `?1015` urxvt
+/// encoding, `?1004` focus.
+///
+/// The interface has no pointer handling at all, but the reporting state lives
 /// in the terminal and survives the process. A build that enabled it and exited
 /// without undoing it (panic, killed window) leaves the next run flooded with
-/// pointer events, which costs a redraw each and makes typing look broken. So
-/// the disables are written on entry as well as on exit.
-const MOUSE_REPORTING_OFF: &str =
-    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l";
+/// pointer events, and a click then starts a terminal-side selection that eats
+/// keystrokes. So the disables are written on entry as well as on exit.
+const REPORTING_OFF: &str =
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l";
+
+/// Everything the interface turns on, turned off again.
+///
+/// `?2004` (bracketed paste) is enabled on entry, so it belongs to the exit
+/// path and to the panic hook, but not to `REPORTING_OFF`: undoing it on entry
+/// would disable the paste mode that is set right afterwards.
+const TERMINAL_RESET: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l";
+
+/// Lets the interface hand the terminal to a child process.
+///
+/// The input thread is a plain `std::thread` blocked in crossterm, so it cannot
+/// be paused from outside. Instead it checks `paused` between polls and records
+/// that it is parked, and the caller waits for that record before starting the
+/// child. Without the handshake a keystroke intended for the editor could still
+/// be read by the interface first, and the child would come up one key short.
+#[derive(Default)]
+struct InputGate {
+    paused: AtomicBool,
+    parked: AtomicBool,
+}
+
+impl InputGate {
+    /// Stops the input thread from reading and waits until it says so.
+    fn park(&self) {
+        self.paused.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.parked.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                // The thread may be inside a poll that is about to return; a
+                // missed handshake is not worth refusing to open the editor.
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Lets the input thread read again.
+    fn unpark(&self) {
+        self.parked.store(false, Ordering::Release);
+        self.paused.store(false, Ordering::Release);
+    }
+}
 
 /// Whether an input event can change what is on screen.
 ///
@@ -1070,54 +1308,109 @@ fn repaints(event: &Event) -> bool {
     }
 }
 
-/// Clears the console's own mouse handling while the TUI owns the console.
+/// The console input bits the interface must keep clear while it owns the
+/// console.
 ///
 /// `ENABLE_MOUSE_INPUT` hands pointer records to the process, and
 /// `ENABLE_QUICK_EDIT_MODE` makes a click start a text selection that swallows
-/// every keystroke until Esc. Both bits are console state, shared by every
-/// process attached to the window, so clearing them also repairs a mode an
-/// older build left behind. `ENABLE_EXTENDED_FLAGS` is required for the
-/// quick-edit bit to take effect. `ENABLE_WINDOW_INPUT` stays as it is: crossterm
-/// relies on it to deliver the resize events that trigger a redraw.
+/// every keystroke until Esc. The three raw-mode bits are here for the same
+/// reason: a process that restores echo or line input makes the console buffer
+/// keystrokes until Enter, which looks exactly like a dead keyboard.
+#[cfg(windows)]
+const CONSOLE_BITS_OFF: u32 = ENABLE_ECHO_INPUT
+    | ENABLE_LINE_INPUT
+    | ENABLE_PROCESSED_INPUT
+    | ENABLE_MOUSE_INPUT
+    | ENABLE_QUICK_EDIT_MODE;
+
+/// The mode the interface wants: everything as it is, minus `CONSOLE_BITS_OFF`.
+///
+/// `ENABLE_EXTENDED_FLAGS` is required for the quick-edit bit to take effect.
+/// `ENABLE_WINDOW_INPUT` stays as it is: crossterm relies on it to deliver the
+/// resize events that trigger a redraw.
+#[cfg(windows)]
+fn tui_console_mode(mode: u32) -> u32 {
+    (mode | ENABLE_EXTENDED_FLAGS) & !CONSOLE_BITS_OFF
+}
+
+/// Keeps the console out of quick-edit, echo, and mouse-reporting mode while
+/// the TUI owns it, and restores the mode captured on entry when it drops.
+///
+/// Two things make this fragile enough to need a guard object rather than a
+/// one-shot call. The mode is window state shared by every process attached to
+/// the console, so any of them can change it behind the interface's back; and
+/// `GetStdHandle(STD_INPUT_HANDLE)` is not always the console — when stdin is
+/// redirected it is a pipe, `GetConsoleMode` fails, and the change is skipped
+/// while crossterm keeps driving the real console through `CONIN$`. The device
+/// is therefore opened by name, exactly as crossterm does, and the standard
+/// handle is only a fallback.
 #[cfg(windows)]
 struct ConsoleInputGuard {
+    /// `CONIN$`, when it could be opened. Holding the file keeps `handle` valid
+    /// for the lifetime of the guard; `None` means the standard input handle
+    /// was used instead.
+    _device: Option<std::fs::File>,
+    handle: HANDLE,
     original: u32,
 }
 
 #[cfg(windows)]
 impl ConsoleInputGuard {
-    fn disable() -> Option<Self> {
-        // SAFETY: console mode calls take a borrowed handle and a pointer to a
-        // local `u32`; both outlive the call.
-        unsafe {
-            let handle = GetStdHandle(STD_INPUT_HANDLE);
-            if handle.is_null() {
-                return None;
-            }
-            let mut original = 0u32;
-            if GetConsoleMode(handle, &mut original) == 0 {
-                return None;
-            }
-            let wanted = (original | ENABLE_EXTENDED_FLAGS)
-                & !(ENABLE_MOUSE_INPUT | ENABLE_QUICK_EDIT_MODE);
-            if SetConsoleMode(handle, wanted) == 0 {
-                return None;
-            }
-            Some(Self { original })
+    fn disable() -> Result<Self, &'static str> {
+        use std::os::windows::io::AsRawHandle;
+
+        let device = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONIN$")
+            .ok();
+        let handle = match &device {
+            Some(file) => file.as_raw_handle() as HANDLE,
+            // SAFETY: `GetStdHandle` only reads process state.
+            None => unsafe { GetStdHandle(STD_INPUT_HANDLE) },
+        };
+        if handle.is_null() {
+            return Err("the console has no input handle");
         }
+        let mut original = 0u32;
+        // SAFETY: `handle` is a live console handle for the whole call.
+        if unsafe { GetConsoleMode(handle, &mut original) } == 0 {
+            return Err("the console refused to report its input mode");
+        }
+        let wanted = tui_console_mode(original);
+        // SAFETY: see above.
+        if unsafe { SetConsoleMode(handle, wanted) } == 0 {
+            return Err("the console refused to leave quick-edit mode");
+        }
+        Ok(Self {
+            _device: device,
+            handle,
+            original,
+        })
+    }
+
+    /// Re-applies the mode when something else attached to the console put
+    /// echo, line input, mouse reporting or quick-edit back.
+    fn assert_clean(&mut self) {
+        let mut mode = 0u32;
+        // SAFETY: `handle` is valid for as long as the guard is alive.
+        if unsafe { GetConsoleMode(self.handle, &mut mode) } == 0 {
+            return;
+        }
+        if mode & CONSOLE_BITS_OFF == 0 {
+            return;
+        }
+        // SAFETY: see above.
+        let _ = unsafe { SetConsoleMode(self.handle, tui_console_mode(mode)) };
     }
 }
 
 #[cfg(windows)]
 impl Drop for ConsoleInputGuard {
     fn drop(&mut self) {
-        // SAFETY: see `disable`.
-        unsafe {
-            let handle = GetStdHandle(STD_INPUT_HANDLE);
-            if !handle.is_null() {
-                SetConsoleMode(handle, self.original);
-            }
-        }
+        // SAFETY: `handle` is still valid here — `device` is dropped after this
+        // method returns — and `original` came from `GetConsoleMode`.
+        let _ = unsafe { SetConsoleMode(self.handle, self.original) };
     }
 }
 
@@ -1249,6 +1542,7 @@ struct Session {
     cwd: PathBuf,
     context: Arc<Mutex<AgentContext>>,
     session: Option<Arc<StdMutex<SessionManager>>>,
+    store: Arc<dyn crate::session::SessionStore>,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
@@ -1539,7 +1833,7 @@ fn summarize_output(tool: &str, output: &ToolOutput) -> String {
             .unwrap_or(false)
     };
     match tool {
-        "bash" => {
+        "bash" | "powershell" => {
             let exit = count("exit_code");
             let lines = text.lines().count();
             let suffix = if flag("truncated") { " (truncated)" } else { "" };
@@ -1622,6 +1916,9 @@ mod tests {
     fn per_tool_details_drive_the_result_summary() {
         let bash = ToolOutput::ok("a\nb").with_details(serde_json::json!({"exit_code": 2}));
         assert_eq!(summarize_output("bash", &bash), "exit 2, 2 lines");
+        // `powershell` runs through the same shell runner, so it reports the
+        // same details and deserves the same summary instead of a byte count.
+        assert_eq!(summarize_output("powershell", &bash), "exit 2, 2 lines");
 
         let read = ToolOutput::ok("x").with_details(serde_json::json!({
             "total_lines": 900, "output_lines": 200, "truncated": true
@@ -1650,6 +1947,71 @@ mod tests {
         let summary = summarize_output("read", &ToolOutput::error(&long));
         assert!(summary.chars().count() <= 110);
         assert!(summary.ends_with("..."));
+    }
+
+    #[test]
+    fn the_reset_sequence_undoes_every_reporting_mode() {
+        for mode in ["1000l", "1002l", "1003l", "1006l", "1015l", "1004l"] {
+            assert!(REPORTING_OFF.contains(mode), "entry leaves {mode} on");
+            assert!(TERMINAL_RESET.contains(mode), "exit leaves {mode} on");
+        }
+        // Bracketed paste is enabled right after the entry sequence, so only
+        // the exit path and the panic hook may undo it.
+        assert!(TERMINAL_RESET.contains("2004l"));
+        assert!(!REPORTING_OFF.contains("2004l"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_console_mode_helper_clears_pointer_and_line_input() {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT,
+            ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE,
+        };
+
+        let dirty = ENABLE_ECHO_INPUT
+            | ENABLE_LINE_INPUT
+            | ENABLE_PROCESSED_INPUT
+            | ENABLE_MOUSE_INPUT
+            | ENABLE_QUICK_EDIT_MODE;
+        let clean = tui_console_mode(dirty);
+        assert_eq!(clean & CONSOLE_BITS_OFF, 0, "every bit must be cleared");
+        assert_ne!(
+            clean & ENABLE_EXTENDED_FLAGS,
+            0,
+            "quick-edit only takes effect with the extended flags"
+        );
+        // A mode that is already clean stays that way, so the tick that
+        // re-applies it cannot churn the console every 100ms.
+        assert_eq!(tui_console_mode(clean), clean);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_console_guard_repairs_a_mode_something_else_changed() {
+        use windows_sys::Win32::System::Console::{GetConsoleMode, SetConsoleMode};
+
+        // `cargo test` may run without a console (piped stdin, CI), and then a
+        // refusal is the right outcome. What must never happen is a guard that
+        // reports success while the console keeps the bits on.
+        let Ok(mut guard) = ConsoleInputGuard::disable() else {
+            return;
+        };
+        let mut mode = 0u32;
+        // SAFETY: the guard holds a live console handle.
+        assert_ne!(unsafe { GetConsoleMode(guard.handle, &mut mode) }, 0);
+        assert_eq!(mode & CONSOLE_BITS_OFF, 0, "entry must clear the bits");
+        // Another process attached to the console puts quick-edit and echo
+        // back; the next check has to repair them.
+        // SAFETY: same handle.
+        assert_ne!(
+            unsafe { SetConsoleMode(guard.handle, mode | CONSOLE_BITS_OFF) },
+            0
+        );
+        guard.assert_clean();
+        // SAFETY: same handle.
+        assert_ne!(unsafe { GetConsoleMode(guard.handle, &mut mode) }, 0);
+        assert_eq!(mode & CONSOLE_BITS_OFF, 0, "the tick must repair the mode");
     }
 
     #[test]

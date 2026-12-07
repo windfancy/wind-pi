@@ -29,6 +29,12 @@ pub struct ModelInfo {
     /// USD per million cached input tokens.
     #[serde(default)]
     pub cost_cache_read: f64,
+    /// Extended-thinking budget per level (`low` → 2048, `high` → 16384, ...).
+    /// Empty uses the built-in table, which is tuned for the vendors this
+    /// program ships with; a model that accepts a wider budget can raise it in
+    /// `models.json` without a rebuild.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budgets: Option<HashMap<String, u32>>,
 }
 
 impl ModelInfo {
@@ -52,6 +58,7 @@ impl ModelInfo {
             cost_input,
             cost_output,
             cost_cache_read,
+            thinking_budgets: None,
         }
     }
 
@@ -114,6 +121,17 @@ impl ModelCatalog {
         self.find(id).map(|model| model.context_window)
     }
 
+    /// Per-model thinking budget from the catalog, if one is configured.
+    ///
+    /// Only the override lives here: each provider keeps its own defaults,
+    /// because the same level means different token counts on different wires.
+    pub fn thinking_budget_override(&self, model_id: &str, level: &str) -> Option<u32> {
+        let level = level.trim().to_ascii_lowercase();
+        self.find(model_id)
+            .and_then(|model| model.thinking_budgets.as_ref())
+            .and_then(|overrides| overrides.get(&level).copied())
+    }
+
     fn load() -> Self {
         let mut models = builtin_models();
         let mut by_id: HashMap<String, usize> = models
@@ -150,16 +168,6 @@ fn user_models_path() -> Option<PathBuf> {
     let config = crate::settings::Settings::default_path();
     let dir = config.parent()?;
     let models = dir.join("models.json");
-    if models.exists() {
-        return Some(models);
-    }
-    // Pre-rename layout: `~/.pi-rust/models.json` next to `~/.wind-pi`.
-    if dir.file_name().and_then(|name| name.to_str()) == Some(".wind-pi") {
-        let legacy = dir.with_file_name(".pi-rust").join("models.json");
-        if legacy.exists() {
-            return Some(legacy);
-        }
-    }
     Some(models)
 }
 
@@ -171,6 +179,29 @@ fn builtin_models() -> Vec<ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_budgets_come_from_the_catalog_when_configured() {
+        let mut model = ModelInfo::new("tuned", "p", 1, 1, true, 0.0, 0.0, 0.0);
+        let catalog = ModelCatalog::from_models(vec![model.clone()]);
+        assert_eq!(
+            catalog.thinking_budget_override("tuned", "high"),
+            None,
+            "no override means the provider's own table applies"
+        );
+        model.thinking_budgets = Some(HashMap::from([("high".to_string(), 16_384u32)]));
+        let catalog = ModelCatalog::from_models(vec![model]);
+        assert_eq!(
+            catalog.thinking_budget_override("tuned", "high"),
+            Some(16_384)
+        );
+        // Level names are case-insensitive, and unlisted levels stay unset.
+        assert_eq!(
+            catalog.thinking_budget_override("tuned", "HIGH"),
+            Some(16_384)
+        );
+        assert_eq!(catalog.thinking_budget_override("tuned", "low"), None);
+    }
 
     #[test]
     fn finds_models_by_id_or_provider_prefix() {

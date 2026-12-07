@@ -197,6 +197,17 @@ impl Job {
         let Ok(state) = self.state.lock() else {
             return json!({ "status": "error", "error": "job lock poisoned" });
         };
+        // Items finish in whatever order the workers get to them, but a caller
+        // reads `findings[0]` as "the first submitted item". Sorting by index
+        // makes the array match the item list instead of the completion order;
+        // findings without an index keep their place at the end.
+        let mut findings = state.findings.clone();
+        findings.sort_by_key(|finding| {
+            finding
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX)
+        });
         json!({
             "job_id": state.id,
             "kind": state.kind,
@@ -204,7 +215,7 @@ impl Job {
             "total": state.total,
             "done": state.done,
             "dropped": state.dropped,
-            "findings": state.findings,
+            "findings": findings,
             "hits": state.hits,
             "error": state.error,
             "started_ms": state.started_ms,
@@ -557,7 +568,6 @@ fn run_job(
         let proxy = proxy.clone();
         let kind = kind.clone();
         let runner = runner.clone();
-        let adaptive = adaptive;
         let consecutive_failures = consecutive_failures.clone();
         let cooldown_until = cooldown_until.clone();
         let checkpoint_path = checkpoint_path.clone();
@@ -939,8 +949,14 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         let findings = polled["findings"].as_array().unwrap();
         assert_eq!(findings.len(), 3);
-        // 宿主会为每个 item 注入 job_id，echo 原样回显即包含它。
-        assert_eq!(findings[0]["result"]["echo"]["n"], json!(0));
+        // The host injects `job_id` into every item; echo reflects it back.
+        // Findings are ordered by `index`, not by completion order, so a caller
+        // can read `findings[n]` as item n even with concurrency > 1.
+        let order: Vec<u64> = findings
+            .iter()
+            .map(|finding| finding["result"]["echo"]["n"].as_u64().unwrap())
+            .collect();
+        assert_eq!(order, vec![0, 1, 2]);
         assert_eq!(findings[0]["result"]["echo"]["job_id"], json!("j1"));
     }
 

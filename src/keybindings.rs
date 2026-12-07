@@ -1,8 +1,8 @@
 //! Configurable keybindings.
 //!
 //! `<agent-dir>/keybindings.json` maps action ids to one key or a list of keys.
-//! Action ids follow pi (`app.tools.expand`, `app.model.cycleForward`, ...), so
-//! an existing keybindings file keeps working. Unknown ids and unparsable keys
+//! Action ids are stable strings (`app.tools.expand`, `app.model.cycleForward`,
+//! ...), so an existing keybindings file keeps working across releases. Unknown ids and unparsable keys
 //! are reported, and the defaults stay in place for them.
 
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ pub enum Action {
     ModelBackward,
     ThinkingCycle,
     TranscriptClear,
+    ExternalEditor,
     ScrollPageUp,
     ScrollPageDown,
     ScrollLineUp,
@@ -39,6 +40,7 @@ impl Action {
             Self::ModelBackward => "app.model.cycleBackward",
             Self::ThinkingCycle => "app.thinking.cycle",
             Self::TranscriptClear => "app.transcript.clear",
+            Self::ExternalEditor => "app.editor.external",
             Self::ScrollPageUp => "app.scroll.pageUp",
             Self::ScrollPageDown => "app.scroll.pageDown",
             Self::ScrollLineUp => "app.scroll.lineUp",
@@ -48,7 +50,7 @@ impl Action {
     }
 
     fn parse(id: &str) -> Option<Self> {
-        const ALL: [Action; 12] = [
+        const ALL: [Action; 13] = [
             Action::Interrupt,
             Action::Quit,
             Action::ToolsExpand,
@@ -56,6 +58,7 @@ impl Action {
             Action::ModelBackward,
             Action::ThinkingCycle,
             Action::TranscriptClear,
+            Action::ExternalEditor,
             Action::ScrollPageUp,
             Action::ScrollPageDown,
             Action::ScrollLineUp,
@@ -189,6 +192,9 @@ impl KeyBindings {
         map.insert(Action::ModelBackward, vec![parse("ctrl+shift+p")]);
         map.insert(Action::ThinkingCycle, vec![parse("shift+tab")]);
         map.insert(Action::TranscriptClear, vec![parse("ctrl+l")]);
+        // Ctrl+G rather than a chord: a stroke table has no `ctrl+x ctrl+e`,
+        // and this is the key hands-off editors have used for the same job.
+        map.insert(Action::ExternalEditor, vec![parse("ctrl+g")]);
         map.insert(Action::ScrollPageUp, vec![parse("pageup")]);
         map.insert(Action::ScrollPageDown, vec![parse("pagedown")]);
         map.insert(Action::ScrollLineUp, vec![parse("ctrl+up")]);

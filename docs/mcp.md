@@ -46,7 +46,6 @@ TUI 里 `/trust` 保存信任并立即重新加载 settings、resources 和 keyb
 - `.wind-pi/settings.json`、`.wind-pi/mcp.json`、`.wind-pi/keybindings.json`
 - `.wind-pi/skills/`、`.wind-pi/prompt-templates/`
 - `Component/`、`components/`（WASM 组件）
-- 旧名 `.pi-rust/settings.json`
 
 决定保存在 `<配置目录>/trust.json`，按规范化后的绝对路径记录。
 

@@ -31,6 +31,7 @@ Sessions:
   --session <id|path>     Open a specific session
   --no-session            Do not persist this run
   --session-dir <dir>     Session storage directory
+  --store <backend>       Session store: sqlite (default) or jsonl
   --fork <id|path>        Copy a session into a new one
   --name <name>           Name the session
 
@@ -215,6 +216,8 @@ pub struct Config {
     pub mode: Mode,
     pub session: SessionChoice,
     pub session_dir: Option<PathBuf>,
+    /// Which backend persists sessions (`--store`).
+    pub store: StoreChoice,
     pub session_name: Option<String>,
     pub fork: Option<String>,
     pub print: bool,
@@ -256,6 +259,34 @@ pub enum Mode {
     Text,
     Json,
     Rpc,
+}
+
+/// Where sessions are persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreChoice {
+    /// One JSONL file per session; portable and greppable, no cross-process
+    /// write detection.
+    Jsonl,
+    /// One database file; WAL lets several instances write, with a version
+    /// check instead of a silently diverging leaf.
+    Sqlite,
+}
+
+impl StoreChoice {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "jsonl" => Ok(Self::Jsonl),
+            "sqlite" | "db" => Ok(Self::Sqlite),
+            other => bail!("unknown store: {other}. Use jsonl or sqlite."),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jsonl => "jsonl",
+            Self::Sqlite => "sqlite",
+        }
+    }
 }
 
 /// How this invocation picks its session.
@@ -300,6 +331,12 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
     };
     let mut session_explicit = false;
     let mut session_dir = settings.session_dir.clone().map(PathBuf::from);
+    let mut store = settings
+        .store
+        .as_deref()
+        .map(StoreChoice::parse)
+        .transpose()?
+        .unwrap_or(StoreChoice::Sqlite);
     let mut session_name = None;
     let mut fork = None;
     let mut print = false;
@@ -314,9 +351,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
     let mut no_tools = settings.no_tools.unwrap_or(false);
     let mut no_builtin_tools = settings.no_builtin_tools.unwrap_or(false);
     let mut components_dir = settings.components.clone().map(PathBuf::from).or_else(|| {
-        env::var_os("WIND_PI_COMPONENTS")
-            .or_else(|| env::var_os("PI_RUST_COMPONENTS"))
-            .map(PathBuf::from)
+        env::var_os("WIND_PI_COMPONENTS").map(PathBuf::from)
     });
     let mut no_components = settings.no_components.unwrap_or(false);
     let mut no_mcp = settings.no_mcp.unwrap_or(false);
@@ -354,13 +389,13 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
     let mut proxies = settings.proxies.clone().unwrap_or_default();
     // A configured proxy file is a convenience, not a requirement: a missing or
     // unreadable file must not stop startup.
-    if let Some(path) = settings.proxy_file.as_deref() {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                let line = line.trim();
-                if !line.is_empty() && !line.starts_with('#') {
-                    proxies.push(line.to_string());
-                }
+    if let Some(path) = settings.proxy_file.as_deref()
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.is_empty() && !line.starts_with('#') {
+                proxies.push(line.to_string());
             }
         }
     }
@@ -444,6 +479,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
                 set_session(&mut session, &mut session_explicit, SessionChoice::None)?;
             }
             "--session-dir" => session_dir = Some(PathBuf::from(next_value(&mut args, &arg)?)),
+            "--store" => store = StoreChoice::parse(&next_value(&mut args, &arg)?)?,
             "--name" => session_name = Some(next_value(&mut args, &arg)?),
             "--fork" => fork = Some(next_value(&mut args, &arg)?),
             "-p" | "--print" => print = true,
@@ -548,6 +584,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         mode,
         session,
         session_dir,
+        store,
         session_name,
         fork,
         print,

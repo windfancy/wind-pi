@@ -39,7 +39,7 @@
 | `src/config.rs` | CLI 解析、参数覆盖 | `Config`、`Overrides`、`Mode`、`SessionChoice` |
 | `src/settings.rs` | 全局/项目配置、环境变量、设置草稿 | `Settings`、`SettingsDraft`、`CompactionSettings` |
 | `src/models.rs` | 内置模型元数据、`models.json` 覆盖 | `ModelCatalog`、`ModelInfo` |
-| `src/session.rs` | JSONL 会话树、恢复、压缩/分支条目、导出 | `SessionManager`、`SessionEntry`、`EntryData` |
+| `src/session/` | 会话树、分支、压缩条目、导出；持久化经 `SessionStore` 端口 | `SessionManager`、`SessionStore`、`JsonlStore`、`SqliteStore`、`EntryData` |
 | `src/prompt.rs` | 系统提示词、项目上下文（AGENTS.md） | `build_system_prompt` |
 | `src/input.rs` | `@path` 展开、图片 base64 | `ExpandedInput`、`Image` |
 | `src/compaction.rs` | 摘要请求、压缩策略 | `CompactionSettings`、`maybe_compact` |

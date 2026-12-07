@@ -5,7 +5,7 @@
 - 命令行：`src/config.rs` 的匹配分支与 `HELP`
 - 设置项：`src/settings/spec.rs`（49 键 / 5 组的唯一登记表）；已配置模型见 `src/profiles.rs`
 - 默认值与目录：`src/settings.rs`
-- 资源、会话、组件、MCP：`src/resources.rs`、`src/session.rs`、`src/cli.rs`、`src/mcp.rs`
+- 资源、会话、组件、MCP：`src/resources.rs`、`src/session/`、`src/cli.rs`、`src/mcp.rs`
 
 ## 0. 优先级与总入口
 
@@ -145,6 +145,7 @@
 | `provider` | text | 未设置 = `auto` | 厂商预设或 `openai`/`anthropic`/`google`/`bedrock` | `--provider` |
 | `base-url` | text | `https://api.deepseek.com/v1` | OpenAI 兼容端点 | `--base-url` |
 | `api-key` | secret | 空 | 明文存 `config.json`（Unix 权限 0600） | `--api-key` |
+| `api-key-command` | text | 空 | Key 为空时执行该命令，取首个非空输出行为 Key | — |
 | `max-tokens` | number | 空 = 厂商默认 | 输出上限 | `--max-tokens` |
 | `temperature` | number | 空 = 厂商默认 | 采样温度 | `--temperature` |
 | `thinking` | enum | 空 | 7 档：`off`…`max` | `--thinking` |
@@ -245,7 +246,6 @@
 | `WIND_PI_COMPONENTS` | `components` | |
 | `WIND_PI_HOME` | 配置目录本身 | 优先级最高，直接决定所有派生路径 |
 | `NO_COLOR` | `color=false` | 跨工具约定，任意值即生效 |
-| `PI_RUST_*` | 同名旧前缀 | 兼容回退，`WIND_PI_*` 优先 |
 
 厂商专用 Key 变量（仅向导提示与读取用，不直接写入配置）：`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`、`ZHIPUAI_API_KEY`、`MOONSHOT_API_KEY`、`ARK_API_KEY`、`HUNYUAN_API_KEY`、`QIANFAN_API_KEY`、`SPARK_API_KEY`、`SILICONFLOW_API_KEY`、`MINIMAX_API_KEY`、`STEPFUN_API_KEY`。
 
@@ -257,12 +257,11 @@
 
 解析顺序，第一个**可写**的胜出：
 
-1. `WIND_PI_HOME`（或旧 `PI_RUST_HOME`）——直接作为目录
+1. `WIND_PI_HOME`——直接作为目录
 2. **exe 所在目录**（发布布局；`target/debug`、`target/release`、`target/*/deps` 被跳过）
 3. `~/.wind-pi`
 4. `%APPDATA%\wind-pi`（非 Windows 为 `$XDG_CONFIG_HOME/wind-pi`）
 5. `<cwd>/.wind-pi`
-6. 旧目录 `~/.pi-rust`、`<cwd>/.pi-rust`（仅对 `.wind-pi` 结尾的候选生成）
 
 ### 4.2 输入目录（只读）
 
@@ -293,7 +292,7 @@
 
 | 路径 | 内容 | 何时写 |
 |---|---|---|
-| `<配置目录>/config.json` | 全部 48 个设置项，含明文 `api-key` | `config set`、面板保存、`auth login`、向导 |
+| `<配置目录>/config.json` | 全部 50 个设置项，含明文 `api-key` | `config set`、面板保存、`auth login`、向导 |
 | `<配置目录>/trust.json` | 已信任的项目路径 | `--approve` 或面板确认 |
 | `<cwd>/sessions/<YYYY-MM-DD>_<HH-MM-SS>_<id8>.jsonl` | 会话记录（平铺，不再按 cwd 分子目录） | 每次非 `--no-session` 运行 |
 | `<cwd>/reports/<YYYY-MM-DD>/<组件 id>/`（`raw/`、`jobs/`、`audit.jsonl`、`kv/`、`kb.json`） | 组件产物与任务检查点 | 组件跑批时 |
@@ -317,6 +316,7 @@
 | `app.model.cycleBackward` | `Ctrl+Shift+P` | 上一个模型 |
 | `app.thinking.cycle` | `Shift+Tab` | 切换思考档位 |
 | `app.transcript.clear` | `Ctrl+L` | 清屏 |
+| `app.editor.external` | `Ctrl+G` | 用 `$VISUAL` / `$EDITOR` 编辑当前输入 |
 | `app.scroll.pageUp` | `PageUp` | 上翻 10 行 |
 | `app.scroll.pageDown` | `PageDown` | 下翻 10 行 |
 | `app.scroll.lineUp` | `Ctrl+Up` | 上移 3 行 |

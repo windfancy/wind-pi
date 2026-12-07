@@ -5,7 +5,7 @@ use regex::Regex;
 
 /// A compiled glob for relative paths.
 ///
-/// Patterns without `/` match the file name at any depth, like pi; patterns
+/// Patterns without `/` match the file name at any depth; patterns
 /// with `/` match the whole relative path. `**/` matches zero or more
 /// directories, `*` stays within one segment, and `?` matches one character.
 pub struct PathGlob {

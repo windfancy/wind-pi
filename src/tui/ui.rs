@@ -328,8 +328,6 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// Formats a token budget compactly: `800`, `128k`, `1.0M`.
-
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, area);
     // This line is one row, so anything at the right end is the first thing a

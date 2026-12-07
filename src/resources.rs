@@ -1,6 +1,6 @@
 //! Skills and prompt templates discovered on disk.
 //!
-//! Layout, matching pi's resource conventions:
+//! Layout of the on-disk resources:
 //! - `<config>/skills/<name>/SKILL.md` or `<config>/skills/<name>.md`
 //! - `<cwd>/.wind-pi/skills/...`
 //! - `<config>/prompt-templates/<name>.md`

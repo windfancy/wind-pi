@@ -1,5 +1,5 @@
-//! Core message, tool, and usage types, aligned with pi's wire and session
-//! formats (camelCase, content blocks, `toolResult` role).
+//! Core message, tool, and usage types shared by the providers, the agent loop
+//! and the session log (camelCase on the wire, content blocks, `toolResult`).
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};

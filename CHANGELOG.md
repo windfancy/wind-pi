@@ -8,6 +8,75 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Added
 
+- `--store sqlite` (and the `store` setting) keeps sessions in one SQLite
+  database instead of a JSONL file per session, and is now the default.
+  `--store jsonl` keeps the old layout for greppable, self-contained files and
+  for network directories, where WAL is unreliable. The tree, exports and the
+  TUI are the same for both, because both implement `SessionStore`. SQLite is
+  what makes several instances on one project safe: `sessions.version`
+  compares and swaps the active leaf, so a stale writer gets `Diverged` with
+  the other leaf instead of silently overwriting it. WAL lets readers and one
+  writer coexist; every write is a short `BEGIN IMMEDIATE` transaction with a
+  5s `busy_timeout`, so no path waits forever. The stored header and entry
+  JSON are kept verbatim, so `export` reproduces the file backend byte for
+  byte.
+
+- `wind-pi sessions import [--from <dir>] [--into <db>] [--dry-run]` copies an
+  existing JSONL session directory into the database. An id already present is
+  skipped, so the import is idempotent and a partial run can be repeated. A
+  directory that still holds JSONL sessions gets a warning on the first start
+  with an empty database, rather than silently looking like it lost them.
+
+- `Ctrl+G` (`app.editor.external`) hands the prompt to `$VISUAL`, then
+  `$EDITOR`, then `vi` (`notepad` on Windows) and puts the result back in the
+  input box — it never submits, so Enter stays the only way a prompt leaves the
+  interface. The command may carry arguments (`code --wait`). A long prompt is
+  the one thing a terminal input box is genuinely bad at, and the trigger was a
+  key, not a new dependency or an embedded editor. The temp file lives under the
+  system temp directory, is `0600` on Unix, is removed afterwards, and prompts
+  over 1 MiB are refused rather than written out. A non-zero editor exit means
+  "abandon" (vim's `:cq`), so the prompt is untouched. While the child runs the
+  input thread stops reading keys and the terminal is released (raw mode off,
+  alternate screen left); the interface repaints from its own state on return.
+
+- `docs/boundaries.md` states what the four gates actually gate: trust decides
+  what is loaded from the project, risk decides which calls may run, scope decides
+  which targets they may reach, and the WASM sandbox decides what a component can
+  touch. It also lists what none of them provide — there is no container, no
+  seccomp, no filesystem jail for the built-in tools, and scope is a whitelist,
+  not an authorization check.
+
+- Prompt caching for Anthropic: the system prompt is sent as one text block with
+  `cache_control: {"type": "ephemeral"}`. The API caches a prefix in the order
+  tools → system → messages, so a single breakpoint covers the tool declarations
+  too; the transcript stays uncached because it changes every turn. A gateway that
+  predates the field answers 400 — only that case (400 mentioning
+  `cache_control`) is retried once without the marker, everything else reports
+  the real error. Hit counts surface as `cache read` from `cache_read_input_tokens`.
+
+- Job findings are ordered by item index. Workers finish in whatever order they
+  get to the items, so `job_poll` used to return them in completion order and a
+  caller reading `findings[0]` as "item 0" was right only by luck — the
+  concurrency test failed intermittently for exactly that reason.
+
+- `api_key_command` (`api-key-command`): when `api_key` is empty, run one shell
+  command and use its first non-empty output line as the key. Subscriptions and
+  vaults hand out tokens that expire or should never be copied into a config
+  file; this keeps the fetch outside the program without one bespoke OAuth flow
+  per vendor. An explicit `api_key` (setting, flag or environment) always wins,
+  the command runs once per process with a 5s timeout, its output never reaches
+  the logs or the session, and a failure only warns — the run continues and
+  reports a missing key where it actually matters.
+
+- A key from `api_key_command` is refreshed when the endpoint stops accepting
+  it: `401`/`403` (and Google's `API_KEY_INVALID`, which arrives as a 400)
+  triggers one more run of the command and one retry of that request. Without
+  it the only fix for an expired token was restarting the process, which made
+  the command useless for exactly the long-running sessions it was meant for.
+  The retry is bounded to one per request, a burst of parallel rejections shares
+  a single command run, and a key the user supplied is never replaced — only a
+  request still carrying the helper's own key is refreshed.
+
 - Configured models (`model_profiles`, `model_profile`), the thing that was
   missing between "a preset vendor" and "a working request". A profile bundles
   a model name with its provider, endpoint, API key and context window, so
@@ -116,7 +185,7 @@ All notable changes to wind-pi are recorded here. The format follows
 - Per-tool result summaries: read shows lines read, bash the exit code, edit the
   replacement count, grep/find the match count, ls the entry count.
 - Skills (`/skill:<name>`), prompt templates (`/<name>`), theme JSON files, and
-  `keybindings.json` with pi-compatible action ids; `/reload` rescans.
+  `keybindings.json` with stable action ids; `/reload` rescans.
 - MCP stdio client: configured servers register `mcp__<server>__<tool>`; a
   failing server only warns.
 - Project trust: project settings, MCP servers, WASM components, and resources
@@ -152,6 +221,53 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Changed
 
+- Sessions persist through a `SessionStore` port (`src/session/store.rs`).
+  `JsonlStore` is the file backend and still the default, and the domain in
+  `src/session/mod.rs` no longer touches the filesystem, so a database backend
+  can be added without changing the entry tree, exports, or the TUI.
+  `SessionManager::create_with` / `open_with` take any `Arc<dyn SessionStore>`;
+  every existing signature is unchanged, so no call site moved.
+
+- Compaction cuts at a point the transcript format allows. The token budget only
+  picks a candidate; a cut that would have started on a `tool_result` now backs
+  up to the assistant message that issued the call, and an `assistant` message
+  stays with the user turn that prompted it. Both can push the kept window past
+  its budget on purpose: an oversized transcript still works, a tool result whose
+  call was summarized away is rejected by every provider.
+
+- A compaction summary now ends with the files the work read and changed. The
+  list is extracted from the tool calls in code instead of being left to the
+  summarizer, because transcript rendering truncates long calls exactly when the
+  transcript is largest, and it is parsed back out of the previous summary so it
+  accumulates across any number of compactions without a new session field.
+
+- Transient provider failures follow one policy instead of four copies of
+  "sleep a second, try once more": up to three attempts, `Retry-After` honored
+  when the server sends delta-seconds (capped at 30s), otherwise exponential
+  backoff (0.5s doubling, 8s ceiling). 4xx responses are never retried, and each
+  attempt re-signs an AWS request instead of replaying stale SigV4 headers.
+
+- The response head has a 90s timeout. It only covers headers: a slow model is
+  not a failure, a silent endpoint is. The stream body keeps its idle timeout.
+
+- An interrupted stream no longer discards the turn. Text that already arrived
+  is kept, the message is marked `error` (or `aborted` when the user pressed
+  Esc) with the provider's reason, and it is appended to the session like any
+  other assistant message. Tool calls are dropped instead: a call whose
+  arguments may have been cut off must not reach the transcript, or the next
+  request carries a `tool_call` that never produces a result and every provider
+  rejects that shape. A failure that produced no content at all is still
+  reported without appending an empty message.
+
+- The pre-rename compatibility layer is gone: `.pi-rust` config directories,
+  `PI_RUST_*` environment variables and the `PI_RUST_HOME` fallback are no
+  longer read. There is one config location rule and one variable prefix.
+
+- Documentation and comments describe what the code does instead of comparing it
+  with another tool. The roadmap's "gap list" is now a capability boundary: what
+  is deliberately not built, why, and what would have to change for a deferred
+  item to come back.
+
 - Run output other than configuration now lives in the working directory instead
   of the config directory. Sessions go to `<cwd>/sessions/` as one flat
   directory (`2026-01-01_09-30-15_a1b2c3d4.jsonl` — local date, time, session id);
@@ -184,7 +300,8 @@ All notable changes to wind-pi are recorded here. The format follows
   and `ModelInfo` lookups match a slash-containing id before stripping a
   `provider/` prefix.
 - Session files are named `<YYYYMMDD>-<HHMMSS>-<id>.jsonl` in local time instead
-  of `<unix_ms>_<id>.jsonl`; the header timestamp stays UTC for pi compatibility.
+  of `<unix_ms>_<id>.jsonl`; the header timestamp stays UTC so a session file
+  reads the same on any machine.
 - `models.json` is resolved from the config directory like every other file,
   instead of a separate `~/.wind-pi` rule that ignored the new layout.
 - An unlisted model no longer silently uses a 128k window. With
@@ -203,6 +320,69 @@ All notable changes to wind-pi are recorded here. The format follows
   (3 lines) and `Ctrl+Home`/`Ctrl+End`.
 
 ### Fixed
+
+- Session files are created with `create_new` and a colliding name is retried.
+  The old path used `std::fs::write`, which truncates: the name carries only a
+  second-resolution stamp, so two instances starting together could share a name
+  and one would overwrite the other's header.
+
+- `append` writes one buffer. `writeln!` formats the line and the newline as two
+  separate writes, which on an `O_APPEND` file lets a second process append
+  between them and merge both lines into one unparseable line.
+
+- Reading a session tolerates one torn trailing line, which is what a concurrent
+  append looks like from the reader's side, and still refuses a broken line
+  anywhere else. Before this, a session another instance was writing could not be
+  opened at all.
+
+- The header rewrite uses a unique temporary name. The fixed `.jsonl.tmp` path
+  meant a fork and a checkout in one directory could clobber each other's temp
+  file and publish the wrong bytes.
+
+- `powershell` calls showed nothing but the tool name. The transcript line is
+  built from `summarize_call`, which had a `bash` arm and no `powershell` arm,
+  so `→ powershell` was the whole line and the command was visible only after
+  `Ctrl+O`; the result summary fell back to "N lines, M bytes" instead of the
+  `exit <code>, N lines` that `bash` gets from the same runner. Both now treat
+  the two shell tools alike.
+
+- A closed stdout is no longer a panic. `wind-pi --mode json … | head -1` used
+  to take the process down with `failed printing to stdout: Broken pipe` and
+  exit 101, which contradicts the exit codes the CLI documents and turns a
+  normal pipeline into a stack trace. Every stdout write on the JSON, RPC and
+  text paths now ignores the write error: a reader that stopped listening ends
+  the output, not the process.
+
+- Selecting text with the mouse could still leave the keyboard dead. The console
+  guard asked `GetStdHandle(STD_INPUT_HANDLE)` for the input mode, but crossterm
+  drives the console through `CONIN$`; when stdin is redirected the standard
+  handle is a pipe, `GetConsoleMode` fails, and the cleanup was skipped in
+  silence while the interface kept running — so quick-edit stayed on, a drag
+  started a selection, and the console swallowed every keystroke until `Esc`.
+  The device is now opened by name, the standard handle is only a fallback, and a
+  console that refuses is reported in the transcript instead of being ignored.
+
+- The console input mode is window state shared with every process attached to
+  it, so anything else could put echo, line input, mouse reporting or quick-edit
+  back and the running interface would never notice. The event loop now re-checks
+  it on its 100ms tick and repairs it, which also covers a child process that
+  restores echo and leaves the console buffering keys until Enter.
+
+- A panic that did not unwind through the terminal guard left focus reporting and
+  bracketed paste on, and the next program inherited them — a paste then arrived
+  wrapped in `?2004` markers, which a client that does not strip them shows as
+  escape debris inside its own prompt. A panic hook now writes the same reset
+  sequence the exit path does.
+
+- The thread that reads input exited on the first error, which closed the event
+  channel and either quit the interface or left it ignoring every key. A failed
+  read is now retried instead of ending the thread.
+
+- A keybinding moved onto a plain character never fired: the character arm sat
+  above the action matches, so `k` for line-up scrolled nothing and inserted a
+  `k` instead. Character input is matched last. `PageUp`/`PageDown` with the
+  completion list open now scroll the transcript like everywhere else, instead of
+  being captured by the list.
 
 - Picking a model from a preset used to write `model` and nothing else, so
   choosing `qwen-plus` while the endpoint still pointed at DeepSeek failed on

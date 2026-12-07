@@ -24,7 +24,9 @@ struct StreamEntry {
 
 enum StreamKind {
     Plain(TcpStream),
-    Tls(native_tls::TlsStream<TcpStream>),
+    // Boxed: the TLS stream owns buffers large enough to make every variant
+    // this size, and a plain connection is by far the common case.
+    Tls(Box<native_tls::TlsStream<TcpStream>>),
 }
 
 impl Read for StreamKind {
@@ -293,7 +295,7 @@ impl HostState {
         )
         .map_err(HostError::Network)?;
         let stream = if tls {
-            StreamKind::Tls(tls_connect(stream, &server_name, verify)?)
+            StreamKind::Tls(Box::new(tls_connect(stream, &server_name, verify)?))
         } else {
             StreamKind::Plain(stream)
         };

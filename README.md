@@ -88,7 +88,7 @@ wind-pi
 | `openai` | 任意 OpenAI Chat Completions 兼容端点（自建 vLLM / LM Studio 等） |
 | `anthropic` / `google` / `bedrock` | 保留的原生协议实现，按需显式指定 |
 
-统一行为：流式解析用 UTF-8 逐字节解码，跨网络分块时不会切坏中文；429 / 5xx 在开始流之前退避 1 秒重试一次；流空闲 120 秒超时；OpenAI 兼容层在字段不兼容（`max_completion_tokens`、`stream_options`、`reasoning_content`）时自动降级重试；DeepSeek 系端点回传 `reasoning_content` 作为思考内容。
+统一行为：流式解析用 UTF-8 逐字节解码，跨网络分块时不会切坏中文；响应头 90 秒超时，流空闲 120 秒超时；429 / 5xx / 连接失败最多尝试三次，遵循 `Retry-After`，否则指数退避（0.5s 起、8s 封顶），4xx 不重试；流中断时保留已收到的文本并标记 `error`，未完成的 tool call 丢弃；OpenAI 兼容层在字段不兼容（`max_completion_tokens`、`stream_options`、`reasoning_content`）时自动降级重试；DeepSeek 系端点回传 `reasoning_content` 作为思考内容。
 
 思考等级 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`，OpenAI 侧映射为 `reasoning_effort`，Anthropic 侧映射为 thinking budget。
 
@@ -123,6 +123,7 @@ wind-pi --session <id>  # 指定会话
 | `Ctrl+C` | 运行中中止；空闲时先清空输入，再按退出 |
 | `Ctrl+D` | 退出 |
 | `Ctrl+L` | 清空转写 |
+| `Ctrl+G` | 用 `$VISUAL` / `$EDITOR` 编辑当前输入，返回后写回输入框 |
 | `PageUp` / `PageDown`、`Ctrl+Up` / `Ctrl+Down` | 滚动转写，溢出时右侧显示滚动条 |
 | `Ctrl+Home` / `Ctrl+End` | 跳到顶部 / 回到最新并恢复跟随 |
 | `Ctrl+O` | 展开或收起最近一次工具调用的完整输出（diff 带行着色） |
@@ -186,7 +187,7 @@ wind-pi --session <id>  # 指定会话
 
 | 分组 | 字段 | 说明 |
 | --- | --- | --- |
-| 模型 | `model` `provider` `base_url` `api_key` `max_tokens` `temperature` `thinking` `context_tokens` `max_turns` `scoped_models` `compaction` | 与对应命令行参数同名同义 |
+| 模型 | `model` `provider` `base_url` `api_key` `api_key_command` `max_tokens` `temperature` `thinking` `context_tokens` `max_turns` `scoped_models` `compaction` | 与对应命令行参数同名同义 |
 | 工具 | `tools` `exclude_tools` `no_tools` `no_builtin_tools` `components` `no_components` `no_mcp` `skills` `prompt_templates` `no_skills` `no_prompt_templates` `no_themes` `system_prompt` `append_system_prompt` `no_context_files` `shell` | `tools`/`exclude_tools` 被 `-t`/`-xt` 替换，其余列表追加 |
 | 权限 | `allow_hosts` `allow_private` `allow_any` `allow_risk` `allow_dirs` `listen_any` `net_probe` `proxies` `proxy_file` `component_limits` `approve` | `--allow-host` / `--allow-dir` / `--proxy` 追加到配置列表 |
 | 会话 | `workdir` `session_dir` `no_session` `mode` | `workdir` 是 `-C/--cwd` 的默认值 |
@@ -246,6 +247,15 @@ wind-pi auth status                   # provider / model / base URL / 掩码后�
 wind-pi auth check --json             # 是否已配置；未配置时退出码 1
 wind-pi auth logout                   # 清除保存的 key（不影响环境变量）
 ```
+
+订阅或外部凭据管理（Token 会过期、密钥在 vault 里）不必把明文写进配置：`api_key_command` 在 Key 为空时执行一条命令，取首个非空输出行作为 Key，且**不会写回配置**。显式设置 `api_key`（设置项 / `--api-key` / 环境变量）时命令不执行。
+
+```bash
+wind-pi config set api-key-command 'op read op://vault/deepseek/key'
+wind-pi config set api-key-command 'gh auth token'
+```
+
+命令 5 秒超时，跑一次；失败只打警告，不阻止启动。Key 被端点拒绝（401/403、Google 的 `API_KEY_INVALID`）时会重新执行一次并重试该请求，所以长时间运行的会话不需要因为 token 过期而重启；用户自己填的 Key 不会被命令替换。
 
 ## 会话
 
@@ -351,7 +361,7 @@ src/
 ## 开发
 
 ```bash
-cargo test                          # 239 个单元测试 + 20 个集成测试
+cargo test                          # 371 个单元测试 + 43 个集成测试
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 scripts/dist.sh                     # 打包 dist/ 并写 SHA256SUMS.txt

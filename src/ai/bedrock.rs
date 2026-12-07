@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use hmac::{Hmac, Mac};
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use crate::ai::ChatRequest;
 use crate::ai::Provider;
 use crate::ai::event::AssistantEvent;
-use crate::ai::openai::format_error_body;
+use crate::ai::retry;
 use crate::ai::sse;
 use crate::ai::types::{Content, Image, Message, Model, StopReason, Usage, now_millis};
 
@@ -151,8 +151,9 @@ async fn send_request(
     body: Value,
 ) -> Result<reqwest::Response> {
     let payload = serde_json::to_vec(&body).context("could not encode the request body")?;
-    let mut transient_retry = false;
-    loop {
+    // SigV4 stamps the current time into the signature, so every attempt signs
+    // again instead of replaying the first set of headers.
+    retry::send(|| {
         let amz_date = amz_now();
         let headers = sign_request(SigningRequest {
             method: "POST",
@@ -168,27 +169,9 @@ async fn send_request(
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        let response = request
-            .send()
-            .await
-            .context("request to the model endpoint failed")?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-        let text = response.text().await.unwrap_or_default();
-        if !transient_retry
-            && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-        {
-            transient_retry = true;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        }
-        bail!(
-            "model endpoint returned HTTP {status}: {}",
-            format_error_body(&text)
-        );
-    }
+        request
+    })
+    .await
 }
 
 fn send_all(sender: &UnboundedSender<AssistantEvent>, events: Vec<AssistantEvent>) -> bool {

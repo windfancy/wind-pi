@@ -18,7 +18,7 @@ scripts/dist.sh                          # 打开发布包到 dist/ + SHA256SUMS
 ```
 
 提交前跑 `cargo test` 与 `cargo clippy --all-targets`（CI 也执行这两项）。
-生成器只在 pi 元数据变化时需要重跑；生成结果已入库。
+模型目录是 `src/providers.rs` 里的一张静态表，新增厂商或模型直接改这张表即可，没有生成器。
 
 ## 测试分层
 
@@ -27,8 +27,12 @@ scripts/dist.sh                          # 打开发布包到 dist/ + SHA256SUMS
 | 单元测试 | 各模块 `#[cfg(test)]` | 解析、工具行为、SSE/事件解码、会话格式、Markdown/主题、TUI 键盘/渲染、provider 请求体 |
 | WASM compute | `tests/wasm_compute.rs` | 装载 compute 组件、工具名映射、`hash.identify` / `wordlist.mutate` 调用 |
 | WASM 网络 | `tests/wasm_network.rs` | host.call、会话/Cookie、Scope、风险 gate；`--ignored` 跑完整 windtoolkit dist |
+| WASM Scope | `tests/wasm_scope.rs` | 组件级拒绝：越界目标不发出请求且结果里看得见拒绝，回环目标失败在 socket 而不是 scope |
 | agent loop | `src/agent/run.rs` 测试 | `ScriptedProvider` 回放事件：文本、工具调用、错误、长度截断、中止、裁剪 |
 | HTTP 集成 | `tests/provider_http.rs` | 本地 TCP 服务器返回 SSE/事件流：UTF-8 跨 chunk、HTTP 错误、流中断、Anthropic 流 |
+| 重试策略 | `tests/provider_retry.rs` | 本地服务器按脚本返回 429/503/静默：重试次数、`Retry-After`、4xx 不重试、最后一次错误原样上报 |
+| 凭据刷新 | `tests/provider_auth_refresh.rs` | 本地服务器先 401 后 200：Key 来自命令时重跑一次并带新 Key重发，未配置命令时首次失败即报错 |
+| CLI 契约 | `tests/cli_contract.rs` | 跑真实二进制：`--version`/`config keys` 离线可用、缺 key 时不发请求、`--mode json` 每行一个对象 |
 | 分享集成 | `tests/share_http.rs` | 本地服务器模拟 GitHub Gist API |
 | TUI 渲染 | `src/tui/mod.rs` 测试 | `TestBackend` 渲染标题/转写/设置面板/滚动/选择器 |
 | MCP | `tests/mcp_stdio.rs` | 用 Node 脚本服务器走 initialize/tools/list/tools/call |
@@ -73,7 +77,8 @@ WIND_PI_SHELL="C:/Program Files/Git/usr/bin/bash.exe" cargo run -- '!pwd'
 | --- | --- |
 | 新增工具 | `src/tools/<name>.rs` + `ToolRegistry::coding_agent` + `src/prompt.rs` 的片段 + 测试 |
 | 新增 provider | `src/ai/<name>.rs` + `AnyProvider` + 选择规则 + `docs/providers.md` |
-| 新增会话字段 | `src/session.rs` 的 `EntryData` + serde 兼容 + 测试 + `docs/sessions.md` |
+| 新增会话字段 | `src/session/mod.rs` 的 `EntryData` + serde 兼容 + 测试 + `docs/sessions.md` |
+| 新增会话后端 | 实现 `src/session/store.rs` 的 `SessionStore` + `SessionManager::create_with`/`open_with` + 后端等价测试 + `docs/sessions.md` |
 | 新增 TUI 命令 | `App::submit` + `Action`/`mod.rs` 处理 + `COMMANDS`/HELP + 测试 + `docs/tui.md` |
 | 新增 CLI 参数 | `src/config.rs` 解析 + `Overrides`/`Config` + HELP + `docs/cli.md` |
 | 事件协议变化 | `src/agent/events.rs` + `event_json`（JSON 模式）+ `docs/sessions.md` |
@@ -95,6 +100,7 @@ WIND_PI_SHELL="C:/Program Files/Git/usr/bin/bash.exe" cargo run -- '!pwd'
 - `cargo clippy --all-targets -- -D warnings`。
 - `cargo test`。
 - Linux 安装 `pkg-config`/`libssl-dev`。
+- `weight` job：release 产物 ≤ 30 MiB、顶层依赖 ≤ 30 条（预算，不是今天的实测值；要涨就在 PR 里改这个数字并说明理由）。
 
 ## 发布
 

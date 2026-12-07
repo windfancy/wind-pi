@@ -3,15 +3,15 @@
 use std::future::Future;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use reqwest::{Client, StatusCode};
+use anyhow::{Context, Result};
+use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::ai::ChatRequest;
 use crate::ai::Provider;
 use crate::ai::event::AssistantEvent;
-use crate::ai::openai::format_error_body;
+use crate::ai::retry;
 use crate::ai::sse;
 use crate::ai::types::{Content, Message, Model, StopReason, Usage};
 
@@ -20,6 +20,9 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Streams assistant responses from `{base_url}/models/{model}:streamGenerateContent`.
 pub struct GoogleProvider {
     client: Client,
+    /// Re-fetches `api_key` when the endpoint rejects it, when
+    /// `api_key_command` is configured.
+    refresh: Option<crate::credentials::SharedKey>,
 }
 
 impl GoogleProvider {
@@ -28,7 +31,16 @@ impl GoogleProvider {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .context("failed to create the HTTP client")?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            refresh: None,
+        })
+    }
+
+    /// Installs the credential refresher for this provider.
+    pub fn with_refresh(mut self, refresh: Option<crate::credentials::SharedKey>) -> Self {
+        self.refresh = refresh;
+        self
     }
 }
 
@@ -47,12 +59,14 @@ impl Provider for GoogleProvider {
         let client = self.client.clone();
         let base_url = model.base_url.trim_end_matches('/').to_string();
         let model_id = model.id.clone();
-        let api_key = model.api_key.clone();
+        let refresh = self.refresh.clone();
+        let model_key = model.api_key.clone();
         async move {
             let url = format!("{base_url}/models/{model_id}:streamGenerateContent?alt=sse");
             let (sender, receiver) = unbounded_channel();
             tokio::spawn(async move {
-                if let Err(error) = pump(&client, &url, &api_key, body, &sender).await {
+                let mut key = crate::credentials::RequestKey::new(refresh.as_deref(), &model_key);
+                if let Err(error) = pump(&client, &url, &mut key, body, &sender).await {
                     let _ = sender.send(AssistantEvent::Error {
                         message: format!("{error:#}"),
                     });
@@ -66,11 +80,11 @@ impl Provider for GoogleProvider {
 async fn pump(
     client: &Client,
     url: &str,
-    api_key: &str,
+    key: &mut crate::credentials::RequestKey<'_>,
     body: Value,
     sender: &UnboundedSender<AssistantEvent>,
 ) -> Result<()> {
-    let response = send_request(client, url, api_key, body).await?;
+    let response = send_request(client, url, key, body).await?;
     let mut decoder = GoogleDecoder::default();
     let mut open = true;
     sse::read_lines(response, STREAM_IDLE_TIMEOUT, |line| {
@@ -87,34 +101,30 @@ async fn pump(
 async fn send_request(
     client: &Client,
     url: &str,
-    api_key: &str,
+    key: &mut crate::credentials::RequestKey<'_>,
     body: Value,
 ) -> Result<reqwest::Response> {
-    let mut transient_retry = false;
+    let mut refreshed = false;
     loop {
-        let response = client
-            .post(url)
-            .header("x-goog-api-key", api_key)
-            .json(&body)
-            .send()
-            .await
-            .context("request to the model endpoint failed")?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
+        let current = key.current().to_string();
+        let result = retry::send(|| {
+            client
+                .post(url)
+                .header("x-goog-api-key", &current)
+                .json(&body)
+        })
+        .await;
+        let error = match result {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        // Google answers a bad key with 400 `API_KEY_INVALID`, which
+        // `is_auth_failure` recognizes; a plain 400 about the request must
+        // still fail on the first attempt.
+        if refreshed || !retry::is_auth_failure(&error.to_string()) || !key.refresh().await? {
+            return Err(error);
         }
-        let text = response.text().await.unwrap_or_default();
-        if !transient_retry
-            && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-        {
-            transient_retry = true;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        }
-        bail!(
-            "model endpoint returned HTTP {status}: {}",
-            format_error_body(&text)
-        );
+        refreshed = true;
     }
 }
 
@@ -232,14 +242,18 @@ fn build_request_body(model: &Model, request: &ChatRequest<'_>) -> Value {
         generation["temperature"] = json!(temperature);
     }
     if let Some(thinking) = model.thinking.as_deref() {
-        let budget = match thinking {
-            "off" => Some(0),
-            "minimal" => Some(512),
-            "low" => Some(2_048),
-            "medium" => Some(8_192),
-            "high" | "xhigh" | "max" => Some(24_576),
-            _ => None,
-        };
+        // `models.json` may tune a level for one model; the table below is the
+        // fallback, so behaviour for every shipped model stays as it was.
+        let budget = crate::models::ModelCatalog::global()
+            .thinking_budget_override(&model.id, thinking)
+            .or(match thinking {
+                "off" => Some(0),
+                "minimal" => Some(512),
+                "low" => Some(2_048),
+                "medium" => Some(8_192),
+                "high" | "xhigh" | "max" => Some(24_576),
+                _ => None,
+            });
         if let Some(budget) = budget {
             generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
         }

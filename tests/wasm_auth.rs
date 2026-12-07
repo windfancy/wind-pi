@@ -65,15 +65,13 @@ async fn auth_ftp_completes_a_real_login() {
             &json!({
                 "host": "127.0.0.1",
                 "port": port,
-                "user": "admin",
-                "pass": "secret",
-                "max_attempts": 1
+                "credentials": [{ "user": "admin", "pass": "secret" }]
             }),
             &context,
         )
         .await;
     assert!(!output.is_error, "{}", output.text);
-    assert!(output.text.contains("1 个成功"), "{}", output.text);
+    assert!(output.text.contains("1 命中"), "{}", output.text);
     let details = output.details.as_ref().expect("auth details").to_string();
     assert!(details.contains("\"ok\":true"), "{details}");
 
@@ -85,15 +83,13 @@ async fn auth_ftp_completes_a_real_login() {
                 "url": format!("http://127.0.0.1:{http_port}/login"),
                 "form": "user=^USER^&pass=^PASS^",
                 "success": "welcome",
-                "user": "admin",
-                "pass": "secret",
-                "max_attempts": 1
+                "credentials": [{ "user": "admin", "pass": "secret" }]
             }),
             &context,
         )
         .await;
     assert!(!output.is_error, "{}", output.text);
-    assert!(output.text.contains("1 个成功"), "{}", output.text);
+    assert!(output.text.contains("1 命中"), "{}", output.text);
     let mysql_port = spawn_mysql();
     let output = registry
         .execute(
@@ -101,15 +97,13 @@ async fn auth_ftp_completes_a_real_login() {
             &json!({
                 "host": "127.0.0.1",
                 "port": mysql_port,
-                "user": "admin",
-                "pass": "secret",
-                "max_attempts": 1
+                "credentials": [{ "user": "admin", "pass": "secret" }]
             }),
             &context,
         )
         .await;
     assert!(!output.is_error, "{}", output.text);
-    assert!(output.text.contains("1 个成功"), "{}", output.text);
+    assert!(output.text.contains("1 命中"), "{}", output.text);
 }
 
 fn spawn_http() -> u16 {

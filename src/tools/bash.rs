@@ -379,21 +379,18 @@ impl ProcessGuard {
     fn kill(&self) {}
 }
 
-/// The shell chosen for this process: `WIND_PI_SHELL` (or the legacy
-/// `PI_RUST_SHELL`) if set, else bash when available on Windows, else `cmd /C`
-/// there, else `$SHELL` or `sh` elsewhere.
+/// The shell chosen for this process: `WIND_PI_SHELL` if set, else bash when
+/// available on Windows, else `cmd /C` there, else `$SHELL` or `sh` elsewhere.
 fn detect_shell() -> Shell {
     static SHELL: OnceLock<Shell> = OnceLock::new();
     SHELL
         .get_or_init(|| {
             if let Some(program) = env::var("WIND_PI_SHELL")
-                .or_else(|_| env::var("PI_RUST_SHELL"))
                 .ok()
                 .filter(|value| !value.trim().is_empty())
             {
                 return shell_for(&program);
-            }
-            #[cfg(windows)]
+            }            #[cfg(windows)]
             {
                 if let Some(bash) = find_bash().filter(|bash| bash_usable(bash)) {
                     return shell_for(&bash);
@@ -483,6 +480,37 @@ fn find_bash() -> Option<String> {
         }
     }
     None
+}
+
+/// Longest a credential command may run before it is killed.
+///
+/// It runs once per process, so a hung helper would otherwise look like the
+/// agent refusing to start.
+const CREDENTIAL_TIMEOUT_SECS: f64 = 5.0;
+
+/// Runs one command string through the detected shell and returns its first
+/// non-empty output line.
+///
+/// A non-zero exit turns into an error carrying the command's own output, so a
+/// wrongly quoted command explains itself instead of failing silently.
+pub(crate) async fn capture_command(command: &str, cwd: &std::path::Path) -> Result<String> {
+    let shell = detect_shell();
+    let context = ToolContext::new(cwd.to_path_buf());
+    let output = run_shell(&shell, command, Some(CREDENTIAL_TIMEOUT_SECS), &context).await?;
+    if output.is_error {
+        bail!("{}", output.text.trim());
+    }
+    let line = output
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    if line.is_empty() {
+        bail!("the command printed nothing");
+    }
+    Ok(line)
 }
 
 #[cfg(test)]

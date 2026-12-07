@@ -12,7 +12,7 @@ pub fn summarize_call(call: &ToolCall) -> String {
             .get("path")
             .and_then(Value::as_str)
             .map(str::to_string),
-        "bash" => arguments
+        "bash" | "powershell" => arguments
             .get("command")
             .and_then(Value::as_str)
             .map(|command| first_line(command, 100)),
@@ -94,6 +94,15 @@ mod tests {
         assert_eq!(
             summarize_call(&call("bash", json!({ "command": "ls -la\necho done" }))),
             "bash ls -la"
+        );
+        // The shell tool exists on Windows too; it used to show only its name,
+        // so the transcript said `powershell` and nothing about what ran.
+        assert_eq!(
+            summarize_call(&call(
+                "powershell",
+                json!({ "command": "Get-ChildItem C:\\tmp\nWrite-Output done" })
+            )),
+            "powershell Get-ChildItem C:\\tmp"
         );
     }
 

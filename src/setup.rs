@@ -332,7 +332,7 @@ fn print_keys(settings: &Settings, group: Option<&str>) -> Result<()> {
             continue;
         }
         println!("[{}]", current_group.title());
-        println!("  {:<20} {:<7} {:<30} {}", "key", "type", "current", "default");
+        println!("  {:<20} {:<7} {:<30} default", "key", "type", "current");
         for key in SettingKey::in_group(current_group) {
             println!(
                 "  {:<20} {:<7} {:<30} {}",
@@ -754,8 +754,10 @@ mod tests {
 
     #[test]
     fn setup_is_needed_until_key_and_workdir_exist() {
-        let mut settings = Settings::default();
-        settings.workdir = Some(std::env::temp_dir().to_string_lossy().into_owned());
+        let mut settings = Settings {
+            workdir: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+            ..Settings::default()
+        };
         assert!(needs_setup(&settings));
         settings.api_key = "sk-test".to_string();
         assert!(!needs_setup(&settings));

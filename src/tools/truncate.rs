@@ -169,4 +169,47 @@ mod tests {
         assert_eq!(result.content, "");
         assert_eq!(result.total_lines, 1);
     }
+
+    #[test]
+    fn the_byte_cap_is_never_exceeded_except_by_one_oversized_line() {
+        let text: String = (0..200).map(|line| format!("line {line} ........................................\n")).collect();
+        for cap in [16usize, 64, 100, 1_000, 4_096] {
+            let head = truncate_head(&text, 10_000, cap);
+            assert!(
+                head.content.len() <= cap,
+                "head used {} bytes for a {cap} cap",
+                head.content.len()
+            );
+            let tail = truncate_tail(&text, 10_000, cap);
+            assert!(
+                tail.content.len() <= cap || tail.first_line_exceeds_limit,
+                "tail used {} bytes for a {cap} cap",
+                tail.content.len()
+            );
+        }
+    }
+
+    #[test]
+    fn head_is_a_prefix_and_tail_is_a_suffix_of_the_input() {
+        let text = "alpha\nbeta\ngamma\ndelta";
+        let head = truncate_head(text, 2, 1_024);
+        assert!(text.starts_with(&head.content), "{}", head.content);
+        let tail = truncate_tail(text, 2, 1_024);
+        assert!(text.ends_with(&tail.content), "{}", tail.content);
+        // The reported counts describe the text that was kept, not the input.
+        assert_eq!(head.output_lines, head.content.split('\n').count());
+        assert_eq!(tail.output_lines, tail.content.split('\n').count());
+        assert_eq!(head.total_lines, 4);
+    }
+
+    #[test]
+    fn wide_characters_are_never_cut_in_half() {
+        let text = "第一行内容\n第二行内容\n第三行内容";
+        let result = truncate_head(text, 10, text.len());
+        assert!(!result.truncated, "the whole text fits under its own byte size");
+        // A tighter cap keeps whole lines: the content still round-trips as UTF-8.
+        let tight = truncate_head(text, 10, "第一行内容".len());
+        assert_eq!(tight.content, "第一行内容");
+        assert_eq!(tight.truncated_by, Some(TruncatedBy::Bytes));
+    }
 }

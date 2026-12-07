@@ -9,7 +9,6 @@
 3. `~/.wind-pi`
 4. `%APPDATA%\wind-pi`（Windows）
 5. 当前目录的 `.wind-pi`
-6. 旧版目录 `~/.pi-rust`、`%APPDATA%\pi-rust`、`.pi-rust`（改名前的兼容回退，仅在新目录不可写时使用）
 
 启动时探测第一个可创建的候选目录。模型目录、会话、配置都从这里派生：
 
@@ -58,6 +57,7 @@
 | `model` | string | `deepseek-chat` | `-m/--model` |
 | `base_url` | string | `https://api.deepseek.com/v1` | `--base-url` |
 | `api_key` | string | 空 | `--api-key` |
+| `api_key_command` | string | null | — |
 | `max_tokens` | number | null（端点默认） | `--max-tokens` |
 | `temperature` | number | null（端点默认） | `--temperature` |
 | `thinking` | `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` | null（不发送） | `--thinking` |
@@ -69,6 +69,12 @@
 | `compaction.keep_recent_tokens` | number | 20000 | — |
 
 上下文超过 `min(窗口 × 80%, 窗口 - reserve_tokens)` 时，下一次 prompt 前会先摘要旧轮次（阈值与 footer 的 `ctx` 变色点一致）；token 估算对 CJK 按 1 字符 ≈ 1 token 计。`reserve_tokens` 只在它比 20% 窗口更大时才会提前触发，小窗口不会因此掉到 0。
+
+### 凭据命令（`api_key_command`）
+
+`api_key` 为空时执行一条命令，取首个非空输出行作为 Key：订阅 token、vault 读取（`op read …`）、`gh auth token` 这类都不必把明文写进配置。5 秒超时，输出不进日志、不写回配置，失败只打一条 warning。显式 `api_key`（设置项 / `--api-key` / 环境变量）始终优先，命令不执行。
+
+**Key 过期会自动换一次。** provider 拒绝这个 Key（`401`/`403`，以及 Google 的 `API_KEY_INVALID`）且 Key 来自命令时，重新执行一次命令并用新 Key 重试该请求；每个请求最多重试一次，重试仍失败就按原样报错。同一时刻并发失败的请求共用一次命令执行（2 秒窗口），不会打出 N 个 vault 查询。用户自己填的 Key 永远不会被命令替换：只有当请求里的 Key 仍是命令当初给出的那个时才会刷新。
 
 ### 已配置模型（model profiles）
 
@@ -173,6 +179,7 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 | --- | --- | --- | --- |
 | `workdir` | path | null（启动目录） | `-C/--cwd` 的默认值 |
 | `session_dir` | path | null（`<cwd>/sessions`） | `--session-dir` |
+| `store` | `jsonl`/`sqlite` | `sqlite` | `--store` |
 | `no_session` | bool | false | `--no-session` |
 | `mode` | `text`/`json`/`rpc` | `text` | `--mode` |
 
@@ -247,6 +254,17 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 
 单价字段是 USD，国内厂商按 CNY 计价，内置条目不填价格（`cost_*` 为 0，UI 不估算费用）；需要计价时在 `models.json` 里覆盖对应模型的 `cost_input` / `cost_output`。
 
+`thinking_budgets` 逐模型覆盖思考预算（键是小写档位名），用来给某个模型单独调大或调小：
+
+```json
+[
+  { "id": "claude-sonnet-4-5", "provider": "anthropic", "context_window": 200000,
+    "thinking_budgets": { "high": 16384 } }
+]
+```
+
+只影响带显式 budget 的协议（Anthropic / Google）；OpenAI 系走 `reasoning_effort` 枚举。
+
 ## 首次配置与 `wind-pi config`
 
 首次启动（缺少 API Key 或工作目录）时，交互终端会先走一遍向导：选服务商 → 选模型 → 填 Key（回车可读该厂商的环境变量）→ 填工作目录 → 保存。向导的结果存成一条**已配置模型**（名字就是厂商 id），之后再换模型直接 `/models` 选条目即可。非交互场景（`--mode json|rpc`、管道、脚本）不会弹向导，只打印提示。
@@ -298,7 +316,7 @@ wind-pi config setup               # 重走向导
 
 ## 密钥存储
 
-- 配置文件明文保存（与 pi 的 auth 文件类似）。
+- 配置文件明文保存；需要更强保护时把配置目录指向加密卷，或改用环境变量 / 外部凭据管理。
 - Unix 保存时使用 0600 权限。
 - TUI 设置面板对非编辑字段显示掩码（前 4 + 后 4）。
 - `auth status` 输出掩码 key；`Model` 的 `Debug` 输出 `<redacted>`。
