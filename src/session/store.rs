@@ -29,6 +29,17 @@ pub struct SessionData {
     pub version: u64,
 }
 
+/// One process that recently wrote through this store.
+///
+/// Only a shared backend can see other instances; the file backend has no
+/// place to record them and returns an empty list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceRow {
+    pub instance: String,
+    pub last_seen_ms: u64,
+    pub sessions: usize,
+}
+
 /// Why a store operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -93,4 +104,11 @@ pub trait SessionStore: Send + Sync {
 
     /// The session rendered as JSONL, so export works on every backend.
     fn export_jsonl(&self, id: &SessionId) -> Result<String>;
+
+    /// Other processes that wrote through this store recently.
+    ///
+    /// The JSONL backend has no shared state to read and returns nothing.
+    fn instances(&self) -> Result<Vec<InstanceRow>> {
+        Ok(Vec::new())
+    }
 }

@@ -45,6 +45,8 @@
   所以 `export` 出来的 JSONL 与文件后端逐字节相同。
 - 库内多项目共享一个文件，按 `cwd` 列过滤；列表里的消息数是近似值（`message_count`）。
 - 网络盘（SMB/NFS）上 WAL 不可靠，那种场景用 `--store jsonl`。
+- 每次写入同时留一行 `events`（实例 id、会话、时间），`sessions.owner_token` 记最后一次写者；
+  `/instances` 据此列出最近 5 分钟内写过库的进程。旧库在打开时自动补上这一列和这张表。
 
 ## 文件格式
 

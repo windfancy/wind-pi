@@ -230,6 +230,16 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                             app.push_notice(lines.join("\n"));
                         }
+                        Action::ListInstances => {
+                            match session_state.store.instances() {
+                                Ok(rows) if rows.is_empty() => app.push_notice(
+                                    "no other instance has written recently (the jsonl backend \n                                     cannot see them at all)"
+                                        .to_string(),
+                                ),
+                                Ok(rows) => app.push_notice(render_instances(&rows)),
+                                Err(error) => app.push_error(format!("{error:#}")),
+                            }
+                        }
                         Action::ShowPlan => {
                             let plan = session_state
                                 .session
@@ -1549,6 +1559,30 @@ fn spawn_memory_extraction(
 }
 
 /// Everything an agent task needs; the transcript is shared across runs.
+/// One line per process that recently wrote through this store.
+fn render_instances(rows: &[crate::session::store::InstanceRow]) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default();
+    let mut lines = vec!["instances that wrote in the last 5 minutes:".to_string()];
+    for row in rows {
+        let age = now.saturating_sub(row.last_seen_ms);
+        lines.push(format!(
+            "  {:<14} {} session(s), last write {} ago",
+            row.instance,
+            row.sessions,
+            if age < 1000 {
+                "just now".to_string()
+            } else {
+                format!("{}s", age / 1000)
+            }
+        ));
+    }
+    lines.join("
+")
+}
+
 /// One line per node, the current one marked, for `/plan`.
 fn render_plan(plan: &crate::agent::plan::Plan) -> String {
     let mut lines = vec![format!(

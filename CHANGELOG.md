@@ -8,6 +8,14 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Added
 
+- `/instances` lists the processes that wrote through the session database in
+  the last five minutes, with their session counts and last write. Every append
+  also records one row in `events` and sets `sessions.owner_token`, so the list
+  comes from the same transaction as the write rather than a heartbeat file
+  that can disagree with it. A database written before this gains the column
+  and the table on open. The JSONL backend has no shared state to read and the
+  command says so.
+
 - Plans are persisted as session entries (`plan_created`, `plan_node_changed`,
   `plan_replaced`), and `SESSION_VERSION` moved 3 → 4. Replaying the entries
   rebuilds the plan, so `--resume` recovers "node 3 is waiting for approval"

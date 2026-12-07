@@ -29,7 +29,7 @@ const COMMANDS: &[&str] = &[
     "/hotkeys", "/copy", "/resume", "/reload", "/fork", "/scoped-models",
     "/compact", "/session", "/name", "/new", "/clone", "/export", "/import",
     "/tree", "/tree-summary", "/share", "/clear", "/quit", "/exit", "/skills", "/mcp",
-    "/tools", "/components", "/plan", "/cd", "/trust", "/remember", "/memory",
+    "/tools", "/components", "/plan", "/instances", "/cd", "/trust", "/remember", "/memory",
 ];
 
 const THINKING_LEVELS: [&str; 7] = [
@@ -65,6 +65,7 @@ Commands:
   /tools [on|off names]  list or enable/disable tools
   /components  list WASM components, their tools, and risk levels
   /plan    show the plan this session is following, if any
+  /instances  other wind-pi processes writing to this database
   /mcp reload  reconnect MCP servers
   /trust [on|off]  show, grant, or revoke project trust
   /cd <dir>  change the working directory
@@ -346,6 +347,7 @@ pub enum Action {
     SetTools { enabled: bool, names: Vec<String> },
     ListComponents,
     ShowPlan,
+    ListInstances,
     McpReload,
     ChangeDir(String),
     OpenTree,
@@ -951,6 +953,7 @@ impl App {
             }
             "/tools" => return Action::ListTools,
             "/plan" => return Action::ShowPlan,
+            "/instances" => return Action::ListInstances,
             "/memory" => {
                 let mut lines = vec!["Memory:".to_string()];
                 if self.memory.is_disabled() {

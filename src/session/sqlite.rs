@@ -23,12 +23,17 @@ use super::{SessionEntry, SessionHeader, SessionSummary};
 /// Seconds a writer waits for another process's transaction.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long an instance stays visible in `/instances` after its last write.
+const INSTANCE_TTL_MS: i64 = 5 * 60 * 1000;
+
 /// The schema this build writes and expects.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
     path: PathBuf,
+    /// This process's entry in `events`; several instances share the file.
+    instance: String,
 }
 
 impl SqliteStore {
@@ -64,6 +69,7 @@ impl SqliteStore {
         let store = Self {
             conn: Mutex::new(conn),
             path,
+            instance: new_instance_id(),
         };
         store.migrate()?;
         Ok(store)
@@ -71,6 +77,11 @@ impl SqliteStore {
 
     pub fn database(&self) -> &Path {
         &self.path
+    }
+
+    /// This process's id in the `events` table, for `/instances`.
+    pub fn instance(&self) -> &str {
+        &self.instance
     }
 
     /// Inserts a whole session in one transaction.
@@ -147,7 +158,8 @@ impl SqliteStore {
                 leaf_id       TEXT,
                 header_json   TEXT NOT NULL,
                 entry_count   INTEGER NOT NULL DEFAULT 0,
-                message_count INTEGER NOT NULL DEFAULT 0
+                message_count INTEGER NOT NULL DEFAULT 0,
+                owner_token   TEXT
             );
             CREATE INDEX IF NOT EXISTS sessions_by_cwd
                 ON sessions(cwd, updated_at DESC);
@@ -162,8 +174,21 @@ impl SqliteStore {
                 PRIMARY KEY (session_id, seq)
             );
             CREATE INDEX IF NOT EXISTS entries_by_id ON entries(session_id, id);
+            CREATE TABLE IF NOT EXISTS events (
+                seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id  TEXT,
+                instance    TEXT NOT NULL,
+                kind        TEXT NOT NULL,
+                created_at  INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS events_by_time ON events(created_at DESC);
             "#,
         )?;
+        // A database written before `owner_token` existed cannot be altered by
+        // `CREATE TABLE IF NOT EXISTS`, so the column is added explicitly.
+        if !has_column(&conn, "sessions", "owner_token")? {
+            conn.execute("ALTER TABLE sessions ADD COLUMN owner_token TEXT", [])?;
+        }
         let current: Option<i64> = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .optional()?;
@@ -180,7 +205,14 @@ impl SqliteStore {
                     self.path.display()
                 );
             }
-            Some(_) => {}
+            Some(version) => {
+                if version < SCHEMA_VERSION {
+                    conn.execute(
+                        "UPDATE schema_version SET version = ?1",
+                        params![SCHEMA_VERSION],
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -291,19 +323,22 @@ impl SessionStore for SqliteStore {
         // The leaf column follows every append for querying, but the stored
         // header is only rewritten by `set_leaf`: the JSONL backend treats
         // "last entry is the leaf" as implicit, and export must agree.
+        let now = now_millis() as i64;
         tx.execute(
             "UPDATE sessions
-                SET version = ?2, leaf_id = ?3, updated_at = ?4,
-                    entry_count = entry_count + 1, message_count = message_count + ?5
+                SET version = ?2, leaf_id = ?3, updated_at = ?4, owner_token = ?5,
+                    entry_count = entry_count + 1, message_count = message_count + ?6
               WHERE id = ?1",
             params![
                 id,
                 next,
                 entry.id,
-                now_millis() as i64,
+                now,
+                self.instance,
                 if is_counted_message(&entry.data) { 1 } else { 0 }
             ],
         )?;
+        record_event(&tx, id, &self.instance, "append", now)?;
         tx.commit()?;
         Ok(next as u64)
     }
@@ -348,8 +383,7 @@ impl SessionStore for SqliteStore {
         Ok(rows
             .into_iter()
             .map(|(id, name, messages, updated_at)| SessionSummary {
-                // A database has no per-session file; the id is what the
-                // interface shows and what delete takes.
+                // A database has no per-session file; the id is what the                // interface shows and what delete takes.
                 path: PathBuf::from(&id),
                 id,
                 name,
@@ -388,6 +422,26 @@ impl SessionStore for SqliteStore {
 
     fn location(&self, _id: &SessionId) -> Option<PathBuf> {
         None
+    }
+
+    fn instances(&self) -> Result<Vec<super::store::InstanceRow>> {
+        let conn = self.connection();
+        let cutoff = now_millis() as i64 - INSTANCE_TTL_MS;
+        let mut statement = conn.prepare(
+            "SELECT instance, MAX(created_at), COUNT(DISTINCT session_id)
+             FROM events WHERE created_at >= ?1
+             GROUP BY instance ORDER BY MAX(created_at) DESC",
+        )?;
+        let rows = statement
+            .query_map(params![cutoff], |row| {
+                Ok(super::store::InstanceRow {
+                    instance: row.get(0)?,
+                    last_seen_ms: row.get::<_, i64>(1)? as u64,
+                    sessions: row.get::<_, i64>(2)? as usize,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     fn export_jsonl(&self, id: &SessionId) -> Result<String> {
@@ -459,6 +513,45 @@ fn is_counted_message(data: &super::EntryData) -> bool {
         super::EntryData::Message { message } => !matches!(message, Message::System { .. }),
         _ => false,
     }
+}
+
+/// Whether `table` already has `column`; SQLite has no
+/// `ADD COLUMN IF NOT EXISTS`.
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for name in names {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// One process's entry in `events`.
+///
+/// The pid keeps it readable; the timestamp separates a restart that reuses
+/// the pid.
+fn new_instance_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u128(now_millis() as u128);
+    format!("{:08x}-{:04x}", std::process::id(), hasher.finish() as u16)
+}
+
+fn record_event(
+    tx: &rusqlite::Transaction<'_>,
+    session: &SessionId,
+    instance: &str,
+    kind: &str,
+    at: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO events (session_id, instance, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![session, instance, kind, at],
+    )?;
+    Ok(())
 }
 
 fn now_millis() -> u64 {
@@ -686,6 +779,88 @@ mod tests {
         let dir = crate::test_support::temp_dir("sqlite-fwdslash");
         let forward = format!("{}/sessions.db", dir.to_string_lossy().replace('\\', "/"));
         SqliteStore::open(&forward).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `/instances` is only meaningful when several processes share one database.
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+
+    fn header(id: &str) -> SessionHeader {
+        SessionHeader {
+            kind: "session".to_string(),
+            version: super::super::SESSION_VERSION,
+            id: id.to_string(),
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            cwd: "/work".to_string(),
+            parent_session: None,
+            leaf_id: None,
+        }
+    }
+
+    fn entry(id: &str) -> SessionEntry {
+        SessionEntry {
+            id: id.to_string(),
+            parent_id: None,
+            timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+            data: super::super::EntryData::Label {
+                label: format!("label {id}"),
+            },
+        }
+    }
+
+    #[test]
+    fn two_connections_see_each_other() {
+        let dir = crate::test_support::temp_dir("sqlite-instances");
+        let db = dir.join("sessions.db");
+        let first = SqliteStore::open(&db).unwrap();
+        let second = SqliteStore::open(&db).unwrap();
+        let id = first.create(&header("abc-1")).unwrap();
+        second.append(&id, &entry("e1"), 0).unwrap();
+        first.append(&id, &entry("e2"), 1).unwrap();
+
+        let seen = first.instances().unwrap();
+        assert_eq!(seen.len(), 2, "both writers are visible: {seen:?}");
+        assert!(seen.iter().all(|row| row.sessions == 1));
+        assert!(seen.iter().any(|row| row.instance == first.instance));
+        assert!(seen.iter().any(|row| row.instance == second.instance));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_jsonl_backend_sees_no_instances() {
+        let dir = crate::test_support::temp_dir("jsonl-instances");
+        let store = super::super::JsonlStore::new(&dir);
+        assert!(store.instances().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_database_gains_the_owner_column() {
+        let dir = crate::test_support::temp_dir("sqlite-migrate");
+        let db = dir.join("sessions.db");
+        {
+            // A v1 database: the schema before `owner_token` and `events`.
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER NOT NULL);
+                 INSERT INTO schema_version (version) VALUES (1);
+                 CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, version INTEGER NOT NULL DEFAULT 0,
+                    cwd TEXT NOT NULL, created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL, name TEXT, parent_id TEXT,
+                    leaf_id TEXT, header_json TEXT NOT NULL,
+                    entry_count INTEGER NOT NULL DEFAULT 0,
+                    message_count INTEGER NOT NULL DEFAULT 0);",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&db).unwrap();
+        let id = store.create(&header("abc-2")).unwrap();
+        store.append(&id, &entry("e1"), 0).unwrap();
+        assert_eq!(store.instances().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
