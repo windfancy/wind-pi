@@ -544,6 +544,8 @@ pub struct ComponentReport {
     pub tools: Vec<ComponentToolReport>,
     /// What this component adds to the system prompt, if anything.
     pub prompt_section: Option<String>,
+    /// Tools that were not registered, and why (`/components` shows this).
+    pub warnings: Vec<String>,
 }
 
 /// One tool a component exports.
@@ -649,7 +651,29 @@ pub fn load_components_many_with_report(
                 }),
             );
         }
+        let mut dropped: Vec<String> = Vec::new();
         for tool in &component.tools {
+            // A capability the host does not implement is a contract mismatch, not
+            // a permission problem: registering the tool would only fail later
+            // with "denied", which reads like the user's fault.
+            let unsupported: Vec<&str> = component
+                .tool_capabilities
+                .get(&tool.id)
+                .map(|set| {
+                    set.iter()
+                        .map(String::as_str)
+                        .filter(|capability| !crate::wasm::state::CAPABILITIES.contains(capability))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !unsupported.is_empty() {
+                dropped.push(format!(
+                    "{} needs capabilities this host does not provide: {}",
+                    tool.id,
+                    unsupported.join(", ")
+                ));
+                continue;
+            }
             let name = provider_name(&tool.id);
             if !names.insert(name.clone()) {
                 eprintln!(
@@ -673,11 +697,18 @@ pub fn load_components_many_with_report(
                 component.clone(),
             )));
         }
+        for warning in &dropped {
+            eprintln!(
+                "wind-pi: warning: {}: {warning}",
+                component.component_id
+            );
+        }
         reports.push(ComponentReport {
             id: component.component_id.clone(),
             path: path.display().to_string(),
             tools: reported,
             prompt_section: component.prompt_section.clone(),
+            warnings: dropped,
         });
     }
     (tools, reports)

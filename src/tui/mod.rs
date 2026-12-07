@@ -294,6 +294,9 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                         tool.risk.as_str()
                                     ));
                                 }
+                                for warning in &component.warnings {
+                                    lines.push(format!("      not registered: {warning}"));
+                                }
                             }
                             app.push_notice(lines.join("\n"));
                         }

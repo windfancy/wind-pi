@@ -215,6 +215,32 @@ impl Host for HostState {
     }
 }
 
+/// Every capability the host can grant.
+///
+/// Kept beside `capability_for` so a new host method cannot be added without
+/// also being advertised: a component that declares anything outside this list
+/// is reporting a contract mismatch, not asking for a permission it might get
+/// later.
+pub(crate) const CAPABILITIES: &[&str] = &[
+    "http",
+    "session",
+    "tcp",
+    "tcp_stream",
+    "job",
+    "wordlist",
+    "udp",
+    "dns",
+    "tls",
+    "sysinfo",
+    "kb",
+    "store",
+    "fs",
+    "listen",
+    "tls_identity",
+    "kv",
+    "audit",
+];
+
 fn capability_for(method: &str) -> Option<&'static str> {
     match method {
         "http" | "http_batch" => Some("http"),
@@ -274,5 +300,61 @@ mod tests {
         assert_eq!(capability_for("wordlist_next"), Some("wordlist"));
         assert_eq!(capability_for("dns_query"), Some("dns"));
         assert_eq!(capability_for("nope"), None);
+    }
+
+    /// The list a component is measured against has to cover every method the
+    /// host actually implements; otherwise a valid component is rejected for
+    /// asking something the host does support.
+    #[test]
+    fn every_mapped_capability_is_advertised() {
+        for method in [
+            "http",
+            "http_batch",
+            "session_open",
+            "session_request",
+            "session_form",
+            "session_cookies",
+            "session_close",
+            "tcp",
+            "tcp_batch",
+            "tcp_open",
+            "tcp_step",
+            "tcp_close",
+            "job_start",
+            "job_resume",
+            "job_poll",
+            "job_cancel",
+            "job_should_stop",
+            "job_report_hit",
+            "wordlist_open",
+            "wordlist_next",
+            "wordlist_seek",
+            "wordlist_close",
+            "udp",
+            "dns",
+            "dns_query",
+            "tls_cert",
+            "sysinfo",
+            "kb_search",
+            "raw_store",
+            "raw_store_bytes",
+            "raw_stat",
+            "fs_list",
+            "fs_read",
+            "listener_open",
+            "listener_poll",
+            "listener_close",
+            "tls_identity_set",
+            "tls_identity_close",
+            "kv_get",
+            "kv_put",
+            "audit",
+        ] {
+            let capability = capability_for(method).unwrap_or_else(|| panic!("{method}"));
+            assert!(
+                CAPABILITIES.contains(&capability),
+                "{method} maps to {capability}, which is not advertised"
+            );
+        }
     }
 }

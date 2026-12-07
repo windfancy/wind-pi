@@ -56,6 +56,9 @@ payload.reverse-shell  -> payload_reverse_shell
 | `tls_cert` | `tls` | 用 native-tls 握手，x509-parser 解析证书字段 |
 
 每次 `host.call` 都写审计；`Scope` 在 HTTP/TCP/UDP 入口校验。能力检查以当前工具的 `capabilities` 为准，组件 manifest 的并集只用于装载展示。
+装载时还会校验：工具声明的每个 capability 必须是宿主认识的能力（`src/wasm/state.rs` 的
+`CAPABILITIES`）。不认识的能力说明组件比宿主新，或者拼错了能力名——这样的工具不会注册，
+`/components` 里显示原因，而不是等到调用时返回 `denied`（那看起来像用户的授权问题）。
 
 ## 批量任务交给插件：`job-runner`
 
