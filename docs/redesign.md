@@ -4,6 +4,8 @@
 它面向两类读者——想改这块代码的人（先读「现状结构」和「决策记录」），以及想知道
 「为什么和两份设计稿不一样」的人（先读第一、二节）。
 
+功能项的状态与进度台账见 [feature-inventory.md](feature-inventory.md)；本文件记录取舍理由。
+
 两份设计稿本身仍然在仓库里（`architecture-plugin-first-redesign.md`、
 `multiprocess-concurrency-design.md`），作为讨论记录保留；它们不是当前行为的描述。
 

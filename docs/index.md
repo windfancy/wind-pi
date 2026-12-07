@@ -19,6 +19,8 @@ wind-pi 是用 Rust 写的极简编码智能体：单二进制、无运行时依
 | [extensions.md](extensions.md) | WASM 组件工具（Phase 2：网络/存储能力） |
 | [boundaries.md](boundaries.md) | 三层边界：信任（加载什么）、Scope（目标在哪）、隔离（执行时被限制了什么） |
 | [development.md](development.md) | 构建、测试、CI、代码地图、调试 |
+| [feature-inventory.md](feature-inventory.md) | **功能清单与台账**：每项功能的状态（现有/新增/改动/去掉）与进度（完成/未完成/回退/不做）；每次改动必须更新 |
+| [plugin-architecture.md](plugin-architecture.md) | 插件化方案：12 个插接面、四层 crate、生命周期与分片计划（未实现） |
 | [redesign.md](redesign.md) | 架构重构记录：设计稿逐条处置、决策理由、现状结构、遗留 |
 | [roadmap.md](roadmap.md) | 能力边界（做什么、不做什么、为什么）、后续计划、已知限制 |
 
