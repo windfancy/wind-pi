@@ -103,9 +103,7 @@ impl WasmComponent {
         let bytes = std::fs::read(path)
             .with_context(|| format!("could not read wasm component {}", path.display()))?;
         assert_no_forbidden_imports(&bytes)?;
-        let component = Component::new(engine, &bytes).map_err(|error| {
-            anyhow::anyhow!("could not compile wasm component {}: {error}", path.display())
-        })?;
+        let component = compile_component(engine, path, &bytes)?;
 
         // First instantiate with a file-derived id to read the manifest. The
         // real id can then become the component's data directory name.
@@ -692,6 +690,65 @@ fn build_engine() -> Result<Engine> {
     config.epoch_interruption(true);
     Engine::new(&config)
         .map_err(|error| anyhow::anyhow!("could not create wasm engine: {error}"))
+}
+
+/// Compiles a component, reusing a serialized artifact when one is on disk.
+///
+/// `Component::new` runs Cranelift on every start, which is most of the startup
+/// cost when several components are installed. The precompiled bytes are keyed
+/// by the file's own hash, so an upgraded component misses the cache instead of
+/// loading stale code; a cache that cannot be read or written only costs time.
+fn compile_component(engine: &Engine, path: &Path, bytes: &[u8]) -> Result<Component> {
+    let cache = component_cache_path(bytes);
+    if let Some(cache) = &cache
+        && let Some(component) = read_compiled(engine, cache)
+    {
+        return Ok(component);
+    }
+    let component = Component::new(engine, bytes).map_err(|error| {
+        anyhow::anyhow!("could not compile wasm component {}: {error}", path.display())
+    })?;
+    if let Some(cache) = &cache {
+        write_compiled(engine, cache, bytes);
+    }
+    Ok(component)
+}
+
+/// The cache file for these bytes, or `None` when there is nowhere to put it.
+fn component_cache_path(bytes: &[u8]) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let dir = crate::settings::Settings::default_path()
+        .parent()
+        .map(|parent| parent.join("wasmtime-cache"))?;
+    let digest = Sha256::digest(bytes);
+    let key = hex::encode(&digest[..16]);
+    Some(dir.join(format!("{key}.cwasm")))
+}
+
+fn read_compiled(engine: &Engine, path: &Path) -> Option<Component> {
+    let bytes = std::fs::read(path).ok()?;
+    // Safe because the artifact was produced by this engine's precompiler from
+    // the same component bytes; a mismatch (newer wasmtime, different target)
+    // fails to deserialize and falls back to compiling.
+    unsafe { Component::deserialize(engine, bytes).ok() }
+}
+
+fn write_compiled(engine: &Engine, path: &Path, bytes: &[u8]) {
+    let Ok(compiled) = engine.precompile_component(bytes) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    // Write beside the target, then rename: a killed process must not leave a
+    // half-written artifact that a later start would trust.
+    let temp = path.with_extension(format!("cwasm.{}", std::process::id()));
+    if std::fs::write(&temp, compiled).is_ok() && std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
 }
 
 fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {

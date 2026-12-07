@@ -231,6 +231,15 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Changed
 
+- Component compilation is cached. `Component::new` ran Cranelift on every
+  start, so installing components made every launch pay for it: seven
+  components took about 3 seconds. The precompiled artifact is now written to
+  `wasmtime-cache/<sha256>.cwasm` beside the config file and deserialized on
+  the next start — 0.24s in the same measurement, with the first start paying
+  6s because it also writes the cache. The key is the component's own hash, so
+  an upgrade misses instead of loading stale code; a cache that cannot be read
+  or written only costs startup time.
+
 - The loop reflects on a turn before giving up (`--reflector rule`, now the
   default; `--reflector none` restores the old behaviour). Three cases the
   model cannot notice by itself: a reply cut off by the output limit with no

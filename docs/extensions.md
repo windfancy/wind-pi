@@ -12,7 +12,9 @@
 - WASI：`wit/wasi/` 的最小 shim，只实现 clock / poll / random；cli 与 streams 是资源桩。
 - 组件目录：启动目录的 `Component/` 和 `components/`，再回退到 `<配置目录>/components`；可用 `--components <dir>` 或 `WIND_PI_COMPONENTS` 覆盖。
 - 加载全部 10 个组件 / 41 个工具，但受 Scope 与风险 gate 约束。
-- release 构建装载 10 个组件约 5 秒；debug 构建明显更慢，日常使用建议 release。
+- release 构建首次装载 7 个组件约 6 秒（Cranelift 编译 + 写缓存），之后约 0.3 秒：
+  编译产物按组件内容的 SHA-256 缓存在配置目录旁的 `wasmtime-cache/`，升级组件自然失效。
+  debug 构建明显更慢，日常使用建议 release。
 
 ## 工具名映射
 
