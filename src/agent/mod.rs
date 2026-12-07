@@ -4,6 +4,7 @@ pub mod events;
 pub mod listener;
 pub mod queue;
 pub mod plan;
+pub mod planner;
 pub mod reflect;
 pub mod run;
 pub mod summary;

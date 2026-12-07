@@ -181,6 +181,7 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 | `session_dir` | path | null（`<cwd>/sessions`） | `--session-dir` |
 | `store` | `jsonl`/`sqlite` | `sqlite` | `--store` |
 | `reflector` | `rule`/`none` | `rule` | `--reflector` |
+| `planner` | `static`/`recursive` | `static` | `--planner` |
 | `no_session` | bool | false | `--no-session` |
 | `mode` | `text`/`json`/`rpc` | `text` | `--mode` |
 

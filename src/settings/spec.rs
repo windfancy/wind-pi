@@ -91,6 +91,7 @@ pub const RISK_LEVELS: [&str; 5] = ["none", "low", "medium", "high", "critical"]
 pub const MODES: [&str; 3] = ["text", "json", "rpc"];
 pub const STORE_BACKENDS: [&str; 2] = ["jsonl", "sqlite"];
 pub const REFLECTORS: [&str; 2] = ["rule", "none"];
+pub const PLANNERS: [&str; 2] = ["static", "recursive"];
 
 /// Every configurable value, in group order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +113,7 @@ pub enum SettingKey {
     ReserveTokens,
     KeepRecent,
     Reflector,
+    Planner,
     // Tools & extensions
     Tools,
     ExcludeTools,
@@ -155,10 +157,10 @@ pub enum SettingKey {
 }
 
 /// Index just past each group's last key. Must match [`SettingKey::ALL`].
-const GROUP_ENDS: [usize; 5] = [16, 32, 43, 48, 52];
+const GROUP_ENDS: [usize; 5] = [17, 33, 44, 49, 53];
 
 impl SettingKey {
-    pub const ALL: [SettingKey; 52] = [
+    pub const ALL: [SettingKey; 53] = [
         SettingKey::Model,
         SettingKey::ModelProfile,
         SettingKey::Provider,
@@ -175,6 +177,7 @@ impl SettingKey {
         SettingKey::ReserveTokens,
         SettingKey::KeepRecent,
         SettingKey::Reflector,
+        SettingKey::Planner,
         SettingKey::Tools,
         SettingKey::ExcludeTools,
         SettingKey::NoTools,
@@ -323,6 +326,7 @@ impl SettingKey {
             SettingKey::Mode => Kind::Enum(&MODES),
             SettingKey::Store => Kind::Enum(&STORE_BACKENDS),
             SettingKey::Reflector => Kind::Enum(&REFLECTORS),
+            SettingKey::Planner => Kind::Enum(&PLANNERS),
             SettingKey::Components | SettingKey::ProxyFile | SettingKey::Workdir | SettingKey::SessionDir => {
                 Kind::Path
             }
@@ -387,6 +391,7 @@ impl SettingKey {
             SettingKey::Workdir => "Work dir",
             SettingKey::SessionDir => "Session dir",
             SettingKey::Reflector => "Reflector",
+            SettingKey::Planner => "Planner",
             SettingKey::Store => "Session store",
             SettingKey::NoSession => "No session",
             SettingKey::Mode => "Mode",
@@ -446,6 +451,7 @@ impl SettingKey {
             SettingKey::SessionDir => settings.session_dir.clone().unwrap_or_default(),
             SettingKey::Store => settings.store.clone().unwrap_or_default(),
             SettingKey::Reflector => settings.reflector.clone().unwrap_or_default(),
+            SettingKey::Planner => settings.planner.clone().unwrap_or_default(),
             SettingKey::NoSession => optional_flag(settings.no_session),
             SettingKey::Mode => settings.mode.clone().unwrap_or_default(),
             SettingKey::Theme => settings.theme.clone().unwrap_or_default(),
@@ -609,6 +615,7 @@ impl SettingKey {
             }
             SettingKey::Store => optional_choice(&mut settings.store, raw, &STORE_BACKENDS, "store"),
             SettingKey::Reflector => optional_choice(&mut settings.reflector, raw, &REFLECTORS, "reflector"),
+            SettingKey::Planner => optional_choice(&mut settings.planner, raw, &PLANNERS, "planner"),
             SettingKey::NoSession => flag(&mut settings.no_session, raw),
             SettingKey::Mode => optional_choice(&mut settings.mode, raw, &MODES, "mode"),
             SettingKey::Theme => {

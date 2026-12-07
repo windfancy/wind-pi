@@ -147,7 +147,7 @@ Windows 上运行时还会清掉控制台的 `ENABLE_MOUSE_INPUT`（指针事件
 | `/tools` | 列出工具及启用状态 |
 | `/tools on|off <names>` | 启用/禁用工具，下一轮生效 |
 | `/components` | 列出 WASM 组件、工具和风险档 |
-| `/plan` | 列出当前计划的目标、节点、状态；没有计划时说明来自 recursive planner |
+| `/plan` | 列出当前计划的目标、节点、状态；没有计划时说明需要 `--planner recursive` |
 | `/instances` | 列出最近 5 分钟内写过这个库的进程（会话数、最后写入时间）；jsonl 后端看不到 |
 | `/mcp` | 列出 MCP 服务器、工具数、错误 |
 | `/mcp reload` | 重连 MCP 服务器并替换其工具 |

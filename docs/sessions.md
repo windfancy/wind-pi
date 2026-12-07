@@ -90,7 +90,7 @@ TUI 的 `/tree` 打开交互式树：`*` 标记活动分支，输入过滤 id/�
 | `plan_node_changed` | `node`, `status`, `attempt`, `blocked`, `result` | 一个节点的状态变化（增量） |
 | `plan_replaced` | `plan`, `reason` | 重规划后的新快照，覆盖之前的 |
 
-计划以 entry 为权威：重放条目就能重建当前计划，所以 `--resume` 恢复的是
+计划由 `--planner recursive` 生成（一次请求），以 entry 为权威：重放条目就能重建当前计划，所以 `--resume` 恢复的是
 “node 3 在等审批”，而不是根据 transcript 猜。`blocked` 里保存完整载荷
 （工具名、风险、参数、问题文本），否则重启后审批面板无法重建。崩溃留下的
 `running` 节点在加载时回退为 `ready` 重跑。

@@ -8,6 +8,15 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Added
 
+- `--planner recursive` turns the objective into a plan before the loop runs
+  (default `static`: the model plans implicitly by choosing its next tool call).
+  One request produces JSON, and the reply is validated rather than trusted:
+  unique ids, known dependencies, no cycles, non-empty titles. A planner failure
+  falls back to `static` with a warning instead of failing the run. The plan is
+  stored as entries and injected as an outline, so `--resume` reuses it instead
+  of paying for another request. The nodes are tracked by hand for now — the
+  plan is a reviewable guide, not a state machine driving the loop.
+
 - `--watch-components` reloads components when their directory changes (TUI
   only, off by default). A `notify` watcher reports that the directory moved;
   400ms of quiet folds one editor save into one rescan, and the rescan rebuilds

@@ -103,6 +103,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         session: session.clone(),
         store: store.clone(),
         reflector: config.reflector,
+        planner: config.planner,
         ui_tx,
     };
     let initial_font = settings.font_size;
@@ -1709,6 +1710,7 @@ struct Session {
     session: Option<Arc<StdMutex<SessionManager>>>,
     store: Arc<dyn crate::session::SessionStore>,
     reflector: crate::agent::reflect::Reflector,
+    planner: crate::agent::planner::Planner,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
@@ -1735,7 +1737,7 @@ impl Session {
                 }
             }
         });
-        let agent_config = AgentConfig {
+        let mut agent_config = AgentConfig {
             system_prompt: self.system_prompt.clone(),
             max_turns: app.settings.max_turns,
             cwd: self.cwd.clone(),
@@ -1753,6 +1755,7 @@ impl Session {
         let compaction = app.settings.compaction.clone();
         let context_window = app.settings.context_budget();
 
+        let planner = self.planner;
         let provider = self.provider.clone();
         let tools = self.tools.clone();
         let context = self.context.clone();
@@ -1784,6 +1787,53 @@ impl Session {
                         let _ = ui_tx.send(UiEvent::Notice(format!(
                             "compaction failed: {error:#}"
                         )));
+                    }
+                }
+            }
+            // Planning happens before the first message of a session and is
+            // reused afterwards: a plan already in the entries (after --resume)
+            // is injected instead of being regenerated and billed again.
+            if planner == crate::agent::planner::Planner::Recursive {
+                let existing = session.as_ref().and_then(|session| {
+                    session
+                        .lock()
+                        .ok()
+                        .and_then(|manager| manager.plan())
+                });
+                match existing {
+                    Some(plan) => {
+                        agent_config.system_prompt.push_str("
+
+");
+                        agent_config
+                            .system_prompt
+                            .push_str(&crate::agent::planner::outline(&plan));
+                    }
+                    None => {
+                        match crate::agent::planner::generate(&*provider, &model, &input).await {
+                            Ok(plan) => {
+                                if let Some(session) = &session
+                                    && let Ok(mut manager) = session.lock()
+                                {
+                                    let _ = manager.start_plan(&plan);
+                                }
+                                agent_config.system_prompt.push_str("
+
+");
+                                agent_config
+                                    .system_prompt
+                                    .push_str(&crate::agent::planner::outline(&plan));
+                                let _ = ui_tx.send(UiEvent::Notice(format!(
+                                    "plan: {} step(s)",
+                                    plan.nodes.len()
+                                )));
+                            }
+                            Err(error) => {
+                                let _ = ui_tx.send(UiEvent::Notice(format!(
+                                    "planning failed: {error:#}"
+                                )));
+                            }
+                        }
                     }
                 }
             }

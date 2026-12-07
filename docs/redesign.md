@@ -225,7 +225,7 @@ config → Assembly::build_tools（内置 → 组件 → MCP → --tools 筛选�
 | 多实例 | 撞版本自动分叉并提示；`/instances` 看谁在写 |
 | 风险门 | 默认不变；`--allow-risk low` 现在真的会拦 `bash`/`write`/`edit` |
 | 反思 | `--reflector rule`（默认）会在截断/中断/重复调用时各纠正一次；`none` 恢复旧行为 |
-| 计划 | `/plan` 展示；会话格式版本 4（旧会话照常可读） |
+| 计划 | `--planner recursive` 生成并注入；`/plan` 展示；会话格式版本 4（旧会话照常可读） |
 | 组件 | 编译结果缓存在配置目录旁的 `wasmtime-cache/`；启动 3.0s → 0.24s；`--watch-components` 热重载（默认关） |
 
 ## 6. 验证与守卫
@@ -245,9 +245,8 @@ config → Assembly::build_tools（内置 → 组件 → MCP → --tools 筛选�
 
 | 项 | 触发条件 |
 | --- | --- |
-| watcher 热插拔 | 出现「不想重启就换组件」的真实需求；需要接受 `notify` 依赖 |
+| 计划节点的自动推进 | 现在计划是「可审阅的指引」：生成后注入提示词，节点状态由人工或后续功能推进；要自动推进得让模型主动上报（新工具）或宿主推断（不可靠） |
 | 接管（A 请求 B 释放会话） | auto-fork 不够用时；需要跨进程轮询与确认 |
-| `recursive-planner` | 计划格式已经就绪，缺的是生成计划的那次调用与 schema 校验 |
 | 技能召回 | 技能数量增长到「全量列名」明显挤占提示词预算时 |
 | `UiProjection` | 有具体的渲染需求清单（图片、JSON 树、文件预览）而不是抽象想法 |
 | 拆 `kern-core` crate | 需要编译期强制边界，而不是测试断言时 |

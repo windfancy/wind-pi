@@ -34,6 +34,7 @@ Sessions:
   --store <backend>       Session store: sqlite (default) or jsonl
       --watch-components  Reload components when their directory changes (TUI only)
   --reflector <mode>      Retry after a broken turn: rule (default) or none
+  --planner <mode>        Plan the objective first: static (default) or recursive
   --fork <id|path>        Copy a session into a new one
   --name <name>           Name the session
 
@@ -222,6 +223,8 @@ pub struct Config {
     pub store: StoreChoice,
     /// What the loop does after a turn that failed or stopped early.
     pub reflector: crate::agent::reflect::Reflector,
+    /// Whether a planning request runs before the loop (`--planner`).
+    pub planner: crate::agent::planner::Planner,
     pub session_name: Option<String>,
     pub fork: Option<String>,
     pub print: bool,
@@ -348,6 +351,11 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         .as_deref()
         .and_then(crate::agent::reflect::Reflector::parse)
         .unwrap_or(crate::agent::reflect::Reflector::Rule);
+    let mut planner = settings
+        .planner
+        .as_deref()
+        .and_then(crate::agent::planner::Planner::parse)
+        .unwrap_or(crate::agent::planner::Planner::Static);
     let mut session_name = None;
     let mut fork = None;
     let mut print = false;
@@ -498,6 +506,12 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
                 reflector = crate::agent::reflect::Reflector::parse(&value)
                     .ok_or_else(|| anyhow::anyhow!("unknown reflector: {value}. Use rule or none."))?;
             }
+            "--planner" => {
+                let value = next_value(&mut args, &arg)?;
+                planner = crate::agent::planner::Planner::parse(&value).ok_or_else(|| {
+                    anyhow::anyhow!("unknown planner: {value}. Use static or recursive.")
+                })?;
+            }
             "--name" => session_name = Some(next_value(&mut args, &arg)?),
             "--fork" => fork = Some(next_value(&mut args, &arg)?),
             "-p" | "--print" => print = true,
@@ -604,6 +618,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         session_dir,
         store,
         reflector,
+        planner,
         session_name,
         fork,
         print,

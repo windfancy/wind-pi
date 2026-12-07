@@ -131,6 +131,8 @@ pub struct Settings {
     pub store: Option<String>,
     /// Retry policy after a broken turn (`--reflector`): `rule` or `none`.
     pub reflector: Option<String>,
+    /// Planning pass before the loop (`--planner`): `static` or `recursive`.
+    pub planner: Option<String>,
     pub no_session: Option<bool>,
     /// `text` / `json` / `rpc` (`--mode`).
     pub mode: Option<String>,
@@ -203,6 +205,7 @@ impl Default for Settings {
             session_dir: None,
             store: None,
             reflector: None,
+            planner: None,
             no_session: None,
             mode: None,
             verbose: None,

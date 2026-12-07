@@ -133,6 +133,30 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
 ");
         system_prompt.push_str(extra);
     }
+    // Planning runs once per session: a plan already in the entries (after
+    // `--resume`) is reused rather than regenerated, and a planner failure
+    // falls back to `static` instead of failing the run.
+    if config.planner == crate::agent::planner::Planner::Recursive
+        && session.as_ref().and_then(SessionManager::plan).is_none()
+        && let Some(objective) = config.prompt.clone()
+    {
+        let model = settings.to_model();
+        match crate::agent::planner::generate(provider.as_ref(), &model, &objective).await {
+            Ok(plan) => {
+                if let Some(session) = &mut session {
+                    session.start_plan(&plan)?;
+                }
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(&crate::agent::planner::outline(&plan));
+            }
+            Err(error) => eprintln!(
+                "wind-pi: warning: planning failed ({error:#}); continuing without a plan"
+            ),
+        }
+    } else if let Some(plan) = session.as_ref().and_then(SessionManager::plan) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&crate::agent::planner::outline(&plan));
+    }
     let resources = crate::resources::Resources::load(
         &crate::resources::LoadOptions::from_config(&config, trusted),
     );
