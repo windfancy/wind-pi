@@ -19,6 +19,9 @@ wind-pi 通过 stdio 连接 MCP 服务器，把它们的工具注册为 `mcp__<s
 ```
 
 - `command`：可执行文件；`args`、`env` 可选；`enabled: false` 跳过。
+- `risk`：该服务器全部工具的风险档（`none`/`low`/`medium`/`high`/`critical`），
+  默认 `medium`。MCP 服务器是任意本地代码，需要用 `--allow-risk` 收紧时
+  把它写成 `high`（或更高），否则它们与内置工具同属默认档。
 - 启动时每个服务器先 `initialize`，再 `tools/list`；`tools/call` 的结果取 text 块。
 - 单个服务器启动失败或超时（15s 启动、30s 请求）只打印 warning，不影响启动。
 - `--no-mcp` 不启动任何服务器。

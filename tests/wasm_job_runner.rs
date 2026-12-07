@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{RiskLevel, Scope, load_components};
+use wind_pi::wasm::{Scope, load_components};
 
 fn component_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
@@ -23,7 +23,7 @@ fn data_dir() -> PathBuf {
 
 #[tokio::test]
 async fn a_component_runner_fans_items_out_and_collects_findings() {
-    let tools = load_components(&component_dir(), data_dir(), &Scope::default(), RiskLevel::Low);
+    let tools = load_components(&component_dir(), data_dir(), &Scope::default());
     let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
     assert!(names.contains(&"batch_run_demo"), "tools: {names:?}");
     assert!(names.contains(&"batch_echo_one"), "tools: {names:?}");

@@ -534,9 +534,8 @@ pub fn load_components(
     dir: &Path,
     data_dir: PathBuf,
     scope: &Scope,
-    allow_risk: RiskLevel,
 ) -> Vec<Box<dyn Tool>> {
-    load_components_many(&[dir.to_path_buf()], data_dir, scope, allow_risk)
+    load_components_many(&[dir.to_path_buf()], data_dir, scope)
 }
 
 /// One loaded component, as reported to `/components`.
@@ -564,9 +563,8 @@ pub fn load_components_many(
     dirs: &[PathBuf],
     data_dir: PathBuf,
     scope: &Scope,
-    allow_risk: RiskLevel,
 ) -> Vec<Box<dyn Tool>> {
-    load_components_many_with_report(dirs, data_dir, scope, allow_risk).0
+    load_components_many_with_report(dirs, data_dir, scope).0
 }
 
 /// Like `load_components_many`, and also returns what each component provides.
@@ -574,7 +572,6 @@ pub fn load_components_many_with_report(
     dirs: &[PathBuf],
     data_dir: PathBuf,
     scope: &Scope,
-    allow_risk: RiskLevel,
 ) -> (Vec<Box<dyn Tool>>, Vec<ComponentReport>) {
     let dirs: Vec<&PathBuf> = dirs.iter().filter(|dir| dir.is_dir()).collect();
     if dirs.is_empty() {
@@ -674,7 +671,6 @@ pub fn load_components_many_with_report(
                 tool.description.clone(),
                 tool.schema.clone(),
                 tool.risk,
-                allow_risk,
                 tool.concurrency_safe,
                 component.clone(),
             )));

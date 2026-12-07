@@ -19,6 +19,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 use crate::ai::types::ToolSpec;
+use crate::risk::RiskLevel;
 use crate::tools::{Tool, ToolContext, ToolFuture, ToolOutput};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,6 +36,13 @@ struct ServerConfig {
     env: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     enabled: bool,
+    /// Authorization level for this server's tools.
+    ///
+    /// An MCP server is arbitrary local code, so `high` is the honest setting;
+    /// `medium` (the default) keeps servers working exactly as before, since
+    /// that matches the default `--allow-risk`.
+    #[serde(default)]
+    risk: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -98,6 +106,15 @@ pub async fn load(cwd: &Path, config_dir: &Path, project: bool) -> Loaded {
             });
             continue;
         }
+        let risk = match config.risk.as_deref() {
+            None => RiskLevel::Medium,
+            Some(text) => RiskLevel::parse(text).unwrap_or_else(|| {
+                warnings.push(format!(
+                    "mcp server {name}: unknown risk {text}, using medium"
+                ));
+                RiskLevel::Medium
+            }),
+        };
         match Client::start(&name, &config).await {
             Ok(client) => {
                 let client = Arc::new(Mutex::new(client));
@@ -120,6 +137,7 @@ pub async fn load(cwd: &Path, config_dir: &Path, project: bool) -> Loaded {
                                 tool: tool_name,
                                 description,
                                 schema,
+                                risk,
                                 client: client.clone(),
                             }));
                         }
@@ -316,12 +334,17 @@ struct McpTool {
     tool: String,
     description: String,
     schema: Value,
+    risk: RiskLevel,
     client: Arc<Mutex<Client>>,
 }
 
 impl Tool for McpTool {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn risk(&self) -> RiskLevel {
+        self.risk
     }
 
     fn spec(&self) -> ToolSpec {

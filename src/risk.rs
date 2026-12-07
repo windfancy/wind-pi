@@ -1,6 +1,4 @@
-//! Risk levels for component tools.
-
-use crate::wasm::bindings::wt::windtoolkit::wt::types::RiskTier;
+//! Risk levels: how much authorization one tool call needs.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RiskLevel {
@@ -42,16 +40,6 @@ impl RiskLevel {
             Self::Medium => 2,
             Self::High => 3,
             Self::Critical => 4,
-        }
-    }
-
-    pub fn from_wit(tier: RiskTier) -> Self {
-        match tier {
-            RiskTier::None => Self::None,
-            RiskTier::Low => Self::Low,
-            RiskTier::Medium => Self::Medium,
-            RiskTier::High => Self::High,
-            RiskTier::Critical => Self::Critical,
         }
     }
 }

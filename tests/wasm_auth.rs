@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{Scope, load_components, RiskLevel};
+use wind_pi::wasm::{RiskLevel, Scope, load_components};
 
 fn data_dir() -> std::path::PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -56,8 +56,8 @@ async fn auth_ftp_completes_a_real_login() {
         &components,
         data_dir(),
         &Scope::default(),
-        RiskLevel::High,
-    ));
+    ))
+    .with_risk_limit(RiskLevel::High);
     let context = ToolContext::new(".");
     let output = registry
         .execute(

@@ -34,6 +34,10 @@ impl Tool for GrepTool {
         "grep"
     }
 
+    fn risk(&self) -> crate::risk::RiskLevel {
+        crate::risk::RiskLevel::Low
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep".to_string(),

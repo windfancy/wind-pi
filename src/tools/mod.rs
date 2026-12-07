@@ -1,5 +1,6 @@
 //! Tool declarations, execution context, and the registry the agent loop uses.
 
+pub mod gate;
 pub mod bash;
 pub mod edit;
 pub mod find;
@@ -420,6 +421,9 @@ fn tool_pattern_regex(pattern: &str) -> Regex {
 
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<ToolOutput>> + Send + 'a>>;
 
+/// The level of one call, which a component may raise from the arguments.
+pub type ToolRiskFuture<'a> = Pin<Box<dyn Future<Output = crate::risk::RiskLevel> + Send + 'a>>;
+
 /// One callable tool.
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
@@ -445,6 +449,36 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// The static authorization level of this tool.
+    ///
+    /// `Medium` matches the default `--allow-risk`, so a tool that does not
+    /// declare a level keeps behaving exactly as before. Read-only tools
+    /// declare `Low` so `--allow-risk low` still lets them run.
+    fn risk(&self) -> crate::risk::RiskLevel {
+        crate::risk::RiskLevel::Medium
+    }
+
+    /// The level for this call, which a component may raise from the arguments.
+    ///
+    /// Runs before the gate, so the component gets to say "this sqlmap call
+    /// shells out" without the host understanding the arguments.
+    fn call_risk<'a>(&'a self, arguments: &'a Value) -> ToolRiskFuture<'a> {
+        Box::pin(async move {
+            let _ = arguments;
+            self.risk()
+        })
+    }
+
+    /// One line describing the tool, shown in the approval panel.
+    fn summary(&self) -> String {
+        let description = self.spec().description;
+        description
+            .lines()
+            .next()
+            .unwrap_or(&description)
+            .to_string()
+    }
+
     fn execute<'a>(&'a self, arguments: &'a Value, context: &'a ToolContext) -> ToolFuture<'a>;
 }
 /// The tools available to one agent run.
@@ -455,6 +489,8 @@ pub trait Tool: Send + Sync {
 /// `execute` looks a tool up by name instead of scanning the list.
 pub struct ToolRegistry {
     inner: Arc<Mutex<RegistryInner>>,
+    /// The level that runs without a fresh approval (`--allow-risk`).
+    risk_limit: crate::risk::RiskLevel,
 }
 
 /// The registry's mutable state, behind one lock.
@@ -499,9 +535,16 @@ impl ToolRegistry {
     pub fn new(tools: Vec<Box<dyn Tool>>) -> Self {
         let registry = Self {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
+            risk_limit: crate::risk::RiskLevel::Medium,
         };
         registry.extend(tools);
         registry
+    }
+
+    /// Sets the level that runs without a fresh approval (`--allow-risk`).
+    pub fn with_risk_limit(mut self, limit: crate::risk::RiskLevel) -> Self {
+        self.risk_limit = limit;
+        self
     }
 
     /// The default coding tool set: read, write, edit, bash, grep, find, ls
@@ -537,14 +580,23 @@ impl ToolRegistry {
 
     /// Whether this tool may run beside others; unknown names are allowed to,
     /// because an unknown name fails later anyway.
-    pub fn concurrency_safe(&self, name: &str) -> bool {
-        self.inner
+    pub fn concurrency_safe(&self, name: &str) -> bool {        self.inner
             .lock()
             .expect("tool registry lock")
             .tools
             .get(name)
             .map(|tool| tool.concurrency_safe())
             .unwrap_or(true)
+    }
+
+    /// The static level a tool declares, for `/tools` and the tests.
+    pub fn risk_of(&self, name: &str) -> Option<crate::risk::RiskLevel> {
+        self.inner
+            .lock()
+            .expect("tool registry lock")
+            .tools
+            .get(name)
+            .map(|tool| tool.risk())
     }
 
     /// The component instructions to append to the system prompt, if any.
@@ -741,6 +793,17 @@ impl ToolRegistry {
         let Some(tool) = tool else {
             return ToolOutput::error(format!("Unknown tool: {name}"));
         };
+        // Every tool source passes the same gate, so which module produced the
+        // tool cannot change what is allowed.
+        let risk = tool.call_risk(arguments).await;
+        let gate = gate::Gate::new(self.risk_limit, context.grants(), context.approval());
+        match gate
+            .admit(name, risk, &tool.summary(), arguments, context.cancel())
+            .await
+        {
+            gate::Admission::Allow => {}
+            gate::Admission::Deny(output) => return output,
+        }
         match tool.execute(arguments, context).await {
             Ok(output) => output,
             Err(error) => ToolOutput::error(format!("{error:#}")),
@@ -1010,6 +1073,27 @@ mod tests {
 
         assert!(registry.set_enabled(&name, true));
         assert_eq!(registry.specs().len(), before.len());
+    }
+
+    /// Read-only tools declare `Low` so `--allow-risk low` still lets them run;
+    /// everything that writes or runs a command stays at the default `Medium`,
+    /// which is what `--allow-risk` defaults to — so the gate changes nothing
+    /// until the user asks for a stricter run.
+    #[test]
+    fn built_in_tools_declare_their_level() {
+        use crate::risk::RiskLevel;
+        let registry = ToolRegistry::coding_agent();
+        for read_only in ["read", "grep", "find", "ls"] {
+            assert_eq!(registry.risk_of(read_only), Some(RiskLevel::Low), "{read_only}");
+        }
+        for mutating in ["write", "edit", "bash"] {
+            assert_eq!(
+                registry.risk_of(mutating),
+                Some(RiskLevel::Medium),
+                "{mutating}"
+            );
+        }
+        assert_eq!(registry.risk_of("ask_question"), Some(RiskLevel::None));
     }
 }
 

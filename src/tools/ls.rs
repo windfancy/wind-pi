@@ -22,6 +22,10 @@ impl Tool for LsTool {
         "ls"
     }
 
+    fn risk(&self) -> crate::risk::RiskLevel {
+        crate::risk::RiskLevel::Low
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ls".to_string(),

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{Scope, load_components, RiskLevel};
+use wind_pi::wasm::{Scope, load_components};
 
 fn work_dir() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -52,7 +52,6 @@ async fn transfer_download_preserves_binary_bytes() {
         &components,
         data.clone(),
         &Scope::default(),
-        RiskLevel::Low,
     ));
     let port = spawn_binary();
     let context = ToolContext::new(".");
@@ -93,7 +92,6 @@ async fn transfer_upload_raw_sends_body() {
         &components,
         data,
         &Scope::default(),
-        RiskLevel::Medium,
     ));
     let (tx, rx) = std::sync::mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

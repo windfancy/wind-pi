@@ -221,6 +221,17 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Changed
 
+- The risk gate covers every tool source. The decision used to live inside
+  `WasmTool`, so `bash`, `write`, `edit` and MCP tools never consulted
+  `--allow-risk` at all. `ToolRegistry::execute` now asks one `Gate` for every
+  call, and `Tool` declares a static `risk()`: `read` / `grep` / `find` / `ls`
+  are `low`, `bash` / `write` / `edit` / `powershell` are `medium`,
+  `ask_question` is `none`. Default behaviour is unchanged (`--allow-risk`
+  defaults to `medium`); `--allow-risk low` finally blocks the tools that
+  change the system. Components still raise their own level per call through
+  `risk-for`, and `mcp.json` gained a `risk` field (default `medium`, set
+  `high` for a server that is arbitrary local code).
+
 - Tool assembly lives in `src/assembly.rs`. The nested `--no-tools` /
   `--no-builtin-tools` / `--no-components` / `--no-mcp` / `--tools` switches and
   the provider construction moved out of the dispatcher, so `cli.rs` reads a

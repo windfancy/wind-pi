@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{Scope, load_components, RiskLevel};
+use wind_pi::wasm::{RiskLevel, Scope, load_components};
 
 fn work_dir() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -69,8 +69,8 @@ async fn nikto_db_matches_code_and_body() {
         &components,
         work_dir(),
         &scope,
-        RiskLevel::High,
-    ));
+    ))
+    .with_risk_limit(RiskLevel::High);
     let port = spawn_server();
     let context = ToolContext::new(".");
     let target = format!("http://127.0.0.1:{port}/");

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{RiskLevel, Scope, load_components};
+use wind_pi::wasm::{Scope, load_components};
 
 fn component_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
@@ -20,7 +20,7 @@ fn data_dir() -> std::path::PathBuf {
 
 #[tokio::test]
 async fn loads_compute_component_and_calls_hash_identify() {
-    let tools = load_components(&component_dir(), data_dir(), &Scope::default(), RiskLevel::Low);
+    let tools = load_components(&component_dir(), data_dir(), &Scope::default());
     let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
     assert!(names.contains(&"hash_identify"), "tools: {names:?}");
     assert!(names.contains(&"enc_transform"), "tools: {names:?}");
@@ -50,7 +50,7 @@ async fn loads_compute_component_and_calls_hash_identify() {
 
 #[tokio::test]
 async fn tool_specs_use_provider_safe_names() {
-    let tools = load_components(&component_dir(), data_dir(), &Scope::default(), RiskLevel::Low);
+    let tools = load_components(&component_dir(), data_dir(), &Scope::default());
     let registry = ToolRegistry::new(tools);
     let specs = registry.specs();
     assert!(specs.iter().any(|spec| spec.name == "hash_identify"));
@@ -63,7 +63,6 @@ async fn concurrent_compute_calls_use_the_pool() {
         &component_dir(),
         data_dir(),
         &Scope::default(),
-        RiskLevel::Low,
     )));
     let left = registry.clone();
     let right = registry.clone();

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{Scope, load_components, RiskLevel};
+use wind_pi::wasm::{Scope, load_components};
 
 fn work_dir() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -30,7 +30,6 @@ async fn http_request_sends_custom_method_and_headers() {
         &components,
         work_dir(),
         &Scope::default(),
-        RiskLevel::Medium,
     ));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

@@ -74,8 +74,8 @@ fn registry(allow_risk: RiskLevel, scope: Scope) -> ToolRegistry {
         &component_dir(),
         data_dir("data"),
         &scope,
-        allow_risk,
     ))
+    .with_risk_limit(allow_risk)
 }
 
 #[tokio::test]
@@ -200,7 +200,6 @@ fn full_windtoolkit_dist_loads_41_tools() {
             allow_any: true,
             ..Scope::default()
         },
-        RiskLevel::Critical,
     );
     assert_eq!(tools.len(), 41, "tools: {:?}", tools.iter().map(|t| t.name()).collect::<Vec<_>>());
 }
@@ -217,7 +216,6 @@ async fn full_dist_runs_offline_cve_scan() {
         dir,
         data_dir("cve"),
         &Scope::default(),
-        RiskLevel::Medium,
     ));
     let output = registry
         .execute(

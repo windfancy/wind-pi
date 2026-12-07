@@ -23,6 +23,10 @@ impl Tool for AskQuestionTool {
         "ask_question"
     }
 
+    fn risk(&self) -> crate::risk::RiskLevel {
+        crate::risk::RiskLevel::None
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ask_question".to_string(),

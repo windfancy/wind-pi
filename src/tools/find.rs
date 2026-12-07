@@ -25,6 +25,10 @@ impl Tool for FindTool {
         "find"
     }
 
+    fn risk(&self) -> crate::risk::RiskLevel {
+        crate::risk::RiskLevel::Low
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "find".to_string(),

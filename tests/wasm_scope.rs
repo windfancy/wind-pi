@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{RiskLevel, Scope, load_components};
+use wind_pi::wasm::{Scope, load_components};
 
 fn data_dir() -> std::path::PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -48,7 +48,6 @@ fn registry(components: &Path, scope: Scope) -> ToolRegistry {
         components,
         data_dir(),
         &scope,
-        RiskLevel::Medium,
     ))
 }
 

@@ -21,6 +21,7 @@ pub mod profiles;
 pub mod providers;
 pub mod setup;
 pub mod resources;
+pub mod risk;
 pub mod session;
 pub mod share;
 pub mod settings;

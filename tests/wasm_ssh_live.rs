@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{RiskLevel, Scope, load_components};
+use wind_pi::wasm::{Scope, load_components};
 
 fn component_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
@@ -39,7 +39,7 @@ async fn ssh_batch_attempt_reaches_auth_decision_on_live_target() {
     scope.allow_hosts.push(host.clone());
 
     let fp = std::env::var("SSH_TEST_FP").ok();
-    let tools = load_components(&component_dir(), data_dir(), &scope, RiskLevel::High);
+    let tools = load_components(&component_dir(), data_dir(), &scope);
     let registry = ToolRegistry::new(tools);
     let mut args = json!({
         "host": host,

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{Scope, load_components, RiskLevel};
+use wind_pi::wasm::{Scope, load_components};
 
 fn work_dir() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -41,7 +41,6 @@ async fn oob_listener_captures_callback_bytes() {
         &components,
         work_dir(),
         &Scope::default(),
-        RiskLevel::Low,
     ));
     let context = ToolContext::new(".");
     let listen = registry
@@ -88,7 +87,6 @@ async fn oob_http_parses_callback_request() {
         &components,
         work_dir(),
         &Scope::default(),
-        RiskLevel::Low,
     ));
     let context = ToolContext::new(".");
     let listen = registry
@@ -171,7 +169,6 @@ async fn oob_dns_reports_observed_callback() {
             allow_any: true,
             ..Scope::default()
         },
-        RiskLevel::Low,
     ));
     let port = spawn_dns();
     let context = ToolContext::new(".");

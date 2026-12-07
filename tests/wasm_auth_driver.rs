@@ -24,7 +24,7 @@ fn data_dir() -> PathBuf {
 
 #[tokio::test]
 async fn auth_driver_registers_and_loads_all_new_tools() {
-    let tools = load_components(&component_dir(), data_dir(), &Scope::default(), RiskLevel::Low);
+    let tools = load_components(&component_dir(), data_dir(), &Scope::default());
     let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
     for expected in [
         "auth_run",
@@ -46,8 +46,8 @@ async fn auth_driver_registers_and_loads_all_new_tools() {
 
 #[tokio::test]
 async fn auth_driver_expands_pairs_into_segments_and_collects_findings() {
-    let tools = load_components(&component_dir(), data_dir(), &Scope::default(), RiskLevel::High);
-    let registry = ToolRegistry::new(tools);
+    let tools = load_components(&component_dir(), data_dir(), &Scope::default());
+    let registry = ToolRegistry::new(tools).with_risk_limit(RiskLevel::High);
     let output = registry
         .execute(
             "auth_run",

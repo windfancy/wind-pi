@@ -52,9 +52,15 @@
 
 工具按静态风险档标注（`none` / `low` / `medium` / `high` / `critical`），宿主取三者中最高者作为本次调用的档位：
 
-1. 工具自带静态档；
+1. 工具自带静态档（内置工具也声明：`read` / `grep` / `find` / `ls` 是 `low`，
+   `bash` / `write` / `edit` / `powershell` 是 `medium`，`ask_question` 是 `none`；
+   MCP 服务器在 `mcp.json` 里用 `risk` 声明，默认 `medium`）；
 2. 组件 `core.risk-for(tool, args)` 的参数级判定（纯函数，失败时回退静态档并打印 warning）；
 3. 会话上限（`/tools` 或审批面板里提高过的话）。
+
+判定点只有一个：`ToolRegistry::execute` 里的 `Gate`，所以来源（内置 / WASM / MCP）
+不影响规则。默认 `--allow-risk medium` 下，内置工具与从前完全一样，不弹审批；
+`--allow-risk low` 才会拦 `bash` 这类会改变系统的工具。
 
 判定：档位不高于 `--allow-risk`（默认 `medium`）就直接执行；高于它则在 TUI 弹出审批面板，`--mode json|rpc` 与一次性运行没有交互 UI，直接返回错误结果，并带 `details.needs_approval` / `details.needed_risk`，让模型说明需要什么授权而不是换参数重试。
 

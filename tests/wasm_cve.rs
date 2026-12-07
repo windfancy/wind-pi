@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{Scope, load_components, RiskLevel};
+use wind_pi::wasm::{Scope, load_components};
 
 fn work_dir() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -36,7 +36,6 @@ async fn cve_scan_reads_disk_index() {
             read_roots: vec![db],
             ..Scope::default()
         },
-        RiskLevel::Medium,
     ));
     let output = registry
         .execute(

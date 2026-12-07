@@ -32,7 +32,7 @@ pub struct Tools {
 /// configured MCP servers, then applies the `--tools` selection.
 pub async fn build_tools(config: &Config, trusted: bool) -> Result<Tools> {
     let mut warnings = Vec::new();
-    let mut registry = if config.no_tools || config.no_builtin_tools {
+    let registry = if config.no_tools || config.no_builtin_tools {
         ToolRegistry::new(Vec::new())
     } else {
         ToolRegistry::coding_agent()
@@ -55,11 +55,11 @@ pub async fn build_tools(config: &Config, trusted: bool) -> Result<Tools> {
             &dirs,
             report_dir(&config.cwd),
             &scope,
-            config.allow_risk,
         );
         components = reports;
         registry.extend(wasm_tools);
     }
+    let mut registry = registry.with_risk_limit(config.allow_risk);
 
     let mut servers = Vec::new();
     if !config.no_tools && !config.no_mcp {

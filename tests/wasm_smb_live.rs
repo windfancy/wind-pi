@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{RiskLevel, Scope, load_components};
+use wind_pi::wasm::{Scope, load_components};
 
 fn dir() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata") }
 fn data() -> PathBuf {
@@ -19,7 +19,7 @@ async fn smb_batch_attempt_reaches_auth_decision() {
 
     let mut scope = Scope::default();
     scope.allow_hosts.push(host.clone());
-    let tools = load_components(&dir(), data(), &scope, RiskLevel::High);
+    let tools = load_components(&dir(), data(), &scope);
     let registry = ToolRegistry::new(tools);
     let out = registry.execute("auth_smb", &json!({
         "host": host, "port": 445,

@@ -30,6 +30,10 @@ impl Tool for ReadTool {
         "read"
     }
 
+    fn risk(&self) -> crate::risk::RiskLevel {
+        crate::risk::RiskLevel::Low
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".to_string(),
