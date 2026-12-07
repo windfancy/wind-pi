@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use wind_pi::tools::{ToolContext, ToolRegistry};
-use wind_pi::wasm::{Scope, load_components};
+use wind_pi::wasm::{RiskLevel, Scope, load_components};
 
 fn work_dir() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -49,6 +49,7 @@ fn prepare(components: &Path, templates: &Path) -> ToolRegistry {
         ..Scope::default()
     };
     ToolRegistry::new(load_components(components, work_dir(), &scope))
+        .with_risk_limit(RiskLevel::High)
 }
 
 #[tokio::test]
