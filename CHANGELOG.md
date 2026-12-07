@@ -6,6 +6,8 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 
 - `--planner recursive` turns the objective into a plan before the loop runs
