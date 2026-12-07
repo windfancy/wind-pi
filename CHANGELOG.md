@@ -8,6 +8,16 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Added
 
+- Plans are persisted as session entries (`plan_created`, `plan_node_changed`,
+  `plan_replaced`), and `SESSION_VERSION` moved 3 → 4. Replaying the entries
+  rebuilds the plan, so `--resume` recovers "node 3 is waiting for approval"
+  instead of guessing from the transcript, `fork` carries the plan with the
+  entries, and a crash demotes a `running` node back to `ready`. The blocked
+  payload keeps the tool, risk, arguments and question, so the approval panel
+  can be rebuilt after a restart. `src/agent/plan.rs` is the domain: seven node
+  states, dependency settling, retry-then-skip, and a session status derived
+  from the nodes (never stored). `/plan` shows the current plan.
+
 - `--store sqlite` (and the `store` setting) keeps sessions in one SQLite
   database instead of a JSONL file per session, and is now the default.
   `--store jsonl` keeps the old layout for greppable, self-contained files and

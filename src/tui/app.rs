@@ -29,7 +29,7 @@ const COMMANDS: &[&str] = &[
     "/hotkeys", "/copy", "/resume", "/reload", "/fork", "/scoped-models",
     "/compact", "/session", "/name", "/new", "/clone", "/export", "/import",
     "/tree", "/tree-summary", "/share", "/clear", "/quit", "/exit", "/skills", "/mcp",
-    "/tools", "/components", "/cd", "/trust", "/remember", "/memory",
+    "/tools", "/components", "/plan", "/cd", "/trust", "/remember", "/memory",
 ];
 
 const THINKING_LEVELS: [&str; 7] = [
@@ -64,6 +64,7 @@ Commands:
   /fork [id]  branch from the latest user message or from an entry id
   /tools [on|off names]  list or enable/disable tools
   /components  list WASM components, their tools, and risk levels
+  /plan    show the plan this session is following, if any
   /mcp reload  reconnect MCP servers
   /trust [on|off]  show, grant, or revoke project trust
   /cd <dir>  change the working directory
@@ -344,6 +345,7 @@ pub enum Action {
     ListTools,
     SetTools { enabled: bool, names: Vec<String> },
     ListComponents,
+    ShowPlan,
     McpReload,
     ChangeDir(String),
     OpenTree,
@@ -948,6 +950,7 @@ impl App {
                 return Action::None;
             }
             "/tools" => return Action::ListTools,
+            "/plan" => return Action::ShowPlan,
             "/memory" => {
                 let mut lines = vec!["Memory:".to_string()];
                 if self.memory.is_disabled() {

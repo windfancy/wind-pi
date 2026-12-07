@@ -57,6 +57,8 @@
 | `src/agent/events.rs` | 统一 agent 事件 | `AgentEvent` |
 | `src/agent/listener.rs` | 前端回调接口 | `AgentListener` |
 | `src/agent/run.rs` | agent loop：流式、工具、中止、裁剪 | `run_agent_loop` |
+| `src/agent/reflect.rs` | 轮末反思：截断/中断/重复调用的纠正 | `Reflector`、`Reflect` |
+| `src/agent/plan.rs` | 计划节点与七态，纯领域（持久化在 session entry） | `Plan`、`PlanNode`、`NodeStatus` |
 | `src/agent/summary.rs` | 工具调用一行摘要 | `summarize_call` |
 | `src/tools/mod.rs` | Tool trait、注册表、文件锁、原子写 | `Tool`、`ToolRegistry`、`ToolOutput` |
 | `src/tools/*.rs` | 工具实现 | — |

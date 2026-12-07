@@ -230,6 +230,19 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                             app.push_notice(lines.join("\n"));
                         }
+                        Action::ShowPlan => {
+                            let plan = session_state
+                                .session
+                                .as_ref()
+                                .and_then(|session| session.lock().expect("session lock").plan());
+                            match plan {
+                                Some(plan) => app.push_notice(render_plan(&plan)),
+                                None => app.push_notice(
+                                    "no plan in this session; plans come from the recursive planner"
+                                        .to_string(),
+                                ),
+                            }
+                        }
                         Action::SetTools { enabled, names } => {
                             let mut changed = Vec::new();
                             let mut unknown = Vec::new();
@@ -1533,6 +1546,31 @@ fn spawn_memory_extraction(
 }
 
 /// Everything an agent task needs; the transcript is shared across runs.
+/// One line per node, the current one marked, for `/plan`.
+fn render_plan(plan: &crate::agent::plan::Plan) -> String {
+    let mut lines = vec![format!(
+        "{} (revision {}, {:?})",
+        plan.objective,
+        plan.revision,
+        plan.status()
+    )];
+    for (index, node) in plan.nodes.iter().enumerate() {
+        let mark = if node.status.as_str() == "running" { "→" } else { " " };
+        lines.push(format!(
+            "{mark} {:>2}. {} [{}]{}",
+            index + 1,
+            node.title,
+            node.status.as_str(),
+            match (&node.tool_hint, &node.result) {
+                (Some(hint), _) => format!(" — {hint}"),
+                (None, Some(result)) => format!(" — {result}"),
+                (None, None) => String::new(),
+            }
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Appends a message through the session lock and turns a fork into a notice.
 ///
 /// A write can land in a different session: another instance appended while

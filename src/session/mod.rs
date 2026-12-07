@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::ai::types::{Message, now_millis};
 
 /// Current session format version.
-pub const SESSION_VERSION: u32 = 3;
+pub const SESSION_VERSION: u32 = 4;
 
 /// First line of a session file; metadata only, not part of the entry tree.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +88,25 @@ pub enum EntryData {
     SessionInfo {
         name: String,
     },
+    /// The plan this session is following, as a snapshot.
+    PlanCreated {
+        plan: crate::agent::plan::Plan,
+    },
+    /// One node changed state; the plan is the previous snapshot plus these.
+    PlanNodeChanged {
+        node: String,
+        status: crate::agent::plan::NodeStatus,
+        attempt: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked: Option<crate::agent::plan::BlockedPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+    },
+    /// A replanned snapshot, replacing everything before it.
+    PlanReplaced {
+        plan: crate::agent::plan::Plan,
+        reason: String,
+    },
 }
 
 /// One row of the session tree, in display order.
@@ -115,6 +134,8 @@ fn entry_kind(data: &EntryData) -> &'static str {
         EntryData::BranchSummary { .. } => "branch",
         EntryData::Label { .. } => "label",
         EntryData::SessionInfo { .. } => "session",
+        EntryData::PlanCreated { .. } | EntryData::PlanNodeChanged { .. } => "plan",
+        EntryData::PlanReplaced { .. } => "plan",
     }
 }
 
@@ -141,6 +162,15 @@ fn entry_summary(data: &EntryData) -> String {
         EntryData::BranchSummary { .. } => "branch summary".to_string(),
         EntryData::Label { label } => label.clone(),
         EntryData::SessionInfo { name } => name.clone(),
+        EntryData::PlanCreated { plan } => {
+            format!("{} ({} steps)", plan.objective, plan.nodes.len())
+        }
+        EntryData::PlanNodeChanged { node, status, .. } => {
+            format!("{node}: {}", status.as_str())
+        }
+        EntryData::PlanReplaced { plan, reason } => {
+            format!("replanned ({}): {}", reason, plan.objective)
+        }
     }
 }
 
@@ -521,6 +551,74 @@ impl SessionManager {
         Ok(self.messages())
     }
 
+    /// The plan as recorded by the entries, rebuilt by replay.
+    ///
+    /// The entries are the authority: a side file would be a second source of
+    /// truth that can disagree with the transcript after a crash.
+    pub fn plan(&self) -> Option<crate::agent::plan::Plan> {
+        let mut plan: Option<crate::agent::plan::Plan> = None;
+        for entry in &self.data.entries {
+            match &entry.data {
+                EntryData::PlanCreated { plan: created } => plan = Some(created.clone()),
+                EntryData::PlanReplaced {
+                    plan: replaced, ..
+                } => plan = Some(replaced.clone()),
+                EntryData::PlanNodeChanged {
+                    node,
+                    status,
+                    attempt,
+                    blocked,
+                    result,
+                } => {
+                    if let Some(current) = plan.as_mut()
+                        && let Some(target) = current.node_mut(node)
+                    {
+                        target.status = *status;
+                        target.attempt = *attempt;
+                        target.blocked = blocked.clone();
+                        target.result = result.clone();
+                        current.settle();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(plan) = plan.as_mut() {
+            // A crash leaves `Running` behind; the step has to be redone.
+            plan.demote_running();
+            plan.settle();
+        }
+        plan
+    }
+
+    /// Records a new plan.
+    pub fn start_plan(&mut self, plan: &crate::agent::plan::Plan) -> Result<()> {
+        self.append(EntryData::PlanCreated { plan: plan.clone() })
+    }
+
+    /// Records one node after it changed state.
+    pub fn record_plan_node(&mut self, node: &crate::agent::plan::PlanNode) -> Result<()> {
+        self.append(EntryData::PlanNodeChanged {
+            node: node.id.clone(),
+            status: node.status,
+            attempt: node.attempt,
+            blocked: node.blocked.clone(),
+            result: node.result.clone(),
+        })
+    }
+
+    /// Records a replacement plan; earlier entries stay for the tree view.
+    pub fn replace_plan(
+        &mut self,
+        plan: &crate::agent::plan::Plan,
+        reason: &str,
+    ) -> Result<()> {
+        self.append(EntryData::PlanReplaced {
+            plan: plan.clone(),
+            reason: reason.to_string(),
+        })
+    }
+
     /// The latest non-empty system prompt recorded on the active branch.
     pub fn system_prompt(&self) -> Option<String> {
         self.branch().into_iter().rev().find_map(|entry| {
@@ -736,6 +834,16 @@ impl SessionManager {
                     EntryData::BranchSummary { .. } => "branch summary".to_string(),
                     EntryData::Label { label } => format!("label: {label}"),
                     EntryData::SessionInfo { name } => format!("name: {name}"),
+                    EntryData::PlanCreated { plan } => {
+                        format!("plan: {} ({} steps)", plan.objective, plan.nodes.len())
+                    }
+                    EntryData::PlanNodeChanged {
+                        node,
+                        status,
+                        attempt,
+                        ..
+                    } => format!("plan: {node} -> {} (attempt {attempt})", status.as_str()),
+                    EntryData::PlanReplaced { reason, .. } => format!("plan: replanned ({reason})"),
                 };
                 format!("{}  {detail}", entry.id)
             })
@@ -1206,7 +1314,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""type":"message""#));
         assert!(text.contains(r#""role":"toolResult""#));
-        assert!(text.contains(r#""version":3"#));
+        assert!(text.contains(r#""version":4"#));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1726,6 +1834,96 @@ mod fork_on_divergence_tests {
         session.append_message(user("second")).unwrap();
         assert_eq!(session.take_fork_notice(), None);
         assert_eq!(session.messages().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The plan is persisted as entries, so opening a session must rebuild it.
+#[cfg(test)]
+mod plan_entry_tests {
+    use super::*;
+    use crate::agent::plan::{NodeKind, NodeStatus, Plan, PlanNode};
+
+    fn node(id: &str, depends_on: &[&str]) -> PlanNode {
+        PlanNode {
+            id: id.to_string(),
+            title: format!("step {id}"),
+            kind: NodeKind::Step,
+            status: NodeStatus::Pending,
+            attempt: 0,
+            max_attempts: 2,
+            depends_on: depends_on.iter().map(|id| id.to_string()).collect(),
+            tool_hint: None,
+            blocked: None,
+            result: None,
+        }
+    }
+
+    #[test]
+    fn a_plan_replays_from_the_entries() {
+        let dir = crate::test_support::temp_dir("session-plan-replay");
+        let mut session = SessionManager::create(Path::new("/work"), &dir, None).unwrap();
+        let mut plan = Plan::new("audit the host", vec![node("a", &[]), node("b", &["a"])]);
+        session.start_plan(&plan).unwrap();
+
+        plan.start("a");
+        session.record_plan_node(plan.node("a").unwrap()).unwrap();
+        plan.complete("a", "ok");
+        session.record_plan_node(plan.node("a").unwrap()).unwrap();
+
+        let reopened = SessionManager::open(session.path()).unwrap();
+        let replayed = reopened.plan().expect("the plan survives a reopen");
+        assert_eq!(replayed.objective, "audit the host");
+        assert_eq!(replayed.nodes[0].status, NodeStatus::Done);
+        assert_eq!(replayed.nodes[1].status, NodeStatus::Ready);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_running_node_is_ready_after_a_reload() {
+        let dir = crate::test_support::temp_dir("session-plan-running");
+        let mut session = SessionManager::create(Path::new("/work"), &dir, None).unwrap();
+        let mut plan = Plan::new("objective", vec![node("a", &[])]);
+        session.start_plan(&plan).unwrap();
+        plan.start("a");
+        session.record_plan_node(plan.node("a").unwrap()).unwrap();
+
+        let reopened = SessionManager::open(session.path()).unwrap();
+        let replayed = reopened.plan().unwrap();
+        assert_eq!(
+            replayed.nodes[0].status,
+            NodeStatus::Ready,
+            "a half-run step has to be redone"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fork_carries_the_plan() {
+        let dir = crate::test_support::temp_dir("session-plan-fork");
+        let mut session = SessionManager::create(Path::new("/work"), &dir, None).unwrap();
+        let plan = Plan::new("objective", vec![node("a", &[])]);
+        session.start_plan(&plan).unwrap();
+
+        let forked = SessionManager::fork(session.path(), Path::new("/work"), &dir).unwrap();
+        assert_eq!(forked.plan().unwrap().objective, "objective");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replacement_plan_supersedes_the_old_one() {
+        let dir = crate::test_support::temp_dir("session-plan-replace");
+        let mut session = SessionManager::create(Path::new("/work"), &dir, None).unwrap();
+        session
+            .start_plan(&Plan::new("first", vec![node("a", &[])]))
+            .unwrap();
+        let mut second = Plan::new("second", vec![node("x", &[])]);
+        second.revision = 1;
+        session.replace_plan(&second, "the first approach failed").unwrap();
+
+        let replayed = SessionManager::open(session.path()).unwrap().plan().unwrap();
+        assert_eq!(replayed.objective, "second");
+        assert_eq!(replayed.revision, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

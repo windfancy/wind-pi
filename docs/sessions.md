@@ -53,7 +53,7 @@ JSONL：第一行是 header，之后每行一个 entry。
 ### SessionHeader
 
 ```json
-{"type":"session","version":3,"id":"8e5fef44-...","timestamp":"2026-12-02T15:45:09.474Z","cwd":"D:\\github\\wind-pi"}
+{"type":"session","version":4,"id":"8e5fef44-...","timestamp":"2026-12-02T15:45:09.474Z","cwd":"D:\\github\\wind-pi"}
 ```
 
 `fork`/`clone` 产生的会话带 `parentSession`。header 不参与 entry 树。
@@ -84,6 +84,14 @@ TUI 的 `/tree` 打开交互式树：`*` 标记活动分支，输入过滤 id/�
 | `branch_summary` | `summary` | 离开分支时的摘要 |
 | `label` | `label` | 保留给标记 |
 | `session_info` | `name` | 会话名称 |
+| `plan_created` | `plan` | 计划快照（节点列表、依赖、状态） |
+| `plan_node_changed` | `node`, `status`, `attempt`, `blocked`, `result` | 一个节点的状态变化（增量） |
+| `plan_replaced` | `plan`, `reason` | 重规划后的新快照，覆盖之前的 |
+
+计划以 entry 为权威：重放条目就能重建当前计划，所以 `--resume` 恢复的是
+“node 3 在等审批”，而不是根据 transcript 猜。`blocked` 里保存完整载荷
+（工具名、风险、参数、问题文本），否则重启后审批面板无法重建。崩溃留下的
+`running` 节点在加载时回退为 `ready` 重跑。
 
 消息示例：
 
