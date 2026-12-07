@@ -221,6 +221,19 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Changed
 
+- Tool assembly lives in `src/assembly.rs`. The nested `--no-tools` /
+  `--no-builtin-tools` / `--no-components` / `--no-mcp` / `--tools` switches and
+  the provider construction moved out of the dispatcher, so `cli.rs` reads a
+  configuration and calls one builder. `tests/architecture.rs` asserts it stays
+  that way, together with the other layering rules: the storage layer and the
+  tools never import the interface, and the agent loop imports only the tool
+  contract.
+
+- `ToolRegistry` keeps tools in a name-keyed map with registration order and a
+  revision counter. `execute` looks the tool up instead of cloning the visible
+  list, and `specs()` is rebuilt only after a change — with 40+ component tools
+  the old path allocated a full vector per call and per turn.
+
 - A write that loses the compare-and-swap no longer fails. When another
   instance appended to the session first, the store reports `Diverged` with the
   leaf that instance left, and the write continues in a fork of that leaf; the

@@ -4,6 +4,7 @@
 //! tool-calling loop), `tools` (file and shell tools), plus the CLI.
 
 pub mod agent;
+pub mod assembly;
 pub mod auth;
 pub mod ai;
 pub mod cli;

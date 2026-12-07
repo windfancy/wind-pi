@@ -447,23 +447,61 @@ pub trait Tool: Send + Sync {
 
     fn execute<'a>(&'a self, arguments: &'a Value, context: &'a ToolContext) -> ToolFuture<'a>;
 }
-
 /// The tools available to one agent run.
 ///
 /// The tool list is shared behind a lock so a running interface can enable or
 /// disable tools and reconnect MCP servers without rebuilding the registry:
-/// `specs` is read once per turn, and `execute` clones the tool it needs.
+/// `specs` is read once per turn and cached until something changes, and
+/// `execute` looks a tool up by name instead of scanning the list.
 pub struct ToolRegistry {
-    tools: Arc<Mutex<Vec<Arc<dyn Tool>>>>,
-    hidden: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    inner: Arc<Mutex<RegistryInner>>,
+}
+
+/// The registry's mutable state, behind one lock.
+///
+/// `order` keeps registration order: the tool declarations are part of the
+/// request, so a stable order keeps successive requests comparable (and their
+/// prompt caches useful).
+#[derive(Default)]
+struct RegistryInner {
+    tools: HashMap<String, Arc<dyn Tool>>,
+    order: Vec<String>,
+    hidden: std::collections::BTreeSet<String>,
+    /// Bumped by every mutation, so `specs` knows when its cache is stale.
+    revision: u64,
+    specs: Option<(u64, Vec<ToolSpec>)>,
+}
+
+impl RegistryInner {
+    fn insert(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.name().to_string();
+        if self.tools.insert(name.clone(), tool).is_none() {
+            self.order.push(name);
+        }
+        self.bump();
+    }
+
+    fn bump(&mut self) {
+        self.revision += 1;
+        self.specs = None;
+    }
+
+    fn visible_names(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|name| !self.hidden.contains(*name))
+            .cloned()
+            .collect()
+    }
 }
 
 impl ToolRegistry {
     pub fn new(tools: Vec<Box<dyn Tool>>) -> Self {
-        Self {
-            tools: Arc::new(Mutex::new(tools.into_iter().map(Arc::from).collect())),
-            hidden: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
-        }
+        let registry = Self {
+            inner: Arc::new(Mutex::new(RegistryInner::default())),
+        };
+        registry.extend(tools);
+        registry
     }
 
     /// The default coding tool set: read, write, edit, bash, grep, find, ls
@@ -484,21 +522,27 @@ impl ToolRegistry {
         Self::new(tools)
     }
 
-    /// Names of the enabled tools.
+    /// Names of the enabled tools, in registration order.
     pub fn names(&self) -> Vec<String> {
-        self.visible()
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect()
+        self.inner
+            .lock()
+            .expect("tool registry lock")
+            .visible_names()
+    }
+
+    /// Every registered name, including disabled ones.
+    pub fn all_names(&self) -> Vec<String> {
+        self.inner.lock().expect("tool registry lock").order.clone()
     }
 
     /// Whether this tool may run beside others; unknown names are allowed to,
     /// because an unknown name fails later anyway.
     pub fn concurrency_safe(&self, name: &str) -> bool {
-        let tools = self.tools.lock().expect("tool registry lock");
-        tools
-            .iter()
-            .find(|tool| tool.name() == name)
+        self.inner
+            .lock()
+            .expect("tool registry lock")
+            .tools
+            .get(name)
             .map(|tool| tool.concurrency_safe())
             .unwrap_or(true)
     }
@@ -509,16 +553,16 @@ impl ToolRegistry {
     /// injecting advice about itself. The text is deduplicated because every
     /// tool of one component reports the same section.
     pub fn prompt_section(&self) -> Option<String> {
-        let hidden = self.hidden.lock().expect("tool registry lock");
-        let tools = self.tools.lock().expect("tool registry lock");
+        let inner = self.inner.lock().expect("tool registry lock");
         let mut sections: Vec<String> = Vec::new();
-        for tool in tools.iter() {
-            if hidden.contains(tool.name()) {
+        for name in &inner.order {
+            if inner.hidden.contains(name) {
                 continue;
             }
-            if let Some(section) = tool.prompt_section()
-                && !sections.contains(&section)
-            {
+            let Some(section) = inner.tools.get(name).and_then(|tool| tool.prompt_section()) else {
+                continue;
+            };
+            if !sections.contains(&section) {
                 sections.push(section);
             }
         }
@@ -529,90 +573,99 @@ impl ToolRegistry {
         Some(sections.join("\n\n"))
     }
 
-    /// Names of every registered tool, including disabled ones.
-    pub fn all_names(&self) -> Vec<String> {
-        let tools = self.tools.lock().expect("tool registry lock");
-        tools.iter().map(|tool| tool.name().to_string()).collect()
-    }
-
-    fn visible(&self) -> Vec<Arc<dyn Tool>> {
-        let hidden = self.hidden.lock().expect("tool registry lock");
-        let tools = self.tools.lock().expect("tool registry lock");
-        tools
-            .iter()
-            .filter(|tool| !hidden.contains(tool.name()))
-            .cloned()
-            .collect()
-    }
-
     /// Appends a tool. Callers are responsible for name uniqueness.
     pub fn push(&self, tool: Box<dyn Tool>) {
-        self.tools
+        self.inner
             .lock()
             .expect("tool registry lock")
-            .push(Arc::from(tool));
+            .insert(Arc::from(tool));
     }
 
     /// Appends several tools.
     pub fn extend(&self, tools: Vec<Box<dyn Tool>>) {
-        self.tools
-            .lock()
-            .expect("tool registry lock")
-            .extend(tools.into_iter().map(Arc::from));
+        let mut inner = self.inner.lock().expect("tool registry lock");
+        for tool in tools {
+            inner.insert(Arc::from(tool));
+        }
     }
 
-    /// Removes tools by exact name; returns how many were removed.
+    /// Removes one tool by exact name; returns how many were removed.
     pub fn remove(&self, name: &str) -> usize {
-        let mut tools = self.tools.lock().expect("tool registry lock");
-        let before = tools.len();
-        tools.retain(|tool| tool.name() != name);
-        before - tools.len()
+        let mut inner = self.inner.lock().expect("tool registry lock");
+        if inner.tools.remove(name).is_none() {
+            return 0;
+        }
+        inner.order.retain(|known| known != name);
+        inner.hidden.remove(name);
+        inner.bump();
+        1
     }
 
     /// Removes every tool whose name starts with `prefix`.
     pub fn remove_prefix(&self, prefix: &str) -> usize {
-        let mut tools = self.tools.lock().expect("tool registry lock");
-        let before = tools.len();
-        tools.retain(|tool| !tool.name().starts_with(prefix));
-        before - tools.len()
+        let mut inner = self.inner.lock().expect("tool registry lock");
+        let doomed: Vec<String> = inner
+            .order
+            .iter()
+            .filter(|name| name.starts_with(prefix))
+            .cloned()
+            .collect();
+        for name in &doomed {
+            inner.tools.remove(name);
+            inner.hidden.remove(name);
+        }
+        inner.order.retain(|name| !name.starts_with(prefix));
+        inner.bump();
+        doomed.len()
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.tools
+        self.inner
             .lock()
             .expect("tool registry lock")
-            .iter()
-            .any(|tool| tool.name() == name)
+            .tools
+            .contains_key(name)
     }
 
     /// Hides or shows a registered tool. Returns false for an unknown name.
     pub fn set_enabled(&self, name: &str, enabled: bool) -> bool {
-        if !self.contains(name) {
+        let mut inner = self.inner.lock().expect("tool registry lock");
+        if !inner.tools.contains_key(name) {
             return false;
         }
-        let mut hidden = self.hidden.lock().expect("tool registry lock");
         if enabled {
-            hidden.remove(name);
+            inner.hidden.remove(name);
         } else {
-            hidden.insert(name.to_string());
+            inner.hidden.insert(name.to_string());
         }
+        inner.bump();
         true
     }
 
     pub fn is_enabled(&self, name: &str) -> bool {
         !self
-            .hidden
+            .inner
             .lock()
             .expect("tool registry lock")
+            .hidden
             .contains(name)
     }
 
     /// Keeps only tools whose provider name satisfies `keep`.
     pub fn retain(&self, keep: impl Fn(&str) -> bool) {
-        self.tools
-            .lock()
-            .expect("tool registry lock")
-            .retain(|tool| keep(tool.name()));
+        let mut inner = self.inner.lock().expect("tool registry lock");
+        let doomed: Vec<String> = inner
+            .order
+            .iter()
+            .filter(|name| !keep(name))
+            .cloned()
+            .collect();
+        for name in &doomed {
+            inner.tools.remove(name);
+            inner.hidden.remove(name);
+        }
+        inner.order.retain(|name| keep(name));
+        inner.bump();
     }
 
     /// Applies a command-line selection and reports patterns that matched nothing.
@@ -654,18 +707,37 @@ impl ToolRegistry {
         Ok((self, warnings))
     }
 
-    /// Tool declarations sent to the model.
+    /// Tool declarations sent to the model, rebuilt only after a change.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.visible().iter().map(|tool| tool.spec()).collect()
+        let mut inner = self.inner.lock().expect("tool registry lock");
+        if let Some((revision, specs)) = &inner.specs
+            && *revision == inner.revision
+        {
+            return specs.clone();
+        }
+        let specs: Vec<ToolSpec> = inner
+            .order
+            .iter()
+            .filter(|name| !inner.hidden.contains(*name))
+            .filter_map(|name| inner.tools.get(name))
+            .map(|tool| tool.spec())
+            .collect();
+        inner.specs = Some((inner.revision, specs.clone()));
+        specs
     }
 
     /// Runs a tool call. Unknown, disabled, and failing tools become error
     /// results, so the model always receives a tool result for every call.
     pub async fn execute(&self, name: &str, arguments: &Value, context: &ToolContext) -> ToolOutput {
-        let tool = self
-            .visible()
-            .into_iter()
-            .find(|tool| tool.name() == name);
+        // The lock is released before the call: a tool may run for minutes.
+        let tool = {
+            let inner = self.inner.lock().expect("tool registry lock");
+            if inner.hidden.contains(name) {
+                None
+            } else {
+                inner.tools.get(name).cloned()
+            }
+        };
         let Some(tool) = tool else {
             return ToolOutput::error(format!("Unknown tool: {name}"));
         };
@@ -920,6 +992,24 @@ mod tests {
         write_atomically(path.clone(), b"new".to_vec()).await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The declaration cache is invalidated by every change, not just the ones
+    /// that add or remove a tool: hiding one changes what the model sees.
+    #[test]
+    fn specs_are_rebuilt_after_a_change() {
+        let registry = ToolRegistry::coding_agent();
+        let before = registry.specs();
+        assert!(!before.is_empty());
+        let name = registry.names()[0].clone();
+
+        assert!(registry.set_enabled(&name, false));
+        let hidden = registry.specs();
+        assert_eq!(hidden.len(), before.len() - 1);
+        assert!(!hidden.iter().any(|spec| spec.name == name));
+
+        assert!(registry.set_enabled(&name, true));
+        assert_eq!(registry.specs().len(), before.len());
     }
 }
 

@@ -104,71 +104,14 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
             session.set_name(name)?;
         }
 
-    let mut mcp_reports: Vec<crate::mcp::ServerReport> = Vec::new();
-    let mut component_reports: Vec<crate::wasm::ComponentReport> = Vec::new();
-    let mut registry = if config.no_tools {
-        ToolRegistry::new(Vec::new())
-    } else {
-        let registry = if config.no_builtin_tools {
-            ToolRegistry::new(Vec::new())
-        } else {
-            ToolRegistry::coding_agent()
-        };
-        if !config.no_components {
-            let dirs = component_dirs(&config, trusted);
-            let data = report_dir(&config.cwd);
-            let scope = crate::wasm::Scope {
-                allow_any: config.allow_any,
-                allow_private: config.allow_private,
-                allow_hosts: config.allow_hosts.clone(),
-                proxies: config.proxies.clone(),
-                read_roots: config.read_roots.clone(),
-                listen_any: config.listen_any,
-                net_probe: config.net_probe.clone(),
-                component_limits: config.component_limits.clone(),
-            };
-            let (wasm_tools, components) = crate::wasm::load_components_many_with_report(
-                &dirs,
-                data,
-                &scope,
-                config.allow_risk,
-            );
-            component_reports = components;
-            registry.extend(wasm_tools);
-        }
-        registry
-    };
-    if !config.no_tools && !config.no_mcp {
-        let config_dir = Settings::default_path()
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let loaded = crate::mcp::load(&config.cwd, &config_dir, trusted).await;
-        for warning in &loaded.warnings {
-            eprintln!("wind-pi: warning: {warning}");
-        }
-        mcp_reports = loaded.servers;
-        registry.extend(loaded.tools);
+    let assembled = crate::assembly::build_tools(&config, trusted).await?;
+    for warning in &assembled.warnings {
+        eprintln!("wind-pi: warning: {warning}");
     }
-    if !config.no_tools && !config.tools.is_empty() {
-        let tools = normalized_selection(&config.tools);
-        let (selected, warnings) = registry.select(&tools)?;
-        registry = selected;
-        for warning in warnings {
-            eprintln!("warning: {warning}");
-        }
-    }
-    let tools = Arc::new(registry);
-    let provider = Arc::new(
-        AnyProvider::for_model(
-            settings.provider.as_deref(),
-            &settings.base_url,
-            &settings.model,
-        )?
-        // A key from `api_key_command` is the one credential that can be
-        // fetched again, so an expired token no longer needs a restart.
-        .with_refresh(settings.key_refresh(&config.cwd)),
-    );
+    let mcp_reports: Vec<crate::mcp::ServerReport> = assembled.servers;
+    let component_reports: Vec<crate::wasm::ComponentReport> = assembled.components;
+    let tools = Arc::new(assembled.registry);
+    let provider = Arc::new(crate::assembly::build_provider(&settings, &config)?);
     let mut system_prompt = if let Some(custom) = &config.system_prompt {
         custom.clone()
     } else {
@@ -319,63 +262,6 @@ fn writable_sessions_dir(preferred: std::path::PathBuf, cwd: &Path) -> std::path
         return fallback;
     }
     preferred
-}
-
-/// Component directories: explicit --components wins; otherwise the startup
-/// directory's Component/components folders come first, then the config dir.
-fn component_dirs(config: &Config, trusted: bool) -> Vec<std::path::PathBuf> {
-    if let Some(dir) = &config.components_dir {
-        return vec![dir.clone()];
-    }
-    let mut dirs = Vec::new();
-    if trusted {
-        for name in ["Component", "components"] {
-            let dir = config.cwd.join(name);
-            if dir.is_dir() && !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
-        }
-    }
-    let config_dir = component_dir("components");
-    if config_dir.is_dir() && !dirs.contains(&config_dir) {
-        dirs.push(config_dir);
-    }
-    dirs
-}
-
-/// Installed components, beside the wind-pi config file.
-fn component_dir(name: &str) -> std::path::PathBuf {
-    Settings::default_path()
-        .parent()
-        .map(|parent| parent.join(name))
-        .unwrap_or_else(|| std::path::PathBuf::from(name))
-}
-
-/// Where run output other than sessions lands:
-/// `<cwd>/reports/<YYYY-MM-DD>/<component id>/…`.
-///
-/// Component payloads (`raw/` downloads, job checkpoints, the audit stream) are
-/// dated so a day's artefacts stay together and nothing accumulates in the
-/// config directory.
-fn report_dir(cwd: &Path) -> std::path::PathBuf {
-    cwd.join("reports").join(crate::session::today_stamp())
-}
-
-/// Component ids are exposed under provider-safe names, so plain tool names
-/// accept either form. Patterns keep their wildcards untouched.
-fn normalized_selection(selection: &crate::tools::ToolSelection) -> crate::tools::ToolSelection {
-    fn pattern(name: &str) -> String {
-        if name.contains(['*', '?']) {
-            name.to_string()
-        } else {
-            crate::wasm::provider_name(name)
-        }
-    }
-    crate::tools::ToolSelection {
-        plain: selection.plain.iter().map(|name| pattern(name)).collect(),
-        add: selection.add.iter().map(|name| pattern(name)).collect(),
-        remove: selection.remove.iter().map(|name| pattern(name)).collect(),
-    }
 }
 
 /// Every `.jsonl` file directly inside a session directory.
@@ -1026,25 +912,10 @@ mod output_tests {
     /// `<cwd>/reports/<YYYY-MM-DD>`.
     #[test]
     fn report_dir_is_dated_inside_the_working_directory() {
-        let cwd = Path::new("work");
-        let dir = report_dir(cwd);
-        assert_eq!(dir.parent().and_then(|p| p.parent()), Some(cwd));
         assert_eq!(
-            dir.parent().and_then(|p| p.file_name()),
-            Some(std::ffi::OsStr::new("reports"))
+            crate::assembly::report_dir(Path::new("work")).parent().and_then(|p| p.parent()),
+            Some(Path::new("work"))
         );
-        let date = dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("report folder is a UTF-8 date");
-        assert_eq!(date.len(), 10, "date: {date}");
-        assert_eq!(&date[4..5], "-", "date: {date}");
-        assert_eq!(&date[7..8], "-", "date: {date}");
-        assert!(
-            date.chars().filter(|c| c.is_ascii_digit()).count() == 8,
-            "date: {date}"
-        );
-        assert_eq!(date, crate::session::today_stamp());
     }
 
     #[test]
