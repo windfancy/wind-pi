@@ -2,13 +2,14 @@
 
 用 Rust 写的极简编码智能体。在终端里对话，模型自己读文件、改代码、跑命令；会话可恢复、可分叉、可导出。
 
-**0.1.0** · MIT · Rust 1.92+ · Windows / Linux / macOS
+**0.2.0** · MIT · Rust 1.92+ · Windows / Linux / macOS
 
 - **一个循环**：流式输出 + 工具调用，助手消息里的 tool call 与 tool result 严格一一对应。
 - **八个内置工具**（Windows 上另有 `powershell`）：`read` `write` `edit` `grep` `find` `ls` `bash` `ask_question`，同批调用并发执行，同一文件的写入串行化。
 - **国内模型开箱可用**：内置 DeepSeek / 阿里云百炼(通义千问) / 智谱 GLM / 月之暗面 Kimi / 火山方舟(豆包) / 腾讯混元 / 百度千帆(文心) / 讯飞星火 / 硅基流动 / MiniMax / 阶跃星辰 共 11 家预设，统一走 OpenAI 兼容接口；协议层仍保留 Anthropic Messages、Google Generative AI、Amazon Bedrock Converse 以便复用。
+- **会话可插、多开不串**：默认 SQLite（`--store jsonl` 回到一文件一会话）；多个实例同时写靠版本号比较，撞车自动分叉并提示，`/instances` 看得到谁在写。
 - **三种输出模式**：交互 TUI、一次性文本、`json` / `rpc` 供程序调用。
-- **可扩展**：WASM 组件工具（带 Scope 与风险审批）、MCP 服务器、skills / 提示模板 / 主题 / 键位，全部是普通文件。
+- **可扩展**：WASM 组件工具（带 Scope 与风险审批、编译缓存、运行期热重载）、MCP 服务器、skills / 提示模板 / 主题 / 键位，全部是普通文件。
 
 完整文档见 [docs/index.md](docs/index.md)。
 
@@ -55,17 +56,19 @@ wind-pi
 
 ### 内置工具
 
-| 工具 | 能力 |
-| --- | --- |
-| `read` | 按 `offset` / `limit` 读取，超过 2000 行或 50 KB 截断并提示如何续读；拒绝 >10 MB 的文件；图片（png/jpg/gif/webp/bmp，≤5 MB）以 base64 附件返回给模型 |
-| `write` | 自动创建父目录，临时文件 + rename 原子替换，保留原文件权限 |
-| `edit` | 精确匹配替换，做唯一性与重叠检查，空白容错回退，保留每行自己的换行风格与 BOM |
-| `grep` | 正则或字面量搜索，输出 `path:line: text`，支持 glob 过滤与忽略大小写 |
-| `find` | glob 查找文件（`**/`、`*`、`?`），跳过 `.git` / `node_modules` / `target` 等目录 |
-| `ls` | 目录列表，目录带 `/` 后缀，按名称排序 |
-| `bash` | 流式捕获输出（内存有上限），可选超时；非零退出码作为错误结果；超时或取消会杀掉整个进程树 |
-| `powershell` | 仅 Windows，语义同 `bash` |
-| `ask_question` | 模型向用户提一个问题（最多 9 个选项）；TUI 弹面板，非交互模式立即返回错误，不阻塞 |
+| 工具 | 风险档 | 能力 |
+| --- | --- | --- |
+| `read` | low | 按 `offset` / `limit` 读取，超过 2000 行或 50 KB 截断并提示如何续读；拒绝 >10 MB 的文件；图片（png/jpg/gif/webp/bmp，≤5 MB）以 base64 附件返回给模型 |
+| `write` | medium | 自动创建父目录，临时文件 + rename 原子替换，保留原文件权限 |
+| `edit` | medium | 精确匹配替换，做唯一性与重叠检查，空白容错回退，保留每行自己的换行风格与 BOM |
+| `grep` | low | 正则或字面量搜索，输出 `path:line: text`，支持 glob 过滤与忽略大小写 |
+| `find` | low | glob 查找文件（`**/`、`*`、`?`），跳过 `.git` / `node_modules` / `target` 等目录 |
+| `ls` | low | 目录列表，目录带 `/` 后缀，按名称排序 |
+| `bash` | medium | 流式捕获输出（内存有上限），可选超时；非零退出码作为错误结果；超时或取消会杀掉整个进程树 |
+| `powershell` | medium | 仅 Windows，语义同 `bash` |
+| `ask_question` | none | 模型向用户提一个问题（最多 9 个选项）；TUI 弹面板，非交互模式立即返回错误，不阻塞 |
+
+风险档由 `--allow-risk`（默认 `medium`）守门，内置、WASM 组件与 MCP 工具走同一个判定点，所以默认配置下行为与之前一致，`--allow-risk low` 才会拦住写操作与命令执行。
 
 工具集可用 `-t/--tools`（`+name` 添加、`-name` 移除、`*` / `?` 通配）、`-xt/--exclude-tools`、`-nt/--no-tools`、`-nbt/--no-builtin-tools` 调整。
 
@@ -142,7 +145,8 @@ wind-pi --session <id>  # 指定会话
 | --- | --- |
 | 会话 | `/new` `/clone` `/resume` `/session` `/name [name]` `/fork [id]` `/tree` `/tree-summary <id>` `/compact` `/export [path]` `/import <path>` `/share` |
 | 模型与界面 | `/model [id]` `/models [text]` `/thinking [level]` `/theme [name]` `/scoped-models [patterns]` `/config`（`/settings`） `/hotkeys` `/copy` `/clear` |
-| 工具与扩展 | `/tools [on\|off\|names]` `/components` `/mcp` `/mcp reload` `/skills` `/trust [on\|off]` `/reload` |
+| 工具与扩展 | `/tools [on|off|names]` `/components` `/mcp` `/mcp reload` `/skills` `/trust [on|off]` `/reload` |
+| 计划与实例 | `/plan` `/instances` |
 | 其他 | `/help` `/cd <dir>` `/exit`（`/quit`） |
 
 `/export <path.html>` 导出带样式的 HTML，`.jsonl` 导出原始会话；`/share` 把当前会话传成私有 GitHub gist（需要 `GITHUB_TOKEN` 或 `GH_TOKEN` 带 gist 权限）。
@@ -168,7 +172,8 @@ wind-pi --session <id>  # 指定会话
   models.json          模型目录覆盖
   trust.json           项目信任记录
 <工作目录>/           输出物落点（-C/--cwd 或 workdir 决定）
-  sessions/            会话 JSONL
+  sessions.db          会话库（默认）；--store jsonl 时为 sessions/
+  wasmtime-cache/     组件编译缓存
   reports/<日期>/      组件产物，日期目录下按组件 id 分文件夹
 <项目>/.wind-pi/        项目级覆盖（需要信任）
   settings.json
@@ -190,7 +195,8 @@ wind-pi --session <id>  # 指定会话
 | 模型 | `model` `provider` `base_url` `api_key` `api_key_command` `max_tokens` `temperature` `thinking` `context_tokens` `max_turns` `scoped_models` `compaction` | 与对应命令行参数同名同义 |
 | 工具 | `tools` `exclude_tools` `no_tools` `no_builtin_tools` `components` `no_components` `no_mcp` `skills` `prompt_templates` `no_skills` `no_prompt_templates` `no_themes` `system_prompt` `append_system_prompt` `no_context_files` `shell` | `tools`/`exclude_tools` 被 `-t`/`-xt` 替换，其余列表追加 |
 | 权限 | `allow_hosts` `allow_private` `allow_any` `allow_risk` `allow_dirs` `listen_any` `net_probe` `proxies` `proxy_file` `component_limits` `approve` | `--allow-host` / `--allow-dir` / `--proxy` 追加到配置列表 |
-| 会话 | `workdir` `session_dir` `no_session` `mode` | `workdir` 是 `-C/--cwd` 的默认值 |
+| 会话 | `workdir` `session_dir` `store` `no_session` `mode` | `workdir` 是 `-C/--cwd` 的默认值；`store` 选 `sqlite`（默认）或 `jsonl` |
+| 策略 | `reflector` `planner` | 轮末反思（`rule`/`none`）与规划（`static`/`recursive`） |
 | 界面 | `theme` `font_size` `color` `verbose` | `color: false` 等同 `--no-color` |
 
 完整字段、类型与默认值见 [docs/configuration.md](docs/configuration.md#settingsjson)，或运行 `wind-pi config keys`。
@@ -259,11 +265,14 @@ wind-pi config set api-key-command 'gh auth token'
 
 ## 会话
 
-会话是 JSONL 文件，首行是 `session` 头，之后每条 entry 带 `id` / `parentId` 组成树，消息、工具结果逐条追加。默认路径（文件名为本机时间 + 会话 id）：
+会话默认存进一个 SQLite 库（`<工作目录>/sessions.db`），`--store jsonl` 则是一个会话一个文件（首行 `session` 头，之后每条 entry 带 `id` / `parentId` 组成树）：
 
 ```
-<工作目录>/sessions/2026-01-01_09-30-15_a1b2c3d4.jsonl
+<工作目录>/sessions.db                      # 默认
+<工作目录>/sessions/2026-01-01_09-30-15_a1b2c3d4.jsonl   # --store jsonl
 ```
+
+`wind-pi sessions import` 把旧的 JSONL 目录搬进库（幂等，已有 id 跳过）；库为空而目录里还有 JSONL 时，首次启动会提醒。多个实例同时写同一个会话不会互相覆盖：后写的一方拿到 `Diverged`，自动分叉到对方的分支并提示新会话 id。`/instances` 列出最近 5 分钟内写过库的进程。
 
 ```bash
 wind-pi --continue          # 当前目录最近的会话
@@ -272,6 +281,7 @@ wind-pi --session <id|path> # 指定会话
 wind-pi --fork <id|path>    # 复制成新会话
 wind-pi --name <name>       # 命名
 wind-pi --session-dir <dir> # 换存储目录
+wind-pi --store sqlite|jsonl # 选后端（默认 sqlite）
 wind-pi --no-session        # 不写盘
 ```
 
@@ -291,6 +301,8 @@ wind-pi --no-session        # 不写盘
 - 工具名映射成 provider 安全名（`hash.identify` → `hash_identify`），列在 `/components` 与 `/tools` 里。
 - 网络 Scope 默认只允许回环；`--allow-host <host>`（可重复）、`--allow-private`、`--allow-any` 放宽。
 - 风险档 `none` / `low` / `medium` / `high` / `critical`，默认上限 `medium`；高于上限的调用在 TUI 里弹确认面板（`y`/`Enter` 允许，`n`/`Esc` 拒绝）。
+- 编译产物按组件内容的 SHA-256 缓存在 `<配置目录>/wasmtime-cache/`：7 个组件首次约 6 秒（含写缓存），之后约 0.3 秒；升级组件自然失效。
+- `--watch-components` 在 TUI 里监听组件目录，增删改后自动重扫（默认关闭）。
 
 ### MCP
 
@@ -309,6 +321,8 @@ wind-pi --no-session        # 不写盘
 ```
 
 启动时对每个服务器先 `initialize` 再 `tools/list`，工具注册为 `mcp__<server>__<tool>`。单个服务器失败或超时（15 秒启动、30 秒请求）只打 warning，不影响启动。`/mcp` 看状态与工具数，`/mcp reload` 重连，`--no-mcp` 全部关闭。
+
+MCP 服务器是任意本地代码，可以给它的工具声明风险档：`"risk": "high"`；默认 `medium`，与内置工具同档。
 
 ### 项目信任
 
@@ -339,12 +353,13 @@ src/
   cli.rs         参数解析、配置与会话装载、模式分派
   config.rs      命令行与环境变量
   settings.rs    全局 + 项目设置
-  session.rs     JSONL 会话树、恢复、fork、导入导出
+  session/       会话树、恢复、fork、导入导出；存储经 SessionStore 端口（JSONL / SQLite）
+  assembly.rs    唯一的装配点：内置工具、组件、MCP、provider
   prompt.rs      system prompt 与项目上下文
   compaction.rs  上下文压缩
   ai/            消息类型、流事件、各 provider 实现
-  agent/         转写状态、AgentEvent、工具调用循环、排队
-  tools/         内置工具与输出截断
+  agent/         转写状态、AgentEvent、工具调用循环、排队、反思、计划与规划
+  tools/         内置工具、输出截断、注册表、风险门
   wasm/          组件运行时、bindings、Scope、风险
   mcp.rs         MCP 客户端
   resources.rs   skills / 模板 / 主题扫描
@@ -357,11 +372,14 @@ src/
 - **同批并发、同文件串行**：一批 tool call 并发跑，写同一文件时用文件锁排队，避免互相覆盖。
 - **截断有据**：读文件和命令输出都走同一套 `truncate`，明确告诉模型是行数还是字节截断、怎么续读。
 - **配置分层**：内置默认 → 全局 → 项目 → 环境变量 → 命令行，越靠后越优先，项目层需要信任才生效。
+- **存储与界面解耦**：会话读写走 `SessionStore`，换后端（SQLite / JSONL）不动会话树语义、导出格式与 TUI。
+- **门禁只有一个判定点**：内置、WASM 组件、MCP 工具全部在 `ToolRegistry::execute` 过 `Gate`，来源不影响规则。
+- **分层有测试**：`tests/architecture.rs` 断言存储与工具层不引用界面层、agent 只依赖工具契约、装配只发生在 `assembly.rs`。
 
 ## 开发
 
 ```bash
-cargo test                          # 371 个单元测试 + 43 个集成测试
+cargo test                          # 468 个单元测试 + 集成测试（26 个套件）
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 scripts/dist.sh                     # 打包 dist/ 并写 SHA256SUMS.txt
@@ -385,6 +403,7 @@ scripts/dist.sh                     # 打包 dist/ 并写 SHA256SUMS.txt
 | [memory.md](docs/memory.md) | 跨会话记忆：开关、文件、写入时机、命令 |
 | [extensions.md](docs/extensions.md) | WASM 组件：契约、Scope、风险、审计 |
 | [development.md](docs/development.md) | 构建、测试、CI、代码地图、调试 |
+| [redesign.md](docs/redesign.md) | 架构重构记录：设计取舍、决策理由、遗留 |
 | [roadmap.md](docs/roadmap.md) | 已知限制与后续计划 |
 
 ## 说明
