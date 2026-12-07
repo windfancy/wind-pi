@@ -129,6 +129,8 @@ pub struct Settings {
     pub session_dir: Option<String>,
     /// Session backend (`--store`): `jsonl` or `sqlite`.
     pub store: Option<String>,
+    /// Retry policy after a broken turn (`--reflector`): `rule` or `none`.
+    pub reflector: Option<String>,
     pub no_session: Option<bool>,
     /// `text` / `json` / `rpc` (`--mode`).
     pub mode: Option<String>,
@@ -200,6 +202,7 @@ impl Default for Settings {
             approve: None,
             session_dir: None,
             store: None,
+            reflector: None,
             no_session: None,
             mode: None,
             verbose: None,

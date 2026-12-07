@@ -377,6 +377,7 @@ async fn run_once(
         questions: None,
         queue: crate::agent::MessageQueue::new(),
         compaction: settings.compaction.clone(),
+        reflector: config.reflector,
     };
     let mut context = AgentContext::new();
     context.messages = messages;
@@ -530,6 +531,7 @@ async fn run_json(
         questions: None,
         queue: crate::agent::MessageQueue::new(),
         compaction: settings.compaction.clone(),
+        reflector: config.reflector,
     };
     if settings.compaction.enabled
         && let Err(error) = crate::compaction::maybe_compact(
@@ -688,6 +690,7 @@ async fn run_rpc(
                     questions: None,
                     queue: queue.clone(),
                     compaction: settings.compaction.clone(),
+        reflector: config.reflector,
                 };
                 let provider = provider.clone();
                 let tools = tools.clone();

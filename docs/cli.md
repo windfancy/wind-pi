@@ -60,6 +60,7 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `--no-session` | 不持久化 |
 | `--session-dir <dir>` | 会话目录（默认 `<cwd>/sessions`） |
 | `--store <backend>` | 会话后端：`sqlite`（默认，`<session_dir>/sessions.db`，WAL，多实例可同时写）或 `jsonl` |
+| `--reflector <mode>` | 一轮失败或提前结束后的重试策略：`rule`（默认）或 `none` |
 | `--fork <id\|path>` | 从已有会话复制出新会话 |
 | `--name <name>` | 设置会话名 |
 

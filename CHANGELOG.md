@@ -221,6 +221,14 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ### Changed
 
+- The loop reflects on a turn before giving up (`--reflector rule`, now the
+  default; `--reflector none` restores the old behaviour). Three cases the
+  model cannot notice by itself: a reply cut off by the output limit with no
+  tool call is retried once with a "shorter" note, a stream that broke after
+  some text arrived is asked to continue, and the same tool call made twice
+  with the same arguments gets one "no progress" note. Each correction happens
+  at most once per run, and none of them adds a request when the turn was fine.
+
 - The risk gate covers every tool source. The decision used to live inside
   `WasmTool`, so `bash`, `write`, `edit` and MCP tools never consulted
   `--allow-risk` at all. `ToolRegistry::execute` now asks one `Gate` for every

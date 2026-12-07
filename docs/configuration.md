@@ -180,6 +180,7 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 | `workdir` | path | null（启动目录） | `-C/--cwd` 的默认值 |
 | `session_dir` | path | null（`<cwd>/sessions`） | `--session-dir` |
 | `store` | `jsonl`/`sqlite` | `sqlite` | `--store` |
+| `reflector` | `rule`/`none` | `rule` | `--reflector` |
 | `no_session` | bool | false | `--no-session` |
 | `mode` | `text`/`json`/`rpc` | `text` | `--mode` |
 

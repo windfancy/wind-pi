@@ -32,6 +32,7 @@ Sessions:
   --no-session            Do not persist this run
   --session-dir <dir>     Session storage directory
   --store <backend>       Session store: sqlite (default) or jsonl
+  --reflector <mode>      Retry after a broken turn: rule (default) or none
   --fork <id|path>        Copy a session into a new one
   --name <name>           Name the session
 
@@ -218,6 +219,8 @@ pub struct Config {
     pub session_dir: Option<PathBuf>,
     /// Which backend persists sessions (`--store`).
     pub store: StoreChoice,
+    /// What the loop does after a turn that failed or stopped early.
+    pub reflector: crate::agent::reflect::Reflector,
     pub session_name: Option<String>,
     pub fork: Option<String>,
     pub print: bool,
@@ -337,6 +340,11 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         .map(StoreChoice::parse)
         .transpose()?
         .unwrap_or(StoreChoice::Sqlite);
+    let mut reflector = settings
+        .reflector
+        .as_deref()
+        .and_then(crate::agent::reflect::Reflector::parse)
+        .unwrap_or(crate::agent::reflect::Reflector::Rule);
     let mut session_name = None;
     let mut fork = None;
     let mut print = false;
@@ -480,6 +488,11 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             }
             "--session-dir" => session_dir = Some(PathBuf::from(next_value(&mut args, &arg)?)),
             "--store" => store = StoreChoice::parse(&next_value(&mut args, &arg)?)?,
+            "--reflector" => {
+                let value = next_value(&mut args, &arg)?;
+                reflector = crate::agent::reflect::Reflector::parse(&value)
+                    .ok_or_else(|| anyhow::anyhow!("unknown reflector: {value}. Use rule or none."))?;
+            }
             "--name" => session_name = Some(next_value(&mut args, &arg)?),
             "--fork" => fork = Some(next_value(&mut args, &arg)?),
             "-p" | "--print" => print = true,
@@ -585,6 +598,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         session,
         session_dir,
         store,
+        reflector,
         session_name,
         fork,
         print,

@@ -102,6 +102,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         context: Arc::new(Mutex::new(AgentContext { messages })),
         session: session.clone(),
         store: store.clone(),
+        reflector: config.reflector,
         ui_tx,
     };
     let initial_font = settings.font_size;
@@ -1577,6 +1578,7 @@ struct Session {
     context: Arc<Mutex<AgentContext>>,
     session: Option<Arc<StdMutex<SessionManager>>>,
     store: Arc<dyn crate::session::SessionStore>,
+    reflector: crate::agent::reflect::Reflector,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
@@ -1614,6 +1616,7 @@ impl Session {
             questions: Some(questions),
             queue: app.queue.clone(),
             compaction: app.settings.compaction.clone(),
+            reflector: self.reflector,
         };
         app.cancel = Some(agent_config.cancel.clone());
         let model = app.settings.to_model();

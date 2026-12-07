@@ -3,6 +3,7 @@
 pub mod events;
 pub mod listener;
 pub mod queue;
+pub mod reflect;
 pub mod run;
 pub mod summary;
 
@@ -56,4 +57,6 @@ pub struct AgentConfig {
     pub queue: MessageQueue,
     /// Compaction policy used when a request overflows the model window.
     pub compaction: crate::compaction::CompactionSettings,
+    /// What to do after a turn that failed or stopped without a tool call.
+    pub reflector: crate::agent::reflect::Reflector,
 }

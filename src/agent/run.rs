@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::events::AgentEvent;
+use crate::agent::reflect::{Reflect, Tried, TurnFacts};
 use crate::compaction::estimate_tokens;
 use crate::agent::{AgentConfig, AgentContext, AgentListener};
 use crate::ai::ChatRequest;
@@ -52,6 +53,11 @@ async fn run_loop<P: Provider>(
     let tool_specs = tools.specs();
 
     let mut turn = 0usize;
+    // One correction of each kind per run: a repeated correction that already
+    // failed only spends tokens.
+    let mut reflections = Tried::default();
+    // `name|arguments` to how often this run has made that exact call.
+    let mut repeated: HashMap<String, usize> = HashMap::new();
     loop {
         if config.max_turns > 0 && turn >= config.max_turns {
             bail!("reached the maximum number of turns ({})", config.max_turns);
@@ -118,6 +124,18 @@ async fn run_loop<P: Provider>(
                 message: &message,
                 tool_results: &[],
             });
+            // A stream that broke after some text arrived can be continued
+            // instead of losing that text and the turn with it.
+            let facts = TurnFacts {
+                stop_reason: message.stop_reason,
+                has_content: !message.content.is_empty(),
+                tool_calls: 0,
+            };
+            if let Reflect::Retry(adjust) = config.reflector.after_turn(&facts, &mut reflections) {
+                push_note(adjust.note(), context, listener);
+                turn += 1;
+                continue;
+            }
             bail!("{reason}");
         }
         if tool_calls.is_empty() {
@@ -125,6 +143,18 @@ async fn run_loop<P: Provider>(
                 message: &message,
                 tool_results: &[],
             });
+            // An output limit that cut a reply made no tool call, so nothing is
+            // fed back: the model has to be asked to try again shorter.
+            let facts = TurnFacts {
+                stop_reason: message.stop_reason,
+                has_content: !message.content.is_empty(),
+                tool_calls: 0,
+            };
+            if let Reflect::Retry(adjust) = config.reflector.after_turn(&facts, &mut reflections) {
+                push_note(adjust.note(), context, listener);
+                turn += 1;
+                continue;
+            }
             let follow_up = config.queue.take_follow_up();
             if follow_up.is_empty() {
                 return Ok(());
@@ -143,7 +173,12 @@ async fn run_loop<P: Provider>(
         let outputs = if message.stop_reason == StopReason::Length {
             tool_calls
                 .iter()
-                .map(|_| ToolOutput::error("the model's output limit cut off this tool call"))
+                .map(|_| {
+                    ToolOutput::error(
+                        "the model's output limit cut off this tool call; send fewer or shorter \
+                         arguments per call",
+                    )
+                })
                 .collect()
         } else {
             match execute_tools(tools, &tool_context, &tool_calls, &config.cancel).await {
@@ -196,6 +231,17 @@ async fn run_loop<P: Provider>(
             message: &message,
             tool_results: &turn_results,
         });
+        // The model cannot see how often it has already made a call, so the
+        // count lives here; the note is injected at most once per run.
+        for call in &tool_calls {
+            *repeated
+                .entry(format!("{}|{}", call.name, call.arguments))
+                .or_default() += 1;
+        }
+        let most = repeated.values().copied().max().unwrap_or(0);
+        if let Some(note) = config.reflector.repeated_call_note(most, &mut reflections) {
+            push_note(note, context, listener);
+        }
         turn += 1;
     }
 }
@@ -302,6 +348,19 @@ fn is_context_overflow(message: &str) -> bool {
     ]
     .iter()
     .any(|marker| message.contains(marker))
+}
+
+/// Appends a harness correction as a user turn.
+///
+/// Providers disagree about a second system message, and this is a correction
+/// from the harness rather than a new goal, so it goes in as a user turn.
+fn push_note(note: &str, context: &mut AgentContext, listener: &mut dyn AgentListener) {
+    let message = Message::User {
+        content: note.to_string(),
+        images: Vec::new(),
+        timestamp: now_millis(),
+    };
+    inject(&[message], context, listener);
 }
 
 /// Appends queued user messages to the transcript and reports them to the
@@ -588,6 +647,7 @@ mod tests {
             questions: None,
             queue: crate::agent::MessageQueue::new(),
             compaction: crate::compaction::CompactionSettings::default(),
+            reflector: crate::agent::reflect::Reflector::None,
         }
     }
 
@@ -979,6 +1039,87 @@ mod tests {
             panic!("expected an assistant message");
         };
         assert_eq!(message.text(), "truncated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reply cut off by the output limit made no tool call, so nothing is fed
+    /// back: the reflector asks for a shorter answer instead of ending the run
+    /// with half a reply.
+    #[tokio::test]
+    async fn a_truncated_reply_is_retried_shorter() {
+        let dir = unique_dir("reflect-shorter");
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                AssistantEvent::TextDelta {
+                    delta: "half an answer".to_string(),
+                },
+                AssistantEvent::Done {
+                    stop_reason: StopReason::Length,
+                    usage: Usage::default(),
+                },
+            ],
+            done_text("the whole answer"),
+        ]);
+        let tools = ToolRegistry::new(vec![]);
+        let mut context = AgentContext::new();
+        let mut listener = Recorder::default();
+        let mut config = config(&dir, 8);
+        config.reflector = crate::agent::reflect::Reflector::Rule;
+
+        run_agent_loop(
+            &provider,
+            &test_model(),
+            &tools,
+            &config,
+            &mut context,
+            &mut listener,
+        )
+        .await
+        .unwrap();
+
+        let notes: Vec<&str> = context
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("cut off"), "{}", notes[0]);
+        assert!(listener.text.contains("the whole answer"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the reflector off, a truncated reply ends the run as before.
+    #[tokio::test]
+    async fn without_a_reflector_a_truncated_reply_just_ends() {
+        let dir = unique_dir("reflect-off");
+        let provider = ScriptedProvider::new(vec![vec![
+            AssistantEvent::TextDelta {
+                delta: "half an answer".to_string(),
+            },
+            AssistantEvent::Done {
+                stop_reason: StopReason::Length,
+                usage: Usage::default(),
+            },
+        ]]);
+        let tools = ToolRegistry::new(vec![]);
+        let mut context = AgentContext::new();
+        let mut listener = Recorder::default();
+
+        run_agent_loop(
+            &provider,
+            &test_model(),
+            &tools,
+            &config(&dir, 8),
+            &mut context,
+            &mut listener,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(context.messages.len(), 1, "no note was injected");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
