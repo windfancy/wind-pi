@@ -239,7 +239,7 @@
 | ENG-25 | `crates/ui` 起步与配置目录解析下沉 base | 新增 | 完成 | `crates/ui/src/{channel,renderers}.rs`；`crates/base/src/paths.rs`（settings 与组件缓存共用） |
 | ENG-26 | 配置层、provider 协议、agent 环、TUI 与组件装载各归其层 | 新增 | 完成 | base：settings/config/providers/models/credentials/profiles/trust/ai；feat：agent；ui：tui/keybindings；host：assembly |
 | ENG-27 | 12 面插件装载器（注册校验、版本、探针、drain） | 新增 | 完成 | `crates/host/src/plugin.rs` + `Registry::fail_face`：未知面与新版本拒绝、按面探针失败回落、卸载后不再解析 |
-| WASM-13 | 插件仓库同步与全量重建（windtoolkit-wit） | 新增 | 完成 | 同步 `wit/wt` 命名；15 个插件按当前契约重建到 `dist/components`；wind-pi `testdata` 更新 7 个组件并通过 wasm 冒烟 |
+| WASM-13 | 插件仓库同步与全量重建（windtoolkit-wit） | 新增 | 完成 | 同步 `wit/wt` 命名；15 个插件按当前契约重建到 `dist/components`；wind-pi `testdata` 更新 7 个组件并通过 wasm 冒烟；描述与 risk 字段对齐（cve/banner/outdated/robots/headers/tmpl.kb），风险门测试改用 medium 工具 |
 | ENG-16 | provider 拉取式适配器（async 推送 → 同步批量拉取） | 新增 | 完成 | `ai/pull.rs`：异步借用式适配器，事件保真（工具调用增量、stop/usage），环已接线（AIP-12） |
 | UI-11 | CLI 三通道走 `ChannelPort`（text/json/rpc） | 新增 | 完成 | `channel.rs::LineChannel`：text 的 delta 不换行、json/rpc 逐行；输出与原来逐字节一致 |
 | UI-12 | TUI 通道的事件编解码（`RenderEvent` + `TuiChannel`） | 新增 | 完成 | `tui/channel.rs`：12 类渲染事件 JSON 往返，审批/提问按 Gate 通道直连；待接入 ChannelListener（UI-09） |

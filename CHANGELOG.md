@@ -79,6 +79,11 @@ All notable changes to wind-pi are recorded here. The format follows
   lease and the config-directory resolution; the root re-exports `tools`,
   `input`, `lock` and `paths`, and the layer guards scan the base crate.
 
+- Plugins rebuilt against the current contract: risk descriptions now match their
+  `risk` field (`cve.scan`, `scan.web-banner`/`outdated`/`robots`/`headers`,
+  `tmpl.kb`), and the risk-gate tests use `scan.web-methods` (medium) so they
+  still exercise the approval path.
+
 - The 12-face loader is in place (`host/src/plugin.rs`): face validation, a
   numeric contract check against `API_VERSION`, one probe per face with a
   per-face fallback (`Registry::fail_face`) and drain before replacement.

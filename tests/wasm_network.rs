@@ -95,7 +95,7 @@ async fn loads_network_components_and_calls_web_get() {
 
     let output = registry
         .execute(
-            "scan_web_headers",
+            "scan_web_methods",
             &json!({ "target": format!("http://127.0.0.1:{port}/") }),
             &context,
         )
@@ -175,7 +175,7 @@ async fn risk_gate_blocks_medium_tools_by_default() {
     let context = ToolContext::new(".");
     let output = registry
         .execute(
-            "scan_web_headers",
+            "scan_web_methods",
             &json!({ "target": "http://127.0.0.1:1/" }),
             &context,
         )
@@ -236,14 +236,14 @@ async fn approval_handle_can_allow_a_medium_tool() {
     let handle = ApprovalHandle::new(tx);
     let prompt = tokio::spawn(async move {
         let request = rx.recv().await.expect("approval request");
-        assert_eq!(request.tool, "scan_web_headers");
+        assert_eq!(request.tool, "scan_web_methods");
         assert_eq!(request.risk, "medium");
         let _ = request.responder.send(ApprovalDecision::AllowOnce);
     });
     let context = ToolContext::new(".").with_approval(Some(handle));
     let output = registry
         .execute(
-            "scan_web_headers",
+            "scan_web_methods",
             &json!({ "target": format!("http://127.0.0.1:{port}/") }),
             &context,
         )
@@ -264,7 +264,7 @@ async fn approval_handle_can_deny_a_medium_tool() {
     let context = ToolContext::new(".").with_approval(Some(handle));
     let output = registry
         .execute(
-            "scan_web_headers",
+            "scan_web_methods",
             &json!({ "target": "http://127.0.0.1:1/" }),
             &context,
         )
@@ -301,7 +301,7 @@ async fn without_a_panel_or_a_grant_the_call_is_refused() {
     let registry = registry(RiskLevel::Low, Scope::default());
     let output = registry
         .execute(
-            "scan_web_headers",
+            "scan_web_methods",
             &json!({ "target": "http://127.0.0.1:1/" }),
             &ToolContext::new("."),
         )
