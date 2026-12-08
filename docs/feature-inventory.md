@@ -194,7 +194,7 @@
 | UI-06 | 审批/提问/树/选择器/设置面板 | 现有 | 完成 | `tui/app.rs` |
 | UI-07 | 动作字符串化（`Action` enum → 动作 id 表） | 新增 | 完成 | `keybindings.rs`：id 字符串表 + `cmd.<name>` 命令绑定 |
 | UI-08 | 渲染器插件面（工具卡片/JSON 树/预览） | 新增 | 完成 | `renderers.rs`：`RendererPort` 注册表 + 内置 markdown/plain；span 用语义色，TUI 只做主题映射 |
-| UI-09 | 通道插件面（tui/text/json/rpc 作为内置组件） | 新增 | 未完成 | 方案 S2 |
+| UI-09 | 通道插件面（tui/text/json/rpc 作为内置组件） | 新增 | 完成 | CLI 三通道（UI-11）+ TUI 编解码（UI-12）；`ChannelListener` 的文本/工具/用量事件经 `TuiChannel`，审批/提问走 Gate/ask 通道 |
 | UI-10 | `web` 内置通道 | 新增 | 不做 | 违反「单二进制无运行时依赖」 |
 
 ## 10. 配置与凭据
@@ -230,7 +230,9 @@
 | ENG-13 | `crates/kern` 骨架（12 面端口迁移 + Slot/Registry/Bus + 假实现测试） | 新增 | 完成 | S1 第一步；根包 `pub use wind_pi_kern::ports`，架构守卫禁止 kern 引 IO 与业务模块 |
 | ENG-14 | `crates/kern` 的 Gate/Assembly + 假实现（S1 收尾） | 新增 | 完成 | `crates/kern/src/{gate,assembly}.rs`：策略/审批通道/装载器由上层实现，内置 `Ceiling` |
 | ENG-15 | `crates/kern` 的 turn 环（拉流 + 工具 + Gate，假实现） | 新增 | 完成 | `crates/kern/src/turn.rs`；S1 出口达成：无 IO 依赖、假实现跑通空环、旧代码未动 |
-| ENG-16 | provider 拉取式适配器（async 推送 → 同步批量拉取） | 新增 | 完成 | `ai/pull.rs`：事件保真编码（工具调用增量、stop/usage）、有界背压、错误转 Done |
+| ENG-16 | provider 拉取式适配器（async 推送 → 同步批量拉取） | 新增 | 完成 | `ai/pull.rs`：异步借用式适配器，事件保真（工具调用增量、stop/usage），环已接线（AIP-12） |
+| UI-11 | CLI 三通道走 `ChannelPort`（text/json/rpc） | 新增 | 完成 | `channel.rs::LineChannel`：text 的 delta 不换行、json/rpc 逐行；输出与原来逐字节一致 |
+| UI-12 | TUI 通道的事件编解码（`RenderEvent` + `TuiChannel`） | 新增 | 完成 | `tui/channel.rs`：12 类渲染事件 JSON 往返，审批/提问按 Gate 通道直连；待接入 ChannelListener（UI-09） |
 
 ---
 
@@ -239,18 +241,18 @@
 | 状态 | 数量 |
 | --- | --- |
 | 现有（行为未变） | 56 |
-| 新增 | 67 |
+| 新增 | 69 |
 | 改动 | 4 |
 | 去掉 | 1 |
 
 | 进度 | 数量 |
 | --- | --- |
-| 完成 | 114 |
-| 未完成 | 4 |
+| 完成 | 117 |
+| 未完成 | 3 |
 | 回退 | 1 |
 | 不做 | 9 |
 
-共 128 行功能项（不含第 14 节的回退与不做索引）。
+共 130 行功能项（不含第 14 节的回退与不做索引）。
 
 > 数字随表变动。复核命令：
 >
@@ -263,7 +265,6 @@
 | 组 | 功能 ID | 对应方案片 |
 | --- | --- | --- |
 | 契约与内核 | WASM-12、ENG-10 | S1 |
-| 内置组件化 | UI-09 | S2 |
 | WASM 宿主 | WASM-07 | S3 |
 
 ## 14. 回退与不做（备查）

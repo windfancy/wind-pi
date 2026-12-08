@@ -16,6 +16,7 @@ pub mod lock;
 pub mod mcp;
 pub mod memory;
 pub mod models;
+pub mod channel;
 pub mod config;
 pub mod context;
 pub use wind_pi_kern::ports;

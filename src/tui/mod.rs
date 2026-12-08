@@ -1,6 +1,7 @@
 //! TUI front end: terminal lifecycle, event loop, and the agent task bridge.
 
 mod app;
+pub mod channel;
 mod editor;
 mod markdown;
 mod theme;
@@ -38,12 +39,14 @@ use crate::agent::{AgentConfig, AgentContext, AgentListener, run_agent_loop};
 use crate::ai::AnyProvider;
 use crate::ai::types::{AssistantMessage, Message, ToolCall, now_millis};
 use crate::config::Config;
+use crate::ports::channel::{ChannelPort, UiEvent as PortEvent};
 use crate::session::SessionManager;
 use crate::settings::Settings;
 use serde_json::Value;
 use crate::tools::{ApprovalHandle, QuestionHandle, ToolOutput, ToolRegistry};
 
 use app::{Action, App, RestoredSession, UiEvent};
+use channel::{RenderEvent, TuiChannel};
 /// Everything the interactive interface needs for one run.
 pub struct TuiSession {
     pub config: Config,
@@ -2044,6 +2047,7 @@ fn reload_environment(
 /// Turns agent callbacks into interface events.
 struct ChannelListener {
     tx: UnboundedSender<UiEvent>,
+    channel: Box<dyn ChannelPort>,
     session: Option<Arc<StdMutex<SessionManager>>>,
     tool_started: Option<Instant>,
 }
@@ -2051,21 +2055,32 @@ struct ChannelListener {
 impl ChannelListener {
     fn new(tx: UnboundedSender<UiEvent>, session: Option<Arc<StdMutex<SessionManager>>>) -> Self {
         Self {
+            channel: Box::new(TuiChannel::new(tx.clone())),
             tx,
             session,
             tool_started: None,
         }
     }
+
+    /// Sends one render event through the `channel` face.
+    fn send(&self, event: RenderEvent) {
+        let _ = self.channel.send(&PortEvent {
+            kind: "ui".to_string(),
+            text: event.encode(),
+        });
+    }
 }
 
 impl AgentListener for ChannelListener {
     fn on_text_delta(&mut self, delta: &str) {
-        let _ = self.tx.send(UiEvent::TextDelta(delta.to_string()));
+        self.send(RenderEvent::TextDelta {
+            delta: delta.to_string(),
+        });
     }
 
     fn on_tool_start(&mut self, call: &ToolCall) {
         self.tool_started = Some(Instant::now());
-        let _ = self.tx.send(UiEvent::ToolStart {
+        self.send(RenderEvent::ToolStart {
             id: call.id.clone(),
             name: call.name.clone(),
             summary: summarize_call(call),
@@ -2078,7 +2093,7 @@ impl AgentListener for ChannelListener {
             .tool_started
             .take()
             .map_or(0.0, |started| started.elapsed().as_secs_f64());
-        let _ = self.tx.send(UiEvent::ToolEnd {
+        self.send(RenderEvent::ToolEnd {
             id: call.id.clone(),
             ok: !output.is_error,
             elapsed,
@@ -2092,8 +2107,11 @@ impl AgentListener for ChannelListener {
     }
 
     fn on_assistant_message(&mut self, message: &AssistantMessage) {
-        let _ = self.tx.send(UiEvent::AssistantMessage {
-            usage: message.usage,
+        self.send(RenderEvent::AssistantMessage {
+            input: message.usage.input,
+            output: message.usage.output,
+            cache_read: message.usage.cache_read,
+            cache_write: message.usage.cache_write,
             has_tool_calls: !message.tool_calls().is_empty(),
         });
     }

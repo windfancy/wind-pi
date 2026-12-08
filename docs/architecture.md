@@ -43,7 +43,9 @@
 | `src/assembly.rs` | 唯一的装配点：store/会话/工具/组件/MCP/provider/资源/memory/初始 prompt，按配置与信任决定 | `Assembled`、`assemble`、`build_tools` |
 | `src/context.rs` | 内置 context 来源（工具规则/skills/memory），实现 `ContextPort` | `append_system_sections` |
 | `src/renderers.rs` | 渲染器插件面：注册表 + 内置 markdown/plain，输出语义色数据 | `Renderers`、`MarkdownRenderer`、`PlainRenderer` |
-| `src/ai/pull.rs` | provider 拉取式适配器：async 推送流 → 有界同步批量拉取 | `PullProvider`、`ChannelStream`、`decode_done` |
+| `src/ai/pull.rs` | provider 拉取式适配器：async 推送流 → 有界同步批量拉取 | `PullProvider`、`decode_done` |
+| `src/channel.rs` | 非交互通道：text/json/rpc 的 `ChannelPort` 实现与输出框架 | `LineChannel` |
+| `src/tui/channel.rs` | TUI 通道：渲染事件的 JSON 编解码与 `ChannelPort` 实现 | `RenderEvent`、`TuiChannel` |
 | `src/session/` | 会话树、分支、压缩条目、导出；持久化经 `SessionStore` 端口 | `SessionManager`、`SessionStore`、`JsonlStore`、`SqliteStore`、`EntryData` |
 | `src/prompt.rs` | 系统提示词、项目上下文（AGENTS.md） | `build_system_prompt` |
 | `src/input.rs` | `@path` 展开、图片 base64 | `ExpandedInput`、`Image` |

@@ -11,6 +11,9 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::summary::summarize_call;
 use crate::agent::{AgentConfig, AgentContext, AgentEvent, AgentListener, run_agent_loop};
 use crate::ai::AnyProvider;
+use crate::channel::LineChannel;
+use crate::ports::channel::ChannelPort as _;
+use crate::ports::channel::UiEvent;
 use crate::ai::types::{AssistantMessage, Message, ToolCall, now_millis};
 use crate::config::{Config, Mode};
 use crate::session::SessionManager;
@@ -221,6 +224,7 @@ async fn run_once(
     let mut listener = ConsoleListener {
         verbose: config.verbose,
         session: session.map(Mutex::new),
+        channel: LineChannel::text(),
     };
 
     if settings.compaction.enabled {
@@ -271,11 +275,15 @@ async fn run_once(
 struct ConsoleListener {
     verbose: bool,
     session: Option<Mutex<SessionManager>>,
+    channel: LineChannel,
 }
 
 impl AgentListener for ConsoleListener {
     fn on_text_delta(&mut self, delta: &str) {
-        emit_text(delta);
+        let _ = self.channel.send(&UiEvent {
+            kind: "delta".to_string(),
+            text: delta.to_string(),
+        });
     }
 
     fn on_assistant_message(&mut self, message: &AssistantMessage) {
@@ -383,7 +391,7 @@ async fn run_json(
             eprintln!("wind-pi: warning: compaction failed: {error:#}");
         }
 
-    let mut listener = JsonListener::new(session.as_ref());
+    let mut listener = JsonListener::new(session.as_ref(), LineChannel::json());
     run_agent_loop(
         provider,
         &model,
@@ -535,7 +543,7 @@ async fn run_rpc(
                 let running = running.clone();
                 let model = model.clone();
                 tokio::spawn(async move {
-                    let mut listener = JsonListener::new(session.as_deref());
+                    let mut listener = JsonListener::new(session.as_deref(), LineChannel::rpc());
                     let mut guard = agent_context.lock().await;
                     let result = run_agent_loop(
                         &*provider,
@@ -639,22 +647,22 @@ async fn run_rpc(
 /// Emits pi-shaped JSONL events and records messages to the session.
 struct JsonListener<'a> {
     session: Option<&'a Mutex<SessionManager>>,
-    out: Box<dyn Write + Send>,
+    channel: LineChannel,
 }
 
 impl<'a> JsonListener<'a> {
-    fn new(session: Option<&'a Mutex<SessionManager>>) -> Self {
-        Self {
-            session,
-            out: Box::new(io::stdout()),
-        }
+    fn new(session: Option<&'a Mutex<SessionManager>>, channel: LineChannel) -> Self {
+        Self { session, channel }
     }
 }
 
 impl AgentListener for JsonListener<'_> {
     fn on_event(&mut self, event: AgentEvent<'_>) {
         if let Some(value) = event_json(&event) {
-            let _ = writeln!(self.out, "{value}");
+            let _ = self.channel.send(&UiEvent {
+                kind: "json".to_string(),
+                text: value.to_string(),
+            });
         }
         if let AgentEvent::MessageEnd { message } = event
             && let Some(session) = self.session

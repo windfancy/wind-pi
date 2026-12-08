@@ -41,6 +41,16 @@ All notable changes to wind-pi are recorded here. The format follows
   spans with semantic colors), and the TUI only maps those tokens to its theme,
   so replacing the markdown renderer does not touch interface code.
 
+- `src/channel.rs`: the one-shot CLI channels (text, json, rpc) implement the
+  `channel` port. `LineChannel` decides the framing in one place — text writes
+  deltas without a newline, json/rpc write one line per event — and the output
+  is byte-for-byte what it was.
+
+- `tui/channel.rs`: the TUI side of the same face. Render events encode to one
+  `RenderEvent` each and decode back to interface events; `ChannelListener` now
+  sends its text, tool and usage events through `TuiChannel`. Approval and
+  question requests are host interactions and keep their own path.
+
 - `ai/pull.rs`: the pull-based provider face over the push-based `Provider`
   trait. The loop now opens every stream through the port; the adapter borrows
   the provider, so no runtime, thread or `'static` bound is needed, and every
