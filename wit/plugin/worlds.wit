@@ -74,3 +74,21 @@ world hook-plugin {
   export init;
   export hook;
 }
+
+// 示例与集成测试用：一个组件导出除 provider 外的全部面（provider 需要
+// resource 流，单独示例）。宿主按单面 world 实例化时取它需要的导出。
+world all-faces {
+  import host;
+  export init;
+  export tool;
+  export store;
+  export context;
+  export compactor;
+  export planner;
+  export reflector;
+  export budget;
+  export channel;
+  export renderer;
+  export command;
+  export hook;
+}
