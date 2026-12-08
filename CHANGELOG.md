@@ -91,7 +91,9 @@ All notable changes to wind-pi are recorded here. The format follows
 - All 12 faces have WASM adapters and example components: `all-faces` covers
   `tool`/`store`/`context`/`compactor`/`planner`/`reflector`/`budget`/`channel`/
   `renderer`/`command`/`hook`, and `provider` lists models. Pulling a provider
-  resource stream is still open; hot replace and load-failure fallback are tested.
+  hot replace and load-failure fallback are tested. Pulling a
+  `provider-start` resource stream is not implemented in the adapter; a
+  `provider-respond` batch method covers hosts that do not keep a stream.
 
 - The WASM carrier runs the `tool` and `context` worlds end to end:
   `wit/plugin/worlds.wit` defines one world per face, `host/src/plugin_wasm.rs`

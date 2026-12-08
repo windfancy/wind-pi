@@ -1,7 +1,8 @@
 # 插件化架构：极简内核，一切皆插件
 
-> 状态：设计定稿。S0（契约快照）、S1（kern 机制）、S2（内置实现走端口）已完成；
-> S3 的装载器（注册/版本/探针/drain）已落地，wasmtime 12 面绑定与示例组件待补；
+> 状态：设计定稿。S0（契约快照）、S1（kern 机制）、S2（内置实现走端口）与 S3（WASM 宿主：
+> 12 面绑定与适配器、示例组件、热替换与装载失败回落）已完成；`provider-start` 的
+> resource 流不在宿主拉取，批量走 `provider-respond`。
 > 进度见 [feature-inventory.md](feature-inventory.md)。本文档是这份工作的唯一依据。
 > 实现期间若契约不够用，停下改本文档再继续——这是唯一允许的返工点。
 
@@ -521,7 +522,7 @@ protected = [".env", "node_modules/"]
 | **S0**（已完成） | `wit/plugin/` 12 个 interface + `host.wit` + `kern/ports/` 12 个 trait + 契约快照测试 | 每个 interface 有同名 trait，方法集合一致；不动现有代码 | 1 周 |
 | **S1**（已完成：端口 + Slot/Registry/Bus/Gate/Assembly + turn 环，假实现跑通；`main.rs` 接线属 S2） | 建 `crates/kern`，搬端口与 `Slot/Registry/Bus/Gate/Assembly`；`main.rs` 只调 Assembly | kern 依赖白名单通过；用假实现跑通空环；现有 468 测试仍全绿（旧代码未动） | 1.5 周 |
 | **S2**（已完成） | `base` / `feat` / `ui` 三个 crate：内置实现改走端口 | 468 测试全绿；§0.1 每一项手工冒烟通过；行为零变化 | 3 周 |
-| **S3** | `host`：WASM 适配 12 面 + 装载/版本/依赖/drain + 4 个示例（tool/hook/renderer/context） | 示例插件改工具卡片外观、拦住危险命令；热替换与崩溃回落测试 | 2.5 周 |
+| **S3**（已完成） | `host`：WASM 适配 12 面 + 装载/版本/依赖/drain + 示例（tool/hook/renderer/context/all-faces/provider） | 示例插件改工具卡片外观、拦住危险命令；热替换与装载失败回落测试 | 2.5 周 |
 | **S4** | `host`：进程适配 + Python 示例 | 每个面至少一个进程实现跑通 | 2 周 |
 | **S5** | 动作字符串化：`Action` enum → 动作 id 表；键位绑到动作 id；插件命令可绑 | 全部内置动作对照测试（旧 enum 与新表一一对应）；插件命令可绑键 | 1.5 周 |
 | **S6** | 通道与渲染完全外部化；TUI 只是内置 channel + 内置 renderer | 换一个 WASM 渲染器，`ui` 代码零改动 | 1 周 |

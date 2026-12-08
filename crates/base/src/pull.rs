@@ -34,6 +34,25 @@ impl<P: Provider> ProviderPort for PullProvider<'_, P> {
         }]
     }
 
+    fn respond<'a>(
+        &'a self,
+        request: &'a ProviderRequest,
+    ) -> wind_pi_kern::ports::provider::RespondFuture<'a> {
+        Box::pin(async move {
+            let mut stream = self.start(request).await?;
+            let mut chunks = Vec::new();
+            loop {
+                let batch = stream.next(64).await;
+                if batch.is_empty() {
+                    break;
+                }
+                chunks.extend(batch);
+            }
+            stream.close();
+            Ok(chunks)
+        })
+    }
+
     fn start<'a>(&'a self, request: &'a ProviderRequest) -> StartFuture<'a> {
         Box::pin(async move {
             let messages: Vec<Message> = serde_json::from_str(&request.messages)

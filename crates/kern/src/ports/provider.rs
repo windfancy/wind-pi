@@ -16,9 +16,19 @@ pub type StartFuture<'a> =
 /// One batch from a stream.
 pub type NextFuture<'a> = Pin<Box<dyn Future<Output = Vec<Chunk>> + Send + 'a>>;
 
+/// One batch of a whole response.
+pub type RespondFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<Chunk>, String>> + Send + 'a>>;
+
 pub trait ProviderPort: Send + Sync {
     fn models(&self, base_url: &str) -> Vec<ModelInfo>;
     fn start<'a>(&'a self, request: &'a ProviderRequest) -> StartFuture<'a>;
+
+    /// One batch: the whole response pulled and returned, for a host that does
+    /// not keep a stream between calls.
+    fn respond<'a>(&'a self, _request: &'a ProviderRequest) -> RespondFuture<'a> {
+        Box::pin(async { Err("this provider does not answer in one batch".to_string()) })
+    }
 }
 
 pub trait ChunkStream: Send {

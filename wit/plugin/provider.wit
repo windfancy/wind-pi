@@ -12,4 +12,7 @@ interface provider {
   provider-models: func(handle: u32, base-url: string) -> list<model-info>;
 
   provider-start: func(handle: u32, request: provider-request) -> result<own<chunk-stream>, string>;
+
+  /// 一次性批量响应：宿主只需一批 chunk 时使用（拉取式端口的同步形态）。
+  provider-respond: func(handle: u32, request: provider-request) -> result<list<chunk>, string>;
 }

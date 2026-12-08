@@ -1072,7 +1072,35 @@ pub mod provider_face {
                     stream
                         .resource_drop(&mut *store)
                         .map_err(|error| error.to_string())?;
-                    Err("stream pull is not implemented in this adapter".to_string())
+                    Err("provider-start streams are not pulled by this adapter; use provider-respond".to_string())
+                }
+                "provider-respond" => {
+                    let value: serde_json::Value = serde_json::from_str(payload)
+                        .map_err(|error| format!("bad provider request: {error}"))?;
+                    let request = wind_pi::plugin::types::ProviderRequest {
+                        model: value["model"].as_str().unwrap_or_default().to_string(),
+                        system_prompt: value["system_prompt"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        messages: value["messages"].as_str().unwrap_or_default().to_string(),
+                        tools: value["tools"].as_str().unwrap_or_default().to_string(),
+                    };
+                    let chunks = plugin
+                        .wind_pi_plugin_provider()
+                        .call_provider_respond(&mut *store, handle, &request)
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| format!("provider error: {error}"))?;
+                    let values: Vec<serde_json::Value> = chunks
+                        .into_iter()
+                        .map(|chunk| {
+                            serde_json::json!({
+                                "kind": format!("{:?}", chunk.kind),
+                                "text": chunk.text,
+                            })
+                        })
+                        .collect();
+                    serde_json::to_string(&values).map_err(|error| error.to_string())
                 }
                 _ => Err(format!("provider does not export {method}")),
             }
@@ -1120,6 +1148,16 @@ mod provider_tests {
             r#"{"model":"m","system_prompt":"","messages":"[]","tools":"[]"}"#,
         );
         assert!(start.is_err(), "{start:?}");
+        let chunks = extension
+            .invoke(
+                "provider",
+                handle,
+                "provider-respond",
+                r#"{"model":"m","system_prompt":"","messages":"[]","tools":"[]"}"#,
+            )
+            .expect("respond");
+        assert!(chunks.contains("hello from the plugin"), "{chunks}");
+        assert!(chunks.contains("Done"), "{chunks}");
     }
 }
 
