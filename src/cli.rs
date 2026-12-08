@@ -1,7 +1,6 @@
 //! Entry points: load settings and session, then run one-shot mode or the TUI.
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -13,9 +12,8 @@ use crate::agent::summary::summarize_call;
 use crate::agent::{AgentConfig, AgentContext, AgentEvent, AgentListener, run_agent_loop};
 use crate::ai::AnyProvider;
 use crate::ai::types::{AssistantMessage, Message, ToolCall, now_millis};
-use crate::config::{Config, Mode, SessionChoice, StoreChoice};
-use crate::prompt::{append_sections, build_system_prompt, load_context_files};
-use crate::session::{JsonlStore, SessionManager, SessionStore, SqliteStore};
+use crate::config::{Config, Mode};
+use crate::session::SessionManager;
 use crate::settings::Settings;
 use crate::tools::{ToolOutput, ToolRegistry};
 
@@ -71,122 +69,19 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
     // environment; only this run's flags are layered on top.
     config.overrides.apply(&mut settings);
 
-    let sessions_dir = match config.session_dir.clone() {
-        Some(dir) => dir,
-        None => writable_sessions_dir(
-            SessionManager::default_sessions_dir(&config.cwd),
-            &config.cwd,
-        ),
-    };
-    // A fresh database on a directory that still holds JSONL sessions would
-    // look like "all my sessions are gone". Import is explicit, so say so.
-    let fresh_database =
-        config.store == StoreChoice::Sqlite && !sessions_dir.join("sessions.db").exists();
-    let legacy_sessions = if fresh_database {
-        legacy_session_count(&sessions_dir)
-    } else {
-        0
-    };
-    let store = session_store(&config, &sessions_dir)?;
-    let legacy_notice = (legacy_sessions > 0).then(|| {
-        format!(
-            "{legacy_sessions} JSONL session(s) in {} are not in the database; \
-             run `wind-pi sessions import` to copy them",
-            sessions_dir.display()
-        )
-    });
-    if let Some(notice) = &legacy_notice {
-        eprintln!("wind-pi: warning: {notice}");
-    }
-    let mut session = open_session(&config, &sessions_dir, store.clone())?;
-    if let Some(name) = &config.session_name
-        && let Some(session) = &mut session {
-            session.set_name(name)?;
-        }
-
-    let assembled = crate::assembly::build_tools(&config, trusted).await?;
-    for warning in &assembled.warnings {
-        eprintln!("wind-pi: warning: {warning}");
-    }
-    let mcp_reports: Vec<crate::mcp::ServerReport> = assembled.servers;
-    let component_reports: Vec<crate::wasm::ComponentReport> = assembled.components;
-    let tools = Arc::new(assembled.registry);
-    let provider = Arc::new(crate::assembly::build_provider(&settings, &config)?);
-    let mut system_prompt = if let Some(custom) = &config.system_prompt {
-        custom.clone()
-    } else {
-        session
-            .as_ref()
-            .and_then(SessionManager::system_prompt)
-            .unwrap_or_else(|| {
-                let context_files = if config.no_context_files {
-                    Vec::new()
-                } else {
-                    load_context_files(&config.cwd)
-                };
-                build_system_prompt(&config.cwd, &tools.specs(), &context_files)
-            })
-    };
-    for extra in &config.append_system_prompt {
-        system_prompt.push_str("
-
-");
-        system_prompt.push_str(extra);
-    }
-    // Planning runs once per session: a plan already in the entries (after
-    // `--resume`) is reused rather than regenerated, and a planner failure
-    // falls back to `static` instead of failing the run.
-    if config.planner == crate::agent::planner::Planner::Recursive
-        && session.as_ref().and_then(SessionManager::plan).is_none()
-        && let Some(objective) = config.prompt.clone()
-    {
-        let model = settings.to_model();
-        match crate::agent::planner::generate(provider.as_ref(), &model, &objective).await {
-            Ok(plan) => {
-                if let Some(session) = &mut session {
-                    session.start_plan(&plan)?;
-                }
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(&crate::agent::planner::outline(&plan));
-            }
-            Err(error) => eprintln!(
-                "wind-pi: warning: planning failed ({error:#}); continuing without a plan"
-            ),
-        }
-    } else if let Some(plan) = session.as_ref().and_then(SessionManager::plan) {
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(&crate::agent::planner::outline(&plan));
-    }
-    let resources = crate::resources::Resources::load(
-        &crate::resources::LoadOptions::from_config(&config, trusted),
-    );
-    // Memory is opt-in: an unasked-for store would add prompt tokens on every
-    // request, and a wrong fact is worse than a missing one.
-    let memory = if config.memory {
-        crate::memory::Memory::load(crate::memory::MemoryPaths::for_cwd(&config.cwd))
-    } else {
-        crate::memory::Memory::disabled()
-    };
-    append_sections(
-        &mut system_prompt,
-        [
-            resources.prompt_section(),
-            tools.prompt_section(),
-            memory.prompt_section(settings.memory.inject_chars),
-        ],
-    );
-    if let Some(session) = &mut session
-        && session.system_prompt().is_none() {
-            session.append_message(Message::System {
-                content: system_prompt.clone(),
-                timestamp: now_millis(),
-            })?;
-            report_fork(session);
-        }
-    let messages = session
-        .as_ref()
-        .map(SessionManager::messages)
-        .unwrap_or_default();
+    let crate::assembly::Assembled {
+        store,
+        session,
+        tools,
+        provider,
+        resources,
+        memory,
+        mcp: mcp_reports,
+        components: component_reports,
+        notices,
+        system_prompt,
+        messages,
+    } = crate::assembly::assemble(&config, &settings, trusted).await?;
 
     match config.mode {
         Mode::Json => {
@@ -246,7 +141,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
                     tools,
                     provider,
                     store,
-                    notices: legacy_notice.into_iter().collect(),
+                    notices,
                     session,
                     system_prompt,
                     messages,
@@ -262,89 +157,6 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
     }
 }
 
-/// Falls back to `<cwd>/.wind-pi/sessions` when the configured directory cannot
-/// be written (a blocked home directory looks writable until the first write).
-fn writable_sessions_dir(preferred: std::path::PathBuf, cwd: &Path) -> std::path::PathBuf {
-    let probe = |dir: &Path| {
-        std::fs::create_dir_all(dir).is_ok()
-            && std::fs::write(dir.join(format!(".write-probe-{}", std::process::id())), b"")
-                .map(|()| {
-                    let _ = std::fs::remove_file(dir.join(format!(".write-probe-{}", std::process::id())));
-                })
-                .is_ok()
-    };
-    if probe(&preferred) {
-        return preferred;
-    }
-    let fallback = cwd.join(".wind-pi").join("sessions");
-    if probe(&fallback) {
-        eprintln!(
-            "wind-pi: warning: cannot write {}; using {}",
-            preferred.display(),
-            fallback.display()
-        );
-        return fallback;
-    }
-    preferred
-}
-
-/// Every `.jsonl` file directly inside a session directory.
-fn legacy_session_count(dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.path().extension().and_then(|extension| extension.to_str()) == Some("jsonl")
-        })
-        .count()
-}
-
-/// The session backend selected on the command line or in settings.
-fn session_store(config: &Config, sessions_dir: &Path) -> Result<Arc<dyn SessionStore>> {
-    match config.store {
-        StoreChoice::Jsonl => Ok(Arc::new(JsonlStore::new(sessions_dir))),
-        StoreChoice::Sqlite => Ok(Arc::new(SqliteStore::open(
-            sessions_dir.join("sessions.db"),
-        )?)),
-    }
-}
-
-/// Opens or creates the session selected on the command line.
-fn open_session(
-    config: &Config,
-    sessions_dir: &Path,
-    store: Arc<dyn SessionStore>,
-) -> Result<Option<SessionManager>> {
-    // The backend is already built by the caller; the directory is kept for
-    // the JSONL default and for the error path below.
-    let _ = sessions_dir;
-    let cwd = config.cwd.to_string_lossy();
-    if config.fork.is_some() {
-        let source_id = match &config.session {
-            SessionChoice::Open(open) => store.find(&cwd, open)?,
-            SessionChoice::None => bail!("--fork cannot be used with --no-session"),
-            _ => store
-                .last(&cwd)?
-                .context("no session to fork in this directory")?,
-        };
-        let source = SessionManager::open_with(store.clone(), &source_id)?;
-        return source.fork_to(store, &config.cwd).map(Some);
-    }
-    match &config.session {
-        SessionChoice::None => Ok(None),
-        SessionChoice::New => SessionManager::create_with(store, &config.cwd, None).map(Some),
-        SessionChoice::Continue | SessionChoice::Resume => match store.last(&cwd)? {
-            Some(id) => SessionManager::open_with(store, &id).map(Some),
-            None => SessionManager::create_with(store, &config.cwd, None).map(Some),
-        },
-        SessionChoice::Open(reference) => {
-            let id = store.find(&cwd, reference)?;
-            SessionManager::open_with(store, &id).map(Some)
-        }
-    }
-}
 
 struct RunContext<'a> {
     config: &'a Config,
@@ -439,7 +251,7 @@ async fn run_once(
     if let Some(session) = &listener.session {
         let mut guard = session.lock().expect("session lock");
         guard.append_message(user.clone())?;
-        report_fork(&mut guard);
+        crate::assembly::report_fork(&mut guard);
     }
     context.messages.push(user);
 
@@ -479,7 +291,7 @@ impl AgentListener for ConsoleListener {
         if let Some(session) = &self.session
             && let Ok(mut guard) = session.lock() {
                 match guard.append_message(message.clone()) {
-                    Ok(()) => report_fork(&mut guard),
+                    Ok(()) => crate::assembly::report_fork(&mut guard),
                     Err(error) => {
                         eprintln!("wind-pi: warning: could not save the session: {error:#}");
                     }
@@ -849,29 +661,13 @@ impl AgentListener for JsonListener<'_> {
             && let Ok(mut guard) = session.lock()
             && guard.append_message(message.clone()).is_ok()
         {
-            report_fork(&mut guard);
+            crate::assembly::report_fork(&mut guard);
         }
     }
 }
 
-/// Reports a write that moved to a fork because another instance changed the
-/// session first. The non-interactive modes have no notice channel, so this
-/// goes to stderr; the transcript continues in the new session either way.
-fn report_fork(manager: &mut SessionManager) {
-    let Some(notice) = manager.take_fork_notice() else {
-        return;
-    };
-    eprintln!(
-        "wind-pi: note: another instance changed session {}; continued in {}",
-        short_session_id(&notice.from),
-        short_session_id(&notice.to)
-    );
-}
-
-fn short_session_id(id: &str) -> String {
-    id.chars().take(8).collect()
-}
-
+/// One `json`/`rpc` line for an agent event; streaming deltas are the only
+/// events with no line of their own.
 fn event_json(event: &AgentEvent<'_>) -> Option<Value> {
     match event {
         AgentEvent::AgentStart => Some(json!({ "type": "agent_start" })),
@@ -926,7 +722,7 @@ mod output_tests {
     #[test]
     fn default_session_directory_follows_the_working_directory() {
         let cwd = crate::test_support::temp_dir("cli-sessions");
-        let dir = writable_sessions_dir(SessionManager::default_sessions_dir(&cwd), &cwd);
+        let dir = crate::assembly::writable_sessions_dir(SessionManager::default_sessions_dir(&cwd), &cwd);
         assert_eq!(dir, cwd.join("sessions"));
         let session = SessionManager::create(&cwd, &dir, None).unwrap();
         assert_eq!(session.path().parent(), Some(dir.as_path()));
@@ -940,8 +736,10 @@ mod output_tests {
     #[test]
     fn report_dir_is_dated_inside_the_working_directory() {
         assert_eq!(
-            crate::assembly::report_dir(Path::new("work")).parent().and_then(|p| p.parent()),
-            Some(Path::new("work"))
+            crate::assembly::report_dir(std::path::Path::new("work"))
+                .parent()
+                .and_then(|p| p.parent()),
+            Some(std::path::Path::new("work"))
         );
     }
 
@@ -952,7 +750,7 @@ mod output_tests {
         else {
             panic!("no arguments is a run");
         };
-        assert_eq!(config.store, StoreChoice::Sqlite);
+        assert_eq!(config.store, crate::config::StoreChoice::Sqlite);
     }
 
     /// `--store sqlite` must pick the database backend and create it inside
@@ -970,7 +768,7 @@ mod output_tests {
         else {
             panic!("these arguments are a run");
         };
-        let store = session_store(&config, &dir).unwrap();
+        let store = crate::assembly::session_store(&config, &dir).unwrap();
         let session = SessionManager::create_with(store.clone(), &config.cwd, None).unwrap();
         assert!(dir.join("sessions.db").is_file());
         assert!(store.location(session.id()).is_none());

@@ -1,0 +1,8 @@
+package wind-pi:plugin@1.0.0;
+
+interface budget {
+  use types.{budget-state, budget-action};
+
+  /// 每轮开始前：继续、收尾（附提示）或停止（附原因）。
+  budget-check: func(handle: u32, state: budget-state) -> budget-action;
+}

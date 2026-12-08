@@ -27,7 +27,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const INSTANCE_TTL_MS: i64 = 5 * 60 * 1000;
 
 /// The schema this build writes and expects.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
@@ -82,6 +82,15 @@ impl SqliteStore {
     /// This process's id in the `events` table, for `/instances`.
     pub fn instance(&self) -> &str {
         &self.instance
+    }
+
+    /// Appends one `events` row for this instance.
+    fn write_event(&self, id: &SessionId, kind: &str, payload: Option<&str>) -> Result<()> {
+        let mut conn = self.connection();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        record_event(&tx, id, &self.instance, kind, now_millis() as i64, payload)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Inserts a whole session in one transaction.
@@ -179,7 +188,8 @@ impl SqliteStore {
                 session_id  TEXT,
                 instance    TEXT NOT NULL,
                 kind        TEXT NOT NULL,
-                created_at  INTEGER NOT NULL
+                created_at  INTEGER NOT NULL,
+                payload     TEXT
             );
             CREATE INDEX IF NOT EXISTS events_by_time ON events(created_at DESC);
             "#,
@@ -188,6 +198,11 @@ impl SqliteStore {
         // `CREATE TABLE IF NOT EXISTS`, so the column is added explicitly.
         if !has_column(&conn, "sessions", "owner_token")? {
             conn.execute("ALTER TABLE sessions ADD COLUMN owner_token TEXT", [])?;
+        }
+        // v3 adds the takeover payload: the holder a request names, or the
+        // request a takeover_answer answers.
+        if !has_column(&conn, "events", "payload")? {
+            conn.execute("ALTER TABLE events ADD COLUMN payload TEXT", [])?;
         }
         let current: Option<i64> = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
@@ -338,7 +353,7 @@ impl SessionStore for SqliteStore {
                 if is_counted_message(&entry.data) { 1 } else { 0 }
             ],
         )?;
-        record_event(&tx, id, &self.instance, "append", now)?;
+        record_event(&tx, id, &self.instance, "append", now, None)?;
         tx.commit()?;
         Ok(next as u64)
     }
@@ -446,6 +461,159 @@ impl SessionStore for SqliteStore {
         Ok(rows)
     }
 
+    fn instance_id(&self) -> Option<String> {
+        Some(self.instance.clone())
+    }
+
+    fn announce_session(&self, id: &SessionId) -> Result<()> {
+        self.write_event(id, "session_announce", None)
+    }
+
+    fn release_session(&self, id: &SessionId) -> Result<()> {
+        self.write_event(id, "session_release", None)
+    }
+
+    fn session_holder(&self, id: &SessionId) -> Result<Option<String>> {
+        let conn = self.connection();
+        let cutoff = now_millis() as i64 - INSTANCE_TTL_MS;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT instance, kind FROM events
+                  WHERE session_id = ?1
+                    AND kind IN ('session_announce', 'session_release')
+                    AND created_at >= ?2
+                  ORDER BY seq DESC LIMIT 1",
+                params![id, cutoff],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((instance, kind)) if kind == "session_announce" => Some(instance),
+            _ => None,
+        })
+    }
+
+    fn request_takeover(
+        &self,
+        id: &SessionId,
+        requester: &str,
+    ) -> Result<Option<super::store::TakeoverRequest>> {
+        let Some(holder) = self.session_holder(id)? else {
+            return Ok(None);
+        };
+        if holder == requester {
+            return Ok(None);
+        }
+        let mut conn = self.connection();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // One unanswered request per requester: asking again only polls.
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT e.seq FROM events e
+                  WHERE e.session_id = ?1 AND e.kind = 'takeover_request' AND e.instance = ?2
+                    AND NOT EXISTS (
+                        SELECT 1 FROM events a
+                         WHERE a.kind IN ('takeover_accept', 'takeover_refuse')
+                           AND a.payload = CAST(e.seq AS TEXT))
+                  ORDER BY e.seq DESC LIMIT 1",
+                params![id, requester],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let seq = match existing {
+            Some(seq) => seq,
+            None => {
+                record_event(
+                    &tx,
+                    id,
+                    requester,
+                    "takeover_request",
+                    now_millis() as i64,
+                    Some(&holder),
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        tx.commit()?;
+        Ok(Some(super::store::TakeoverRequest {
+            seq,
+            session: id.clone(),
+            requester: requester.to_string(),
+            holder,
+        }))
+    }
+
+    fn takeover_answer(&self, seq: i64) -> Result<Option<bool>> {
+        let conn = self.connection();
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT kind FROM events
+                  WHERE payload = ?1 AND kind IN ('takeover_accept', 'takeover_refuse')
+                  ORDER BY seq DESC LIMIT 1",
+                params![seq.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(kind.map(|kind| kind == "takeover_accept"))
+    }
+
+    fn pending_takeover(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<super::store::TakeoverRequest>> {
+        let conn = self.connection();
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT e.seq, e.instance FROM events e
+                  WHERE e.session_id = ?1 AND e.kind = 'takeover_request'
+                    AND e.payload = ?2
+                    AND NOT EXISTS (
+                        SELECT 1 FROM events a
+                         WHERE a.kind IN ('takeover_accept', 'takeover_refuse')
+                           AND a.payload = CAST(e.seq AS TEXT))
+                  ORDER BY e.seq DESC LIMIT 1",
+                params![id, self.instance],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(seq, requester)| super::store::TakeoverRequest {
+            seq,
+            session: id.clone(),
+            requester,
+            holder: self.instance.clone(),
+        }))
+    }
+
+    fn answer_takeover(&self, request: &super::store::TakeoverRequest, accept: bool) -> Result<()> {
+        let mut conn = self.connection();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_millis() as i64;
+        record_event(
+            &tx,
+            &request.session,
+            &self.instance,
+            if accept {
+                "takeover_accept"
+            } else {
+                "takeover_refuse"
+            },
+            now,
+            Some(&request.seq.to_string()),
+        )?;
+        if accept {
+            record_event(
+                &tx,
+                &request.session,
+                &self.instance,
+                "session_release",
+                now,
+                None,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn export_jsonl(&self, id: &SessionId) -> Result<String> {
         let data = self.load(id)?;
         let mut text = serde_json::to_string(&data.header)?;
@@ -548,10 +716,12 @@ fn record_event(
     instance: &str,
     kind: &str,
     at: i64,
+    payload: Option<&str>,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO events (session_id, instance, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![session, instance, kind, at],
+        "INSERT INTO events (session_id, instance, kind, created_at, payload) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![session, instance, kind, at, payload],
     )?;
     Ok(())
 }
@@ -828,6 +998,76 @@ mod instance_tests {
         assert!(seen.iter().all(|row| row.sessions == 1));
         assert!(seen.iter().any(|row| row.instance == first.instance));
         assert!(seen.iter().any(|row| row.instance == second.instance));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_takeover_request_reaches_the_holder_and_releases_the_session() {
+        let dir = crate::test_support::temp_dir("sqlite-takeover");
+        let db = dir.join("sessions.db");
+        let holder = SqliteStore::open(&db).unwrap();
+        let other = SqliteStore::open(&db).unwrap();
+        let id = holder.create(&header("abc-3")).unwrap();
+        let holder_id = holder.instance.clone();
+        let other_id = other.instance.clone();
+
+        holder.announce_session(&id).unwrap();
+        assert_eq!(
+            other.session_holder(&id).unwrap().as_deref(),
+            Some(holder_id.as_str())
+        );
+        // The holder asking itself is not a takeover.
+        assert_eq!(holder.request_takeover(&id, &holder_id).unwrap(), None);
+
+        let request = other
+            .request_takeover(&id, &other_id)
+            .unwrap()
+            .expect("request");
+        assert_eq!(request.holder, holder_id);
+        assert_eq!(other.takeover_answer(request.seq).unwrap(), None);
+        // Asking again only polls the same row.
+        let again = other
+            .request_takeover(&id, &other_id)
+            .unwrap()
+            .expect("same request");
+        assert_eq!(again.seq, request.seq);
+
+        let pending = holder.pending_takeover(&id).unwrap().expect("pending");
+        assert_eq!(pending.seq, request.seq);
+        assert_eq!(pending.requester, other_id);
+        holder.answer_takeover(&pending, true).unwrap();
+
+        assert_eq!(other.takeover_answer(request.seq).unwrap(), Some(true));
+        assert_eq!(
+            other.session_holder(&id).unwrap(),
+            None,
+            "accepting withdraws the announcement"
+        );
+        assert_eq!(holder.pending_takeover(&id).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_takeover_leaves_the_holder_in_place() {
+        let dir = crate::test_support::temp_dir("sqlite-takeover-refused");
+        let db = dir.join("sessions.db");
+        let holder = SqliteStore::open(&db).unwrap();
+        let other = SqliteStore::open(&db).unwrap();
+        let id = holder.create(&header("abc-4")).unwrap();
+        holder.announce_session(&id).unwrap();
+
+        let request = other
+            .request_takeover(&id, &other.instance)
+            .unwrap()
+            .expect("request");
+        let pending = holder.pending_takeover(&id).unwrap().expect("pending");
+        holder.answer_takeover(&pending, false).unwrap();
+
+        assert_eq!(other.takeover_answer(request.seq).unwrap(), Some(false));
+        assert_eq!(
+            other.session_holder(&id).unwrap().as_deref(),
+            Some(holder.instance.as_str())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

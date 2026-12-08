@@ -1,5 +1,6 @@
 //! The agent layer: transcript state and the tool-calling loop.
 
+pub mod budget;
 pub mod events;
 pub mod listener;
 pub mod queue;

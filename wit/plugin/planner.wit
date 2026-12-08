@@ -1,0 +1,9 @@
+package wind-pi:plugin@1.0.0;
+
+interface planner {
+  use types.{objective};
+
+  planner-plan: func(handle: u32, objective: objective) -> result<string, string>;
+
+  planner-replan: func(handle: u32, previous: string, feedback: string) -> result<string, string>;
+}

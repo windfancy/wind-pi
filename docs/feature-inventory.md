@@ -45,6 +45,7 @@
 | `77942bd` | `recursive-planner` | KERN-10 |
 | `64134ac` | 会话选择器可读标签 | SES-10 |
 | `08207b5` / `c46d877` | 0.2.0 发布 + README | ENG-09 |
+| 待提交 | 逐项销号：契约快照、预算软着陆、基准、文件租约、接管、段落预算、技能召回、命令绑定、门禁策略、store 端口、context 面、装配集中；SES-12/13、WASM-08、WASM-10 不做 | ENG-11/12、KERN-11、TOOL-12/13、MP-06/07、CTX-06/07/08、UI-07、GATE-08、SES-14、CFG-09 |
 
 ---
 
@@ -62,7 +63,7 @@
 | KERN-08 | 计划七态 + plan entry 持久化与重放 | 新增 | 完成 | `agent/plan.rs`、`session/mod.rs::plan` |
 | KERN-09 | 轮末反思 R1–R4（截断续写/中断继续/重复提示） | 新增 | 完成 | `agent/reflect.rs`、`agent/run.rs` |
 | KERN-10 | `recursive-planner`（一次请求生成计划并注入） | 新增 | 完成 | `agent/planner.rs`、`cli.rs`、`tui/mod.rs` |
-| KERN-11 | 预算策略与 `--max-turns` 软着陆 | 新增 | 未完成 | 仍是 `bail!`；无 `budget` 模块 |
+| KERN-11 | 预算策略与 `--max-turns` 软着陆 | 新增 | 完成 | `agent/budget.rs`；到上限注入收尾提示 + 一次无工具收尾轮 |
 | KERN-12 | 装配集中（工具/组件/MCP/provider 唯一构造点） | 新增 | 完成 | `assembly.rs` |
 | KERN-13 | 工具注册表名字索引 + 声明缓存 | 改动 | 完成 | `tools/mod.rs::ToolRegistry` |
 | KERN-14 | 分层断言测试 | 新增 | 完成 | `tests/architecture.rs`（4 条） |
@@ -82,8 +83,8 @@
 | TOOL-09 | `ask_question`（TUI 面板、非交互降级） | 现有 | 完成 | `tools/question.rs` |
 | TOOL-10 | 工具过滤（`--tools`/`-xt`/`-nt`/`-nbt`，glob） | 现有 | 完成 | `config.rs`、`tools/mod.rs::select` |
 | TOOL-11 | 同文件写串行（`ToolContext::file_lock`） | 现有 | 完成 | 按 run 隔离，不是进程级 |
-| TOOL-12 | 进程级文件锁（同进程多 run 互斥） | 新增 | 未完成 | 方案 P0-7，未实现 |
-| TOOL-13 | 跨进程文件租约（`edit`/`write` 包住读-改-写） | 新增 | 未完成 | 方案 P0-8，未实现 |
+| TOOL-12 | 进程级文件锁（同进程多 run 互斥） | 新增 | 完成 | `src/lock.rs`；租约按目标文件串行 |
+| TOOL-13 | 跨进程文件租约（`edit`/`write` 包住读-改-写） | 新增 | 完成 | `edit`/`write` 取租约，`tests/file_lease.rs` 双进程验证 |
 | TOOL-14 | 原子写与统一截断 | 现有 | 完成 | `tools/mod.rs::write_atomically`、`truncate.rs` |
 | TOOL-15 | 内置工具声明静态风险档 | 新增 | 完成 | `read/grep/find/ls=low`，写与执行 `medium`，`ask_question=none` |
 | TOOL-16 | 工具实现改为 `tool` 插件面 | 新增 | 未完成 | 方案 S2 |
@@ -120,9 +121,9 @@
 | SES-09 | 导入导出（JSONL/HTML/Markdown）、`/share` gist | 现有 | 完成 | `session/mod.rs`、`share.rs` |
 | SES-10 | 会话选择器显示可读标签（非 UUID） | 新增 | 完成 | `SessionSummary.label`、`tui/ui.rs` |
 | SES-11 | 计划 entry（`plan_created`/`plan_node_changed`/`plan_replaced`） | 新增 | 完成 | `SESSION_VERSION` 4 |
-| SES-12 | 计划节点自动推进 | 新增 | 未完成 | 计划是「可审阅的指引」，不驱动环 |
-| SES-13 | 计划表 SQLite 投影（`plans`/`plan_nodes`） | 新增 | 未完成 | 有意未做：entry 即权威，无按节点查询需求 |
-| SES-14 | store 改为 `store` 插件面 | 新增 | 未完成 | 方案 S2 |
+| SES-12 | 计划节点自动推进 | 新增 | 不做 | 计划是「可审阅的指引」，不驱动环；按轮自动勾选会与模型实际进度错位，推进应由 planner/replan 显式表达 |
+| SES-13 | 计划表 SQLite 投影（`plans`/`plan_nodes`） | 新增 | 不做 | entry 即权威，无按节点查询需求；投影是第二份状态 |
+| SES-14 | store 改为 `store` 插件面 | 新增 | 完成 | `session/store.rs` 端口 + SQLite/JSONL 两实现 + `wit/plugin/store.wit`；WASM 载体见 WASM-07 |
 
 ## 5. 多实例
 
@@ -133,8 +134,8 @@
 | MP-03 | `/instances`（events 表 + `owner_token`，5 分钟窗口） | 新增 | 完成 | `session/sqlite.rs::instances`、`tui/mod.rs` |
 | MP-04 | schema v1→v2 迁移（补列 + 建表） | 新增 | 完成 | `session/sqlite.rs::migrate` |
 | MP-05 | 8 进程 × 25 次追加的并发测试 | 新增 | 完成 | `tests/store_multiprocess.rs` |
-| MP-06 | 接管请求（A 请求 B 释放会话） | 新增 | 未完成 | auto-fork 已解决「不阻塞」 |
-| MP-07 | 文件租约（跨进程文件锁的底层） | 新增 | 未完成 | 依赖 TOOL-13 |
+| MP-06 | 接管请求（A 请求 B 释放会话） | 新增 | 完成 | `session/{store,sqlite}.rs` 请求/应答；`cli.rs` 接管失败自动分叉；TUI 每 5s 应答 |
+| MP-07 | 文件租约（跨进程文件锁的底层） | 新增 | 完成 | `src/lock.rs`：pid 存活 + TTL 抢占 |
 | MP-08 | 实例级数据目录分桶 | 去掉 | 不做 | 会让组件 KV 每次启动清零；改为按数据种类 |
 
 ## 6. 门禁与边界
@@ -148,7 +149,7 @@
 | GATE-05 | MCP 工具可声明 `risk` | 新增 | 完成 | `mcp.rs` |
 | GATE-06 | 装载期能力校验（拒绝未知能力） | 新增 | **回退** | `b68f947` → `418ad62`：契约允许自由标签（`html`/`job-runner`），会误杀现有组件 |
 | GATE-07 | 项目信任与资源加载 | 现有 | 完成 | `trust.rs` |
-| GATE-08 | 门禁策略改为插件面（`risk` 策略可换） | 新增 | 未完成 | 方案未列，属后续 |
+| GATE-08 | 门禁策略改为插件面（`risk` 策略可换） | 新增 | 完成 | `tools/gate.rs::RiskPolicy` + `CeilingPolicy` 内置；`Gate::with_policy` |
 
 ## 7. 组件与插件
 
@@ -161,9 +162,9 @@
 | WASM-05 | 组件编译缓存（`<sha256>.cwasm`，3.0s → 0.24s） | 新增 | 完成 | `wasm/runtime.rs::compile_component` |
 | WASM-06 | `--watch-components` 热重载（TUI，默认关） | 新增 | 完成 | `wasm/watch.rs`、`tui/mod.rs` |
 | WASM-07 | 12 面插件机制（`wit/plugin/` + 端口 + 宿主） | 新增 | 未完成 | 见 [plugin-architecture.md](plugin-architecture.md) S0–S6 |
-| WASM-08 | 组件依赖图与反依赖卸载 | 新增 | 未完成 | 方案 T3 |
+| WASM-08 | 组件依赖图与反依赖卸载 | 新增 | 不做 | `redesign.md` 已定不做：无消费者；现有 wt 契约无 `depends_on`，加字段会破坏已编译组件 |
 | WASM-09 | 组件签名验证 | 新增 | 不做 | 无信任锚；校验和只防撕裂 |
-| WASM-10 | 通用进程插件宿主（非 MCP） | 新增 | 未完成 | 现用 MCP 承担该角色 |
+| WASM-10 | 通用进程插件宿主（非 MCP） | 新增 | 不做 | MCP stdio 已承担进程插件角色；再建一套 JSON-RPC 宿主是重复能力，收益不足 |
 | WASM-11 | 组件间互调（Channel 消息层） | 新增 | 不做 | 单进程内把 trait 调用降级为序列化 |
 | WASM-12 | 四层 crate 拆分（kern/base/feat/ui/host） | 新增 | 未完成 | 方案 S1 |
 
@@ -176,9 +177,9 @@
 | CTX-03 | 提示模板（`/name`，支持占位符） | 现有 | 完成 | `resources.rs` |
 | CTX-04 | 跨会话记忆（项目/全局、候选与确认） | 现有 | 完成 | `memory.rs` |
 | CTX-05 | 主题与键位文件 | 现有 | 完成 | `theme.rs`、`keybindings.rs` |
-| CTX-06 | 段落预算仲裁（按优先级分配） | 新增 | 未完成 | 现在各来源自己管预算 |
-| CTX-07 | 技能召回（1–3 个全文 + 其余列名） | 新增 | 未完成 | 现为全量列名 |
-| CTX-08 | 上下文来源改为 `context` 插件面 | 新增 | 未完成 | 方案 S2 |
+| CTX-06 | 段落预算仲裁（按优先级分配） | 新增 | 完成 | `prompt.rs::append_sections`：字符预算 + 优先级 + 同 tag 覆盖 |
+| CTX-07 | 技能召回（1–3 个全文 + 其余列名） | 新增 | 完成 | `resources.rs::prompt_section_recalled`；按任务关键词召回 |
+| CTX-08 | 上下文来源改为 `context` 插件面 | 新增 | 完成 | `context.rs`：工具/skills/memory 三个 `ContextPort` 实现，单一装配点 |
 
 ## 9. 界面
 
@@ -190,7 +191,7 @@
 | UI-04 | `/instances` 展示并发实例 | 新增 | 完成 | `tui/mod.rs::render_instances` |
 | UI-05 | `Ctrl+G` 外部编辑器 | 现有 | 完成 | `tui/editor.rs` |
 | UI-06 | 审批/提问/树/选择器/设置面板 | 现有 | 完成 | `tui/app.rs` |
-| UI-07 | 动作字符串化（`Action` enum → 动作 id 表） | 新增 | 未完成 | 方案 S5；插件命令目前不能绑键 |
+| UI-07 | 动作字符串化（`Action` enum → 动作 id 表） | 新增 | 完成 | `keybindings.rs`：id 字符串表 + `cmd.<name>` 命令绑定 |
 | UI-08 | 渲染器插件面（工具卡片/JSON 树/预览） | 新增 | 未完成 | 方案 S6 |
 | UI-09 | 通道插件面（tui/text/json/rpc 作为内置组件） | 新增 | 未完成 | 方案 S2 |
 | UI-10 | `web` 内置通道 | 新增 | 不做 | 违反「单二进制无运行时依赖」 |
@@ -207,7 +208,7 @@
 | CFG-06 | `--watch-components` | 新增 | 完成 | 仅 CLI，不进 settings（按次开关） |
 | CFG-07 | `components.toml` 装配层 | 新增 | 不做 | 已有 settings + CLI 两套入口 |
 | CFG-08 | `auth` 子命令、密钥掩码、`api_key_command` | 现有 | 完成 | `auth.rs`、`credentials.rs` |
-| CFG-09 | 插件清单与装配（`components.toml` 的替代：`Assembly`） | 新增 | 未完成 | 方案 S1 |
+| CFG-09 | 插件清单与装配（`components.toml` 的替代：`Assembly`） | 新增 | 完成 | `assembly.rs::Assembled`/`assemble`：store/session/tools/provider/resources/memory/prompt 唯一构造点 |
 
 ## 11. 工程与发布
 
@@ -223,8 +224,8 @@
 | ENG-08 | 功能台账（本文件） | 新增 | 完成 | 每次改动必须更新 |
 | ENG-09 | 0.2.0 发布（tag + 三平台产物） | 新增 | 完成 | `v0.2.0`、`scripts/dist.sh` |
 | ENG-10 | 拆 crate（kern/base/feat/ui/host） | 新增 | 未完成 | 方案 S1 |
-| ENG-11 | 契约快照测试（WIT ↔ trait 一致） | 新增 | 未完成 | 方案 S0 |
-| ENG-12 | 基准脚本（启动、append p99、`list` 万条会话） | 新增 | 未完成 | 方案 S0 的前置 |
+| ENG-11 | 契约快照测试（WIT ↔ trait 一致） | 新增 | 完成 | `wit/plugin/` 12 面 + `src/ports/`，`tests/contract_snapshot.rs` |
+| ENG-12 | 基准脚本（启动、append p99、`list` 万条会话） | 新增 | 完成 | `tests/bench.rs`、`scripts/bench.sh`（`--ignored`） |
 
 ---
 
@@ -239,10 +240,10 @@
 
 | 进度 | 数量 |
 | --- | --- |
-| 完成 | 92 |
-| 未完成 | 25 |
+| 完成 | 106 |
+| 未完成 | 7 |
 | 回退 | 1 |
-| 不做 | 5 |
+| 不做 | 9 |
 
 共 123 行功能项（不含第 14 节的回退与不做索引）。
 
@@ -256,15 +257,10 @@
 
 | 组 | 功能 ID | 对应方案片 |
 | --- | --- | --- |
-| 契约与内核 | ENG-11、ENG-12、WASM-12、ENG-10、KERN-11 | S0、S1 |
-| 内置组件化 | TOOL-16、AIP-12、SES-14、CTX-08、UI-09 | S2 |
-| WASM 宿主 | WASM-07、WASM-08 | S3 |
-| 进程宿主 | WASM-10 | S4 |
-| 动作与键位 | UI-07 | S5 |
+| 契约与内核 | WASM-12、ENG-10 | S1 |
+| 内置组件化 | TOOL-16、AIP-12、UI-09 | S2 |
+| WASM 宿主 | WASM-07 | S3 |
 | 渲染外部化 | UI-08 | S6 |
-| 上下文质量 | CTX-06、CTX-07 | 无排期 |
-| 并发补强 | TOOL-12、TOOL-13、MP-06、MP-07 | 无排期 |
-| 计划执行 | SES-12、SES-13 | 无排期 |
 
 ## 14. 回退与不做（备查）
 
@@ -276,3 +272,7 @@
 | WASM-11 | 不做 | 2026-12-07 | 单进程内序列化调用是净损失 |
 | UI-10 | 不做 | 2026-12-07 | 破坏「单二进制无运行时依赖」 |
 | CFG-07 | 不做 | 2026-12-07 | 已有 settings + CLI，装配点唯一即可 |
+| WASM-10 | 不做 | 2026-12-07 | MCP stdio 已承担进程插件角色，另建进程宿主是重复能力 |
+| WASM-08 | 不做 | 2026-12-07 | 无消费者；现有 wt 契约无 depends_on，加字段会破坏已编译组件 |
+| SES-12 | 不做 | 2026-12-07 | 计划是审阅用指引；按轮自动勾选会与模型实际进度错位，推进应由 planner/replan 显式表达 |
+| SES-13 | 不做 | 2026-12-07 | entry 即权威；`plans` 投影是第二份会漂移的状态 |

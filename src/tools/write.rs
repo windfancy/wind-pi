@@ -52,6 +52,9 @@ impl Tool for WriteTool {
             }
             let lock = context.file_lock(&absolute);
             let _guard = lock.lock().await;
+            // A whole-file overwrite also takes the cross-process lease, so it
+            // cannot land between another instance's read and replace.
+            let _lease = crate::lock::acquire(&absolute).await?;
             write_atomically(absolute, args.content.into_bytes()).await?;
             Ok(ToolOutput::ok(format!("Successfully wrote to {}", args.path)))
         })

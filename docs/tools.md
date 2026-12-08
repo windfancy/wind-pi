@@ -39,7 +39,10 @@ pub trait Tool: Send + Sync {
 ## 并发与文件安全
 
 - 同一批 tool call 并发执行（`join_all`），结果按源顺序写回 transcript。
-- `write`/`edit` 在操作前获取按绝对路径的异步锁（`ToolContext::file_lock`），同文件写入串行化。
+- `write`/`edit` 先取按绝对路径的进程内异步锁（`ToolContext::file_lock`），再取跨进程租约
+  （`src/lock.rs`：目标同目录的 `.<name>.wind-pi.lock`，写 pid；持有者已死或锁文件不可解析且过期
+  才可抢占，等待上限 5 秒）。这样两个 wind-pi 实例的「读-改-写」也不会交错。
+- 只读工具（`read`/`grep`/`find`/`ls`）不加锁。
 - 写文件使用同目录临时文件 + rename（`write_atomically`），保留原文件权限；磁盘满或中断不会留下半文件。
 - bash 超时/取消/任务被 drop 时杀整个进程树（Windows Job Object，Unix 进程组）。
 

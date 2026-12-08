@@ -1,0 +1,28 @@
+package wind-pi:plugin@1.0.0;
+
+// 宿主能力面与共同的装载入口。
+//
+// 与 wt 组件的 `host.call` 同构：能力参数是 JSON，宿主按能力白名单、
+// Scope 与审计逐项放行。能力的形状不属于「面契约」，因此不进 types。
+interface host {
+  /// 能力调用（HTTP / TCP / DNS / 存储 / 审计……），成功返回 JSON。
+  call: func(capability: string, method: string, payload: string) -> result<string, string>;
+
+  /// 组件主动发事件，进总线，不拦截。
+  emit: func(topic: string, payload: string);
+
+  /// 日志，不进对话。
+  log: func(level: string, message: string);
+}
+
+record registration {
+  kind: string,
+  handle: u32,
+  priority: u32,
+  version: string,
+}
+
+/// 每个插件唯一的入口：拿配置，返回它导出的面。
+interface init {
+  init: func(config: string) -> result<list<registration>, string>;
+}

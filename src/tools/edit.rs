@@ -69,6 +69,10 @@ async fn run_edit(args: &EditArguments, context: &ToolContext) -> Result<ToolOut
     let absolute = context.resolve(&args.path);
     let lock = context.file_lock(&absolute);
     let _guard = lock.lock().await;
+    // The whole read-modify-write is also held across processes: without this
+    // a second instance can rewrite the file between the read and the replace
+    // and its change is silently lost.
+    let _lease = crate::lock::acquire(&absolute).await?;
 
     let raw = crate::tools::read_text_file(&absolute).await?;
     let (bom, text) = split_bom(&raw);

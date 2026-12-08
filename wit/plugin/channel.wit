@@ -1,0 +1,14 @@
+package wind-pi:plugin@1.0.0;
+
+// 通道要驱动终端或标准流，载体只允许 builtin / proc。
+interface channel {
+  use types.{ui-event, ui-command};
+
+  channel-send: func(handle: u32, event: ui-event) -> result<_, string>;
+
+  channel-receive: func(handle: u32) -> option<ui-command>;
+
+  channel-ready: func(handle: u32) -> bool;
+
+  channel-close: func(handle: u32);
+}

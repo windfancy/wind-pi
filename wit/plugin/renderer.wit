@@ -1,0 +1,12 @@
+package wind-pi:plugin@1.0.0;
+
+// 渲染是数据：行、span、样式。组件不能画终端。
+interface renderer {
+  use types.{render-target, view};
+
+  renderer-matches: func(handle: u32, target: render-target) -> bool;
+
+  renderer-priority: func(handle: u32) -> u32;
+
+  renderer-render: func(handle: u32, target: render-target, width: u16) -> view;
+}

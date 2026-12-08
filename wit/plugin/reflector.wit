@@ -1,0 +1,8 @@
+package wind-pi:plugin@1.0.0;
+
+interface reflector {
+  use types.{turn-facts, verdict};
+
+  /// 每轮出口：接受、重试（附提示）或放弃（附原因）。
+  reflector-after-turn: func(handle: u32, turn: turn-facts) -> verdict;
+}

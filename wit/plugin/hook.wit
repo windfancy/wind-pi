@@ -1,0 +1,11 @@
+package wind-pi:plugin@1.0.0;
+
+// 可拦截事件：串行、可改写、可拒绝。payload 用 string（JSON）：
+// 事件类型会增长，事件内容本来就不是强类型可表达的。
+interface hook {
+  use types.{hook-event, hook-verdict};
+
+  hook-priority: func(handle: u32) -> u32;
+
+  hook-on-event: func(handle: u32, event: hook-event) -> hook-verdict;
+}

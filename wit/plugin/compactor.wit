@@ -1,0 +1,9 @@
+package wind-pi:plugin@1.0.0;
+
+interface compactor {
+  use types.{compact-request};
+
+  compactor-summarize: func(handle: u32, request: compact-request) -> result<string, string>;
+
+  compactor-retain: func(handle: u32, messages: list<string>, keep-recent: u64) -> list<string>;
+}

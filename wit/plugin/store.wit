@@ -1,0 +1,20 @@
+package wind-pi:plugin@1.0.0;
+
+// entry 保持 string（JSONL 行原文），因为「逐字节可导出」是现有承诺。
+interface store {
+  use types.{session-header, session-data, session-summary, instance-row, store-error};
+
+  store-create: func(handle: u32, header: session-header) -> result<string, store-error>;
+
+  store-load: func(handle: u32, id: string) -> result<session-data, store-error>;
+
+  store-append: func(handle: u32, id: string, entry: string, expect-version: u64) -> result<u64, store-error>;
+
+  store-set-leaf: func(handle: u32, id: string, leaf: option<string>, expect-version: u64) -> result<u64, store-error>;
+
+  store-list: func(handle: u32, cwd: string) -> result<list<session-summary>, store-error>;
+
+  store-delete: func(handle: u32, id: string) -> result<_, store-error>;
+
+  store-instances: func(handle: u32) -> list<instance-row>;
+}

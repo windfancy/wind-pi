@@ -1,0 +1,10 @@
+package wind-pi:plugin@1.0.0;
+
+// 命令暴露为动作 id `cmd.<name>`，可被 keybindings.json 绑定。
+interface command {
+  use types.{command-spec, command-outcome};
+
+  command-list: func(handle: u32) -> list<command-spec>;
+
+  command-run: func(handle: u32, name: string, args: string) -> command-outcome;
+}

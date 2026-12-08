@@ -1,0 +1,15 @@
+package wind-pi:plugin@1.0.0;
+
+interface provider {
+  use types.{model-info, provider-request, chunk};
+
+  // 拉取式流：宿主一次要一批，逐 token 跨界太贵。
+  resource stream {
+    next: func(max: u32) -> list<chunk>;
+    close: func();
+  }
+
+  provider-models: func(handle: u32, base-url: string) -> list<model-info>;
+
+  provider-start: func(handle: u32, request: provider-request) -> result<own<stream>, string>;
+}

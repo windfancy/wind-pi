@@ -47,6 +47,10 @@
 - 网络盘（SMB/NFS）上 WAL 不可靠，那种场景用 `--store jsonl`。
 - 每次写入同时留一行 `events`（实例 id、会话、时间），`sessions.owner_token` 记最后一次写者；
   `/instances` 据此列出最近 5 分钟内写过库的进程。旧库在打开时自动补上这一列和这张表。
+- 打开会话时写一条 `session_announce`（关闭写 `session_release`）。别的实例要打开同一会话时
+  先写 `takeover_request` 并等 2 秒：持有者接受则继续，拒绝或超时才分叉。TUI 每 5 秒应答一次，
+  接受只是撤回登记——之后在本实例继续写会触发 `Diverged`，照样分叉，不会丢工作。
+  schema v3 给 `events` 补了 `payload` 列，旧库打开时自动迁移。
 
 ## 文件格式
 

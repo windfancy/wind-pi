@@ -47,7 +47,7 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `--append-system-prompt <text>` | 追加系统提示词内容（可重复） |
 | `-nc, --no-context-files` | 不加载 AGENTS.md / CLAUDE.md |
 | `--font-size <px>` | 经典 Windows 控制台字体高度；Windows Terminal 由终端管理 |
-| `--max-turns <n>` | 单个 prompt 的最大工具轮数；0 = 不限制（默认） |
+| `--max-turns <n>` | 单个 prompt 的最大工具轮数；0 = 不限制（默认）。到上限后注入收尾提示，再给一次不带工具的收尾轮 |
 | `--context-tokens <n>` | 请求 token 窗口；覆盖模型目录，0 关闭裁剪与压缩 |
 
 ### 会话

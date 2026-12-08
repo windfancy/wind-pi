@@ -16,11 +16,56 @@ pub enum Admission {
     Deny(ToolOutput),
 }
 
+/// How much risk may run without asking.
+///
+/// The built-in policy is the `--allow-risk` ceiling raised by session grants;
+/// another policy (a plugin's, for example) is plugged in through
+/// [`Gate::with_policy`] and changes only this decision, never the audit or
+/// the approval panel.
+pub trait RiskPolicy: Send + Sync {
+    /// The highest rank that runs without a fresh approval for `tool`.
+    fn permitted_rank(&self, tool: &str, grants: &Grants) -> u8;
+}
+
+/// The built-in ceiling: the configured limit, raised per tool or for the whole
+/// session by grants.
+pub struct CeilingPolicy {
+    pub limit: RiskLevel,
+}
+
+impl RiskPolicy for CeilingPolicy {
+    fn permitted_rank(&self, tool: &str, grants: &Grants) -> u8 {
+        if grants.allows_tool(tool) {
+            return RiskLevel::Critical.rank();
+        }
+        let raised = grants
+            .ceiling()
+            .and_then(|text| RiskLevel::parse(&text))
+            .map(RiskLevel::rank)
+            .unwrap_or(0);
+        self.limit.rank().max(raised)
+    }
+}
+
 /// Decides one call, borrowing the run's grants and approval channel.
 pub struct Gate<'a> {
-    limit: RiskLevel,
+    policy: Policy<'a>,
     grants: &'a Grants,
     approval: Option<&'a ApprovalHandle>,
+}
+
+enum Policy<'a> {
+    Ceiling(RiskLevel),
+    Custom(&'a dyn RiskPolicy),
+}
+
+impl Policy<'_> {
+    fn permitted_rank(&self, tool: &str, grants: &Grants) -> u8 {
+        match self {
+            Self::Ceiling(limit) => CeilingPolicy { limit: *limit }.permitted_rank(tool, grants),
+            Self::Custom(policy) => policy.permitted_rank(tool, grants),
+        }
+    }
 }
 
 impl<'a> Gate<'a> {
@@ -30,25 +75,28 @@ impl<'a> Gate<'a> {
         approval: Option<&'a ApprovalHandle>,
     ) -> Self {
         Self {
-            limit,
+            policy: Policy::Ceiling(limit),
             grants,
             approval,
         }
     }
 
-    /// The highest level that runs without a fresh approval: the configured
-    /// limit, raised by anything the user granted for this session.
-    fn permitted_rank(&self, tool: &str) -> u8 {
-        if self.grants.allows_tool(tool) {
-            return RiskLevel::Critical.rank();
+    /// Builds a gate around a replacement policy.
+    pub fn with_policy(
+        policy: &'a dyn RiskPolicy,
+        grants: &'a Grants,
+        approval: Option<&'a ApprovalHandle>,
+    ) -> Self {
+        Self {
+            policy: Policy::Custom(policy),
+            grants,
+            approval,
         }
-        let raised = self
-            .grants
-            .ceiling()
-            .and_then(|text| RiskLevel::parse(&text))
-            .map(RiskLevel::rank)
-            .unwrap_or(0);
-        self.limit.rank().max(raised)
+    }
+
+    /// The highest level that runs without a fresh approval for `tool`.
+    fn permitted_rank(&self, tool: &str) -> u8 {
+        self.policy.permitted_rank(tool, self.grants)
     }
 
     /// Whether the call may run, asking the panel when it may not.
@@ -237,6 +285,44 @@ mod tests {
             }
             Admission::Allow => panic!("the panel denied the call"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_replacement_policy_decides_instead_of_the_ceiling() {
+        struct Nothing;
+        impl RiskPolicy for Nothing {
+            fn permitted_rank(&self, _tool: &str, _grants: &Grants) -> u8 {
+                0
+            }
+        }
+        struct Everything;
+        impl RiskPolicy for Everything {
+            fn permitted_rank(&self, _tool: &str, _grants: &Grants) -> u8 {
+                RiskLevel::Critical.rank()
+            }
+        }
+
+        let grants = Grants::new();
+        let cancel = CancellationToken::new();
+        let nothing = Nothing;
+        let gate = Gate::with_policy(&nothing, &grants, None);
+        match gate
+            .admit("read", RiskLevel::Low, "read a file", &arguments(), &cancel)
+            .await
+        {
+            Admission::Deny(output) => {
+                assert!(output.text.contains("--allow-risk low"), "{}", output.text)
+            }
+            Admission::Allow => panic!("the policy permits nothing"),
+        }
+
+        let everything = Everything;
+        let gate = Gate::with_policy(&everything, &grants, None);
+        assert!(matches!(
+            gate.admit("bash", RiskLevel::Critical, "run", &arguments(), &cancel)
+                .await,
+            Admission::Allow
+        ));
     }
 
     #[tokio::test]

@@ -73,6 +73,21 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// One process's request to take a session over from its current holder.
+///
+/// Only a shared backend can route these; the file backend has no place to
+/// record them and the default methods below return "not supported".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeoverRequest {
+    /// Backend row id, used to match the answer.
+    pub seq: i64,
+    pub session: SessionId,
+    /// The instance asking for the session.
+    pub requester: String,
+    /// The instance holding it when the request was made.
+    pub holder: String,
+}
+
 /// Persistence for sessions. Implementations must be usable from several
 /// threads at once.
 pub trait SessionStore: Send + Sync {
@@ -110,5 +125,49 @@ pub trait SessionStore: Send + Sync {
     /// The JSONL backend has no shared state to read and returns nothing.
     fn instances(&self) -> Result<Vec<InstanceRow>> {
         Ok(Vec::new())
+    }
+
+    /// This instance's id, when the backend has one.
+    fn instance_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Announces that this instance has `id` open.
+    fn announce_session(&self, _id: &SessionId) -> Result<()> {
+        Ok(())
+    }
+
+    /// Withdraws this instance's announcement.
+    fn release_session(&self, _id: &SessionId) -> Result<()> {
+        Ok(())
+    }
+
+    /// The instance that announced it holds `id`, if the announcement is fresh.
+    fn session_holder(&self, _id: &SessionId) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Asks the holder to release `id`. `None` when no other instance holds it.
+    fn request_takeover(
+        &self,
+        _id: &SessionId,
+        _requester: &str,
+    ) -> Result<Option<TakeoverRequest>> {
+        Ok(None)
+    }
+
+    /// Whether the holder accepted or refused a request, once it answered.
+    fn takeover_answer(&self, _seq: i64) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
+    /// The oldest unanswered request for this instance on `id`.
+    fn pending_takeover(&self, _id: &SessionId) -> Result<Option<TakeoverRequest>> {
+        Ok(None)
+    }
+
+    /// Answers a request; accepting also withdraws the holder's announcement.
+    fn answer_takeover(&self, _request: &TakeoverRequest, _accept: bool) -> Result<()> {
+        Ok(())
     }
 }

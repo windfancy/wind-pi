@@ -5,9 +5,9 @@
 **0.2.0** · MIT · Rust 1.92+ · Windows / Linux / macOS
 
 - **一个循环**：流式输出 + 工具调用，助手消息里的 tool call 与 tool result 严格一一对应。
-- **八个内置工具**（Windows 上另有 `powershell`）：`read` `write` `edit` `grep` `find` `ls` `bash` `ask_question`，同批调用并发执行，同一文件的写入串行化。
+- **八个内置工具**（Windows 上另有 `powershell`）：`read` `write` `edit` `grep` `find` `ls` `bash` `ask_question`，同批调用并发执行；同一文件的写入先过进程内锁，再过跨进程文件租约（`.<name>.wind-pi.lock`），两个实例也不会交错读改写。
 - **国内模型开箱可用**：内置 DeepSeek / 阿里云百炼(通义千问) / 智谱 GLM / 月之暗面 Kimi / 火山方舟(豆包) / 腾讯混元 / 百度千帆(文心) / 讯飞星火 / 硅基流动 / MiniMax / 阶跃星辰 共 11 家预设，统一走 OpenAI 兼容接口；协议层仍保留 Anthropic Messages、Google Generative AI、Amazon Bedrock Converse 以便复用。
-- **会话可插、多开不串**：默认 SQLite（`--store jsonl` 回到一文件一会话）；多个实例同时写靠版本号比较，撞车自动分叉并提示，`/instances` 看得到谁在写。
+- **会话可插、多开不串**：默认 SQLite（`--store jsonl` 回到一文件一会话）；多个实例同时写靠版本号比较，撞车自动分叉并提示；打开别人正在用的会话会先请求接管，拒绝或超时同样自动分叉；`/instances` 看得到谁在写。
 - **三种输出模式**：交互 TUI、一次性文本、`json` / `rpc` 供程序调用。
 - **可扩展**：WASM 组件工具（带 Scope 与风险审批、编译缓存、运行期热重载）、MCP 服务器、skills / 提示模板 / 主题 / 键位，全部是普通文件。
 
@@ -272,7 +272,7 @@ wind-pi config set api-key-command 'gh auth token'
 <工作目录>/sessions/2026-01-01_09-30-15_a1b2c3d4.jsonl   # --store jsonl
 ```
 
-`wind-pi sessions import` 把旧的 JSONL 目录搬进库（幂等，已有 id 跳过）；库为空而目录里还有 JSONL 时，首次启动会提醒。多个实例同时写同一个会话不会互相覆盖：后写的一方拿到 `Diverged`，自动分叉到对方的分支并提示新会话 id。`/instances` 列出最近 5 分钟内写过库的进程。
+`wind-pi sessions import` 把旧的 JSONL 目录搬进库（幂等，已有 id 跳过）；库为空而目录里还有 JSONL 时，首次启动会提醒。多个实例同时写同一个会话不会互相覆盖：后写的一方拿到 `Diverged`，自动分叉到对方的分支并提示新会话 id。打开别的实例已登记的会话时，先发接管请求：对方 2 秒内接受则继续，拒绝或无应答就分叉；交互界面每 5 秒自动应答一次。`/instances` 列出最近 5 分钟内写过库的进程。
 
 ```bash
 wind-pi --continue          # 当前目录最近的会话
@@ -369,7 +369,7 @@ src/
 几处刻意的设计：
 
 - **单一事件流**：`AgentEvent` 是 TUI、一次性输出、`json` 与 `rpc` 的公共输入，界面不各自解释协议。
-- **同批并发、同文件串行**：一批 tool call 并发跑，写同一文件时用文件锁排队，避免互相覆盖。
+- **同批并发、同文件串行**：一批 tool call 并发跑，写同一文件时用进程内锁排队，外面再套一层跨进程租约（pid 存活探测 + TTL 抢占），避免两个实例交错读改写。
 - **截断有据**：读文件和命令输出都走同一套 `truncate`，明确告诉模型是行数还是字节截断、怎么续读。
 - **配置分层**：内置默认 → 全局 → 项目 → 环境变量 → 命令行，越靠后越优先，项目层需要信任才生效。
 - **存储与界面解耦**：会话读写走 `SessionStore`，换后端（SQLite / JSONL）不动会话树语义、导出格式与 TUI。

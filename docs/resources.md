@@ -33,6 +33,11 @@ Read the diff, list findings by severity, and propose fixes.
 
 - `name` 缺省时用目录名（`skills/review/SKILL.md` → `review`）或文件名。
 - `description` 进入 system prompt 的 `<skills>` 段，模型据此决定是否加载。
+- 召回：首个任务提交时按关键词把最多 3 个匹配的 skill 全文注入 `<skills>`
+  （`<skill name="…">` 块），其余仍只列一行名字与描述；没有匹配或还没有任务时
+  退回全量列名。关键词是长度 ≥3 的英文词（去掉停用词）与中文二字窗口。
+- 系统提示的附加段（工具、skills、memory）有总字符预算：上下文窗口的 1/8
+  （按 4 字符/token 估算），放不下的段整段丢弃，工具段优先保留。
 - 用户执行 `/skill:review` 时，正文作为 user 消息注入；没有额外工具。
 - `/skills` 列出已加载的 skills 与模板；输入 `/` 时补全列表里也能看到。
 
@@ -85,6 +90,8 @@ Commit the staged changes in {cwd}. Extra instructions: {args}
 
 - 空数组禁用该动作。
 - 未知动作、无法解析的键会打印 warning，默认键保留。
+- 任何无参命令都可绑为 `cmd.<name>`（`cmd.plan`、`cmd.instances`、`cmd.compact`…），与内置动作同一张表；
+  带参数的命令（`/cd`、`/tools on|off`）不在此列。命令绑定在普通字符输入之前生效。
 - `/hotkeys` 显示当前生效的键。
 - 可用动作：`app.interrupt`、`app.quit`、`app.tools.expand`、`app.model.cycleForward`、
   `app.model.cycleBackward`、`app.thinking.cycle`、

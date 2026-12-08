@@ -11,6 +11,39 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
+/// Slash commands that take no argument, exposed as `cmd.<name>`.
+///
+/// A key has nowhere to put an argument, so `/cd` and `/tools on|off` are not
+/// listed. Binding one of these ids runs the command exactly as typing it.
+pub const BINDABLE_COMMANDS: &[(&str, &str)] = &[
+    ("help", "show the command list"),
+    ("plan", "show the current plan"),
+    ("instances", "list instances that wrote recently"),
+    ("tree", "show the session tree"),
+    ("tools", "list tools"),
+    ("components", "list components"),
+    ("memory", "show memory"),
+    ("skills", "list skills and templates"),
+    ("compact", "compact the transcript now"),
+    ("new", "start a new session"),
+    ("resume", "open the session picker"),
+    ("reload", "reload settings, resources, and keybindings"),
+    ("fork", "fork the session at the current leaf"),
+    ("clone", "copy the session"),
+    ("share", "share the session as a gist"),
+    ("trust", "show the trust state"),
+    ("hotkeys", "show the current key bindings"),
+    ("quit", "exit"),
+];
+
+/// Whether a slash command can be bound: it takes no argument.
+pub fn bindable_command(name: &str) -> Option<&'static str> {
+    BINDABLE_COMMANDS
+        .iter()
+        .find(|(command, _)| *command == name)
+        .map(|(command, _)| *command)
+}
+
 /// An application action that can be bound to a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -169,10 +202,12 @@ impl KeyStroke {
     }
 }
 
-/// The stroke table, defaults plus `keybindings.json` overrides.
+/// The stroke table, defaults plus `keybindings.json` overrides. Keys are
+/// action ids, so a command (`cmd.<name>`) binds the same way a built-in
+/// action does.
 #[derive(Debug, Clone)]
 pub struct KeyBindings {
-    map: HashMap<Action, Vec<KeyStroke>>,
+    map: HashMap<String, Vec<KeyStroke>>,
 }
 
 impl Default for KeyBindings {
@@ -183,23 +218,29 @@ impl Default for KeyBindings {
 
 impl KeyBindings {
     pub fn defaults() -> Self {
-        let mut map = HashMap::new();
         let parse = |text: &str| KeyStroke::parse(text).expect("default strokes parse");
-        map.insert(Action::Interrupt, vec![parse("esc")]);
-        map.insert(Action::Quit, vec![parse("ctrl+d")]);
-        map.insert(Action::ToolsExpand, vec![parse("ctrl+o")]);
-        map.insert(Action::ModelForward, vec![parse("ctrl+p")]);
-        map.insert(Action::ModelBackward, vec![parse("ctrl+shift+p")]);
-        map.insert(Action::ThinkingCycle, vec![parse("shift+tab")]);
-        map.insert(Action::TranscriptClear, vec![parse("ctrl+l")]);
+        let mut map = HashMap::new();
+        let mut bind = |action: Action, strokes: &[&str]| {
+            map.insert(
+                action.id().to_string(),
+                strokes.iter().map(|text| parse(text)).collect(),
+            );
+        };
+        bind(Action::Interrupt, &["esc"]);
+        bind(Action::Quit, &["ctrl+d"]);
+        bind(Action::ToolsExpand, &["ctrl+o"]);
+        bind(Action::ModelForward, &["ctrl+p"]);
+        bind(Action::ModelBackward, &["ctrl+shift+p"]);
+        bind(Action::ThinkingCycle, &["shift+tab"]);
+        bind(Action::TranscriptClear, &["ctrl+l"]);
         // Ctrl+G rather than a chord: a stroke table has no `ctrl+x ctrl+e`,
         // and this is the key hands-off editors have used for the same job.
-        map.insert(Action::ExternalEditor, vec![parse("ctrl+g")]);
-        map.insert(Action::ScrollPageUp, vec![parse("pageup")]);
-        map.insert(Action::ScrollPageDown, vec![parse("pagedown")]);
-        map.insert(Action::ScrollLineUp, vec![parse("ctrl+up")]);
-        map.insert(Action::ScrollLineDown, vec![parse("ctrl+down")]);
-        map.insert(Action::QueueTakeBack, vec![parse("alt+up")]);
+        bind(Action::ExternalEditor, &["ctrl+g"]);
+        bind(Action::ScrollPageUp, &["pageup"]);
+        bind(Action::ScrollPageDown, &["pagedown"]);
+        bind(Action::ScrollLineUp, &["ctrl+up"]);
+        bind(Action::ScrollLineDown, &["ctrl+down"]);
+        bind(Action::QueueTakeBack, &["alt+up"]);
         Self { map }
     }
 
@@ -220,10 +261,10 @@ impl KeyBindings {
             return (bindings, warnings);
         };
         for (id, value) in entries {
-            let Some(action) = Action::parse(id) else {
+            if !known_action(id) {
                 warnings.push(format!("unknown keybinding action: {id}"));
                 continue;
-            };
+            }
             let texts: Vec<String> = match value {
                 Value::String(text) => vec![text.clone()],
                 Value::Array(items) => items
@@ -236,7 +277,7 @@ impl KeyBindings {
                 }
             };
             if texts.is_empty() {
-                bindings.map.remove(&action);
+                bindings.map.remove(id);
                 continue;
             }
             let mut strokes = Vec::new();
@@ -250,15 +291,37 @@ impl KeyBindings {
                 warnings.push(format!("{id}: no usable keys, default kept"));
                 continue;
             }
-            bindings.map.insert(action, strokes);
+            bindings.map.insert(id.clone(), strokes);
         }
         (bindings, warnings)
     }
 
     pub fn matches(&self, action: Action, key: &KeyEvent) -> bool {
+        self.matches_id(action.id(), key)
+    }
+
+    /// Like [`matches`](Self::matches), for an id that may name a command.
+    pub fn matches_id(&self, id: &str, key: &KeyEvent) -> bool {
         self.map
-            .get(&action)
+            .get(id)
             .is_some_and(|strokes| strokes.iter().any(|stroke| stroke.matches(key)))
+    }
+
+    /// The command bound to `key`, if any: the name in a `cmd.<name>` id.
+    ///
+    /// Sorted so two commands on one key always resolve the same way.
+    pub fn command(&self, key: &KeyEvent) -> Option<&str> {
+        let mut ids: Vec<&String> = self
+            .map
+            .iter()
+            .filter(|(id, strokes)| {
+                id.starts_with("cmd.") && strokes.iter().any(|stroke| stroke.matches(key))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        ids.first()
+            .and_then(|id| id.strip_prefix("cmd."))
     }
 
     /// One line per action, for `/hotkeys`.
@@ -266,18 +329,27 @@ impl KeyBindings {
         let mut lines: Vec<String> = self
             .map
             .iter()
-            .map(|(action, strokes)| {
+            .map(|(id, strokes)| {
                 let keys = strokes
                     .iter()
                     .map(KeyStroke::describe)
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("  {:<28} {keys}", action.id())
+                format!("  {id:<28} {keys}")
             })
             .collect();
         lines.sort();
         lines
     }
+}
+
+/// Whether `id` names an action that can be bound: a built-in action or a
+/// command that takes no argument.
+fn known_action(id: &str) -> bool {
+    Action::parse(id).is_some()
+        || id
+            .strip_prefix("cmd.")
+            .is_some_and(|name| bindable_command(name).is_some())
 }
 
 /// Parses `f1`..`f24` into a function-key code. A bare `f` is not a function
@@ -337,6 +409,40 @@ mod tests {
         let lines = bindings.describe();
         assert!(lines.iter().any(|line| line.contains("app.tools.expand")));
         assert!(lines.iter().any(|line| line.contains("ctrl+o")));
+    }
+
+    #[test]
+    fn a_command_can_be_bound_to_a_key() {
+        let dir = crate::test_support::temp_dir("keybindings-command");
+        let path = dir.join("keybindings.json");
+        std::fs::write(&path, r#"{"cmd.plan": "ctrl+t"}"#).unwrap();
+        let (bindings, warnings) = KeyBindings::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let key = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(bindings.command(&key), Some("plan"));
+        assert!(
+            bindings
+                .describe()
+                .iter()
+                .any(|line| line.contains("cmd.plan"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_command_warns_and_is_not_bound() {
+        let dir = crate::test_support::temp_dir("keybindings-command-bad");
+        let path = dir.join("keybindings.json");
+        std::fs::write(&path, r#"{"cmd.nope": "ctrl+y"}"#).unwrap();
+        let (bindings, warnings) = KeyBindings::load(&path);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("cmd.nope"));
+        assert!(
+            bindings
+                .command(&KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

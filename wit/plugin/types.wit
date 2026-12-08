@@ -1,0 +1,185 @@
+package wind-pi:plugin@1.0.0;
+
+// 跨面共享的数据形状。
+//
+// 每个面只 use 自己用到的类型；record 里凡是「结构随上游演进」的字段
+// （消息、参数、工具声明）都保持 string（JSON），避免契约跟着协议走。
+interface types {
+  enum risk-tier {
+    none,
+    low,
+    medium,
+    high,
+    critical,
+  }
+
+  record tool-spec {
+    id: string,
+    description: string,
+    parameters: string,
+  }
+
+  record tool-call {
+    id: string,
+    arguments: string,
+  }
+
+  record tool-reply {
+    content: string,
+    is-error: bool,
+  }
+
+  enum chunk-kind {
+    text,
+    thinking,
+    tool-call,
+    done,
+  }
+
+  record chunk {
+    kind: chunk-kind,
+    text: string,
+  }
+
+  record model-info {
+    id: string,
+    context-window: u64,
+  }
+
+  record provider-request {
+    model: string,
+    messages: string,
+    tools: string,
+  }
+
+  record session-header {
+    id: string,
+    cwd: string,
+    title: string,
+  }
+
+  record session-data {
+    id: string,
+    entries: list<string>,
+    leaf: option<string>,
+    version: u64,
+  }
+
+  record session-summary {
+    id: string,
+    label: string,
+    updated-at: u64,
+  }
+
+  enum store-error {
+    not-found,
+    version-conflict,
+    io,
+  }
+
+  record instance-row {
+    session-id: string,
+    owner: string,
+    heartbeat: u64,
+  }
+
+  record context-input {
+    cwd: string,
+    model: string,
+    budget: u64,
+  }
+
+  record section {
+    id: string,
+    content: string,
+    priority: u8,
+    tag: option<string>,
+  }
+
+  record compact-request {
+    summary: string,
+  }
+
+  record objective {
+    text: string,
+  }
+
+  record turn-facts {
+    turn: u64,
+    stop-reason: string,
+  }
+
+  variant verdict {
+    accept,
+    retry(string),
+    abandon(string),
+  }
+
+  record budget-state {
+    turns: u64,
+    max-turns: u64,
+    used-tokens: u64,
+    budget-tokens: u64,
+  }
+
+  variant budget-action {
+    continue,
+    wind-down(string),
+    stop(string),
+  }
+
+  record ui-event {
+    kind: string,
+    text: string,
+  }
+
+  variant ui-command {
+    submit(string),
+    cancel,
+    quit,
+  }
+
+  record render-target {
+    kind: string,
+    text: string,
+  }
+
+  record span {
+    text: string,
+    bold: bool,
+    dim: bool,
+  }
+
+  record row {
+    spans: list<span>,
+    indent: u8,
+  }
+
+  record view {
+    rows: list<row>,
+  }
+
+  record command-spec {
+    name: string,
+    description: string,
+  }
+
+  variant command-outcome {
+    done(string),
+    error(string),
+  }
+
+  variant hook-event {
+    tool-call(string),
+    tool-result(string),
+    before-request(string),
+    after-turn(string),
+    before-compact(string),
+  }
+
+  variant hook-verdict {
+    allow,
+    modify(string),
+    deny(string),
+  }
+}

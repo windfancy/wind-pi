@@ -54,7 +54,8 @@ Options:
       --system-prompt <text>        Override the system prompt
       --append-system-prompt <text> Append text to the system prompt (repeatable)
   -nc, --no-context-files          Do not load AGENTS.md / CLAUDE.md
-      --max-turns <n>     Tool-calling turns per prompt (0 = unlimited)
+      --max-turns <n>     Tool-calling turns per prompt (0 = unlimited). At the
+                          limit the model gets one final turn without tools
       --skill <path>      Load an extra skill file or directory (repeatable)
       --prompt-template <path>
                           Load an extra prompt template file or directory

@@ -1,0 +1,17 @@
+package wind-pi:plugin@1.0.0;
+
+interface tool {
+  use types.{tool-spec, tool-call, tool-reply, risk-tier};
+
+  /// 本插件提供的工具。空列表表示不是工具来源。
+  tool-list: func(handle: u32) -> list<tool-spec>;
+
+  /// 唯一有副作用的入口；未知工具返回错误。
+  tool-call: func(handle: u32, call: tool-call) -> result<tool-reply, string>;
+
+  /// 参数级风险判定，审批前必调。
+  tool-risk: func(handle: u32, call: tool-call) -> risk-tier;
+
+  /// 装载探针用的无副作用摘要。
+  tool-summary: func(handle: u32) -> string;
+}

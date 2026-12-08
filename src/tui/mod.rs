@@ -108,6 +108,13 @@ pub async fn run(input: TuiSession) -> Result<()> {
     };
     let initial_font = settings.font_size;
     let mut app = App::new(settings, config.cwd.clone(), Settings::default_path());
+    // Announce before the first frame: another instance opening the same
+    // session asks this one before it takes over.
+    if let Some(session) = &session_state.session
+        && let Err(error) = session.lock().expect("session lock").announce()
+    {
+        eprintln!("wind-pi: warning: could not announce the session: {error:#}");
+    }
     app.set_resources(resources);
     app.set_memory(memory);
     app.mcp = mcp;
@@ -210,6 +217,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
     // event pays for a full transcript re-layout even when nothing on screen
     // moved.
     let mut redraw = true;
+    let mut last_takeover = Instant::now();
     loop {
         if redraw {
             terminal.apply_font(app.settings.font_size)?;
@@ -459,13 +467,14 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                         prompt.push_str("\n\n");
                                         prompt.push_str(extra);
                                     }
-                                    crate::prompt::append_sections(
+                                    crate::context::append_system_sections(
                                         &mut prompt,
-                                        [
-                                            app.resources.prompt_section(),
-                                            session_state.tools.prompt_section(),
-                                            app.memory_section(),
-                                        ],
+                                        &app.resources,
+                                        &session_state.tools,
+                                        &app.memory,
+                                        app.settings.memory.inject_chars,
+                                        app.recall_query.as_deref(),
+                                        app.settings.context_budget(),
                                     );
                                     session_state.system_prompt = prompt;
                                     app.push_notice(format!(
@@ -521,6 +530,13 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                         }
                         Action::Submit { text, images } => {
+                            // The prompt is built before any message exists, so
+                            // the first submission is the first moment a task is
+                            // known: recall the skills that match it, then run.
+                            if session_state.context.lock().await.messages.is_empty() {
+                                app.recall_query = Some(text.clone());
+                                rebuild_prompt(&mut app, &mut session_state, &config);
+                            }
                             session_state.spawn(&mut app, text, images)
                         }
                         Action::ExternalEditor => {
@@ -781,13 +797,14 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                             });
                                         // A session file predating the sections
                                         // would otherwise resume without them.
-                                        crate::prompt::append_sections(
+                                        crate::context::append_system_sections(
                                             &mut system_prompt,
-                                            [
-                                                app.resources.prompt_section(),
-                                                session_state.tools.prompt_section(),
-                                                app.memory_section(),
-                                            ],
+                                            &app.resources,
+                                            &session_state.tools,
+                                            &app.memory,
+                                            app.settings.memory.inject_chars,
+                                            app.recall_query.as_deref(),
+                                            app.settings.context_budget(),
                                         );
                                         *session.lock().expect("session lock") = manager;
                                         *session_state.context.lock().await =
@@ -828,13 +845,14 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                                 &context_files,
                                             )
                                         });
-                                    crate::prompt::append_sections(
+                                    crate::context::append_system_sections(
                                         &mut system_prompt,
-                                        [
-                                            app.resources.prompt_section(),
-                                            session_state.tools.prompt_section(),
-                                            app.memory_section(),
-                                        ],
+                                        &app.resources,
+                                        &session_state.tools,
+                                        &app.memory,
+                                        app.settings.memory.inject_chars,
+                                        app.recall_query.as_deref(),
+                                        app.settings.context_budget(),
                                     );
                                     if let Some(session) = &session_state.session {
                                         *session.lock().expect("session lock") = manager;
@@ -1012,13 +1030,51 @@ pub async fn run(input: TuiSession) -> Result<()> {
                 // keystroke lands instead of being swallowed.
                 terminal.assert_input_mode();
                 redraw = app.running;
+                if last_takeover.elapsed() >= Duration::from_secs(5) {
+                    last_takeover = Instant::now();
+                    answer_pending_takeover(&mut app, &session_state);
+                }
             }
         }
         if app.should_quit {
             break;
         }
     }
+    if let Some(session) = &session_state.session {
+        let _ = session.lock().expect("session lock").release();
+    }
     Ok(())
+}
+
+/// Answers a takeover request from another instance.
+///
+/// Accepting only withdraws this instance's announcement: the session stays
+/// loaded here, and a later edit forks it through the version check, so the
+/// other instance continues without either side losing work.
+fn answer_pending_takeover(app: &mut App, session_state: &Session) {
+    let Some(session) = &session_state.session else {
+        return;
+    };
+    let pending = session.lock().expect("session lock").pending_takeover();
+    match pending {
+        Ok(Some(request)) => {
+            let answered = session
+                .lock()
+                .expect("session lock")
+                .answer_takeover(&request, true);
+            match answered {
+                Ok(()) => app.push_notice(format!(
+                    "instance {} asked for this session; it may take over (a later edit here forks)",
+                    request.requester
+                )),
+                Err(error) => {
+                    app.push_error(format!("could not answer the takeover request: {error:#}"))
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => app.push_error(format!("could not check for takeover requests: {error:#}")),
+    }
 }
 
 /// Owns the terminal and restores it on drop, including on errors and panics.
@@ -1531,13 +1587,14 @@ fn rebuild_prompt(app: &mut App, session_state: &mut Session, config: &Config) {
         prompt.push_str("\n\n");
         prompt.push_str(extra);
     }
-    crate::prompt::append_sections(
+    crate::context::append_system_sections(
         &mut prompt,
-        [
-            app.resources.prompt_section(),
-            session_state.tools.prompt_section(),
-            app.memory_section(),
-        ],
+        &app.resources,
+        &session_state.tools,
+        &app.memory,
+        app.settings.memory.inject_chars,
+        app.recall_query.as_deref(),
+        app.settings.context_budget(),
     );
     session_state.system_prompt = prompt;
 }
@@ -1943,13 +2000,14 @@ fn reload_environment(
     // Reload is how a hand-edited memory file gets picked up, so it has to
     // happen before the section is rendered below.
     app.set_memory(load_memory(config, &app.cwd));
-    crate::prompt::append_sections(
+    crate::context::append_system_sections(
         &mut prompt,
-        [
-            resources.prompt_section(),
-            session_state.tools.prompt_section(),
-            app.memory_section(),
-        ],
+        &resources,
+        &session_state.tools,
+        &app.memory,
+        app.settings.memory.inject_chars,
+        app.recall_query.as_deref(),
+        app.settings.context_budget(),
     );
     app.set_resources(resources);
 

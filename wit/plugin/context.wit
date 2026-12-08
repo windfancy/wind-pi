@@ -1,0 +1,9 @@
+package wind-pi:plugin@1.0.0;
+
+interface context {
+  use types.{context-input, section};
+
+  /// 每轮请求前的上下文来源。宿主按 priority 排序、预算裁剪、
+  /// 同 tag 后者覆盖前者。
+  context-build: func(handle: u32, input: context-input) -> list<section>;
+}

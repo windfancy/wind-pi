@@ -172,6 +172,74 @@ impl Resources {
         Some(text)
     }
 
+    /// The system-prompt section, recalling the skills that match `query`.
+    ///
+    /// Up to [`RECALL_LIMIT`] matching skills carry their full body; the rest
+    /// stay one line each. Without a query (a session restored before any
+    /// task), or when nothing matches, the section lists names only, as
+    /// before: a wrong recall costs prompt tokens without helping.
+    pub fn prompt_section_recalled(&self, query: Option<&str>) -> Option<String> {
+        if self.skills.is_empty() {
+            return None;
+        }
+        let query = query.map(str::trim).filter(|query| !query.is_empty());
+        let Some(query) = query else {
+            return self.prompt_section();
+        };
+        let query_words = keywords(query);
+        if query_words.is_empty() {
+            return self.prompt_section();
+        }
+        let mut scored: Vec<(&Skill, usize)> = self
+            .skills
+            .values()
+            .filter_map(|skill| {
+                let text = format!("{} {}", skill.name, skill.description);
+                let score = query_words.intersection(&keywords(&text)).count();
+                (score > 0).then_some((skill, score))
+            })
+            .collect();
+        if scored.is_empty() {
+            return self.prompt_section();
+        }
+        scored.sort_by(|(a, score_a), (b, score_b)| {
+            score_b.cmp(score_a).then_with(|| a.name.cmp(&b.name))
+        });
+        let recalled: Vec<&Skill> = scored
+            .iter()
+            .take(RECALL_LIMIT)
+            .map(|(skill, _)| *skill)
+            .collect();
+
+        let mut text = String::from("<skills>\n");
+        text.push_str(
+            "Load a skill with /skill:<name> when its description matches the task.\n",
+        );
+        text.push_str("Recalled for this task (full text):\n");
+        for skill in &recalled {
+            text.push_str(&format!("<skill name=\"{}\">\n", skill.name));
+            text.push_str(skill.body.trim());
+            text.push_str("\n</skill>\n");
+        }
+        let others: Vec<&Skill> = self
+            .skills
+            .values()
+            .filter(|skill| !recalled.iter().any(|recalled| recalled.name == skill.name))
+            .collect();
+        if !others.is_empty() {
+            text.push_str("Other skills:\n");
+            for skill in others {
+                text.push_str(&format!(
+                    "- {}: {}\n",
+                    skill.name,
+                    skill.description.trim()
+                ));
+            }
+        }
+        text.push_str("</skills>");
+        Some(text)
+    }
+
     fn load_skill_path(&mut self, path: &Path) {
         if path.is_dir() {
             self.load_skill_dir(path);
@@ -299,6 +367,67 @@ fn split_frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
     (front, body)
 }
 
+/// How many matching skills a recall carries in full.
+const RECALL_LIMIT: usize = 3;
+
+/// English words that say nothing about a task. Without this list a query
+/// containing "the" or "with" matches every skill that also contains it.
+const STOP_WORDS: &[&str] = &[
+    "about", "after", "also", "and", "any", "are", "been", "before", "but", "can",
+    "could", "each", "for", "from", "get", "had", "has", "have", "here", "how", "into",
+    "its", "just", "make", "more", "most", "need", "not", "only", "other", "our", "over",
+    "should", "some", "such", "than", "that", "the", "their", "them", "then", "there",
+    "these", "they", "this", "those", "very", "was", "were", "what", "when", "where",
+    "which", "while", "who", "why", "will", "with", "would", "you", "your",
+];
+
+/// Match keys for a recall query and for a skill's name and description:
+/// ASCII words of three or more characters (stop words dropped), and CJK
+/// two-character windows (one character when a run is that short).
+fn keywords(text: &str) -> std::collections::BTreeSet<String> {
+    fn flush_ascii(out: &mut std::collections::BTreeSet<String>, word: &mut String) {
+        if word.chars().count() >= 3 && !STOP_WORDS.contains(&word.as_str()) {
+            out.insert(std::mem::take(word));
+        } else {
+            word.clear();
+        }
+    }
+    fn flush_cjk(out: &mut std::collections::BTreeSet<String>, run: &mut Vec<char>) {
+        match run.len() {
+            0 => {}
+            1 => {
+                out.insert(run[0].to_string());
+            }
+            _ => {
+                for pair in run.windows(2) {
+                    out.insert(pair.iter().collect());
+                }
+            }
+        }
+        run.clear();
+    }
+
+    let mut out = std::collections::BTreeSet::new();
+    let mut ascii = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+    for ch in text.to_lowercase().chars() {
+        let is_cjk = matches!(ch as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF);
+        if is_cjk {
+            flush_ascii(&mut out, &mut ascii);
+            cjk.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_cjk(&mut out, &mut cjk);
+            ascii.push(ch);
+        } else {
+            flush_ascii(&mut out, &mut ascii);
+            flush_cjk(&mut out, &mut cjk);
+        }
+    }
+    flush_ascii(&mut out, &mut ascii);
+    flush_cjk(&mut out, &mut cjk);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +547,107 @@ mod tests {
         assert!(section.contains("- one: first"));
         assert!(section.contains("/skill:<name>"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn recall_resources(root: &Path) -> Resources {
+        let config = root.join("config");
+        for (name, description, body) in [
+            ("browser", "Drive a browser", "OPEN THE PAGE"),
+            ("review", "Review the diff", "READ THE PATCH"),
+            ("deploy", "Ship the release", "TAG THE COMMIT"),
+        ] {
+            let dir = config.join("skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\ndescription: {description}\n---\n{body}"),
+            )
+            .unwrap();
+        }
+        Resources::load(&LoadOptions {
+            cwd: root.join("work"),
+            config_dir: config,
+            enable_skills: true,
+            enable_templates: false,
+            skill_paths: Vec::new(),
+            template_paths: Vec::new(),
+            project: true,
+        })
+    }
+
+    #[test]
+    fn recall_injects_the_matching_skill_in_full_and_lists_the_rest() {
+        let root = temp("resources-recall");
+        let resources = recall_resources(&root);
+        let section = resources
+            .prompt_section_recalled(Some("please review the diff of my change"))
+            .unwrap();
+        assert!(section.contains("<skill name=\"review\">"), "{section}");
+        assert!(section.contains("READ THE PATCH"), "{section}");
+        assert!(!section.contains("OPEN THE PAGE"));
+        assert!(section.contains("- browser: Drive a browser"), "{section}");
+        assert!(section.contains("- deploy: Ship the release"), "{section}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recall_without_a_query_lists_names_only() {
+        let root = temp("resources-recall-none");
+        let resources = recall_resources(&root);
+        let section = resources.prompt_section_recalled(None).unwrap();
+        assert!(!section.contains("<skill name="), "{section}");
+        assert!(section.contains("- review: Review the diff"), "{section}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recall_falls_back_when_nothing_matches() {
+        let root = temp("resources-recall-miss");
+        let resources = recall_resources(&root);
+        let section = resources
+            .prompt_section_recalled(Some("unrelated zzqx"))
+            .unwrap();
+        assert!(!section.contains("<skill name="), "{section}");
+        assert!(section.contains("- review: Review the diff"), "{section}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recall_caps_the_full_texts_at_three() {
+        let root = temp("resources-recall-cap");
+        let config = root.join("config");
+        for index in 0..5 {
+            let dir = config.join("skills").join(format!("skill{index}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\ndescription: deploy the release\n---\nbody {index}"),
+            )
+            .unwrap();
+        }
+        let resources = Resources::load(&LoadOptions {
+            cwd: root.join("work"),
+            config_dir: config,
+            enable_skills: true,
+            enable_templates: false,
+            skill_paths: Vec::new(),
+            template_paths: Vec::new(),
+            project: true,
+        });
+        let section = resources
+            .prompt_section_recalled(Some("deploy the release"))
+            .unwrap();
+        assert_eq!(section.matches("<skill name=").count(), RECALL_LIMIT);
+        assert_eq!(section.matches("- skill").count(), 2, "{section}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keywords_cover_ascii_and_chinese() {
+        let words = keywords("Review 一下 edit.rs");
+        assert!(words.contains("review"));
+        assert!(words.contains("edit"));
+        assert!(words.contains("一下"));
+        assert!(!words.contains("rs"));
     }
 }

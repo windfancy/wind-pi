@@ -39,7 +39,8 @@
 | `src/config.rs` | CLI 解析、参数覆盖 | `Config`、`Overrides`、`Mode`、`SessionChoice` |
 | `src/settings.rs` | 全局/项目配置、环境变量、设置草稿 | `Settings`、`SettingsDraft`、`CompactionSettings` |
 | `src/models.rs` | 内置模型元数据、`models.json` 覆盖 | `ModelCatalog`、`ModelInfo` |
-| `src/assembly.rs` | 唯一的装配点：内置工具/组件/MCP/provider，按配置与信任决定 | `Tools`、`build_tools`、`build_provider` |
+| `src/assembly.rs` | 唯一的装配点：store/会话/工具/组件/MCP/provider/资源/memory/初始 prompt，按配置与信任决定 | `Assembled`、`assemble`、`build_tools` |
+| `src/context.rs` | 内置 context 来源（工具规则/skills/memory），实现 `ContextPort` | `append_system_sections` |
 | `src/session/` | 会话树、分支、压缩条目、导出；持久化经 `SessionStore` 端口 | `SessionManager`、`SessionStore`、`JsonlStore`、`SqliteStore`、`EntryData` |
 | `src/prompt.rs` | 系统提示词、项目上下文（AGENTS.md） | `build_system_prompt` |
 | `src/input.rs` | `@path` 展开、图片 base64 | `ExpandedInput`、`Image` |
@@ -58,10 +59,13 @@
 | `src/agent/listener.rs` | 前端回调接口 | `AgentListener` |
 | `src/agent/run.rs` | agent loop：流式、工具、中止、裁剪 | `run_agent_loop` |
 | `src/agent/reflect.rs` | 轮末反思：截断/中断/重复调用的纠正 | `Reflector`、`Reflect` |
+| `src/agent/budget.rs` | 轮预算：到上限后收尾一轮（无工具），然后结束 | `Budget`、`Action` |
+| `src/ports/*.rs` | 12 个插件面的端口 trait 与自有 record；与 `wit/plugin/` 由契约快照测试对齐 | `ToolPort`、`ProviderPort`、`StorePort` 等 |
 | `src/agent/plan.rs` | 计划节点与七态，纯领域（持久化在 session entry） | `Plan`、`PlanNode`、`NodeStatus` |
 | `src/agent/summary.rs` | 工具调用一行摘要 | `summarize_call` |
 | `src/tools/mod.rs` | Tool trait、注册表（名字索引 + 声明缓存）、文件锁、原子写 | `Tool`、`ToolRegistry`、`ToolOutput` |
-| `src/tools/gate.rs` | 风险门：内置/WASM/MCP 工具的唯一判定点 | `Gate`、`Admission` |
+| `src/tools/gate.rs` | 风险门：内置/WASM/MCP 工具的唯一判定点；策略可换 | `Gate`、`Admission`、`RiskPolicy` |
+| `src/lock.rs` | 跨进程文件租约：`edit`/`write` 的读改写事务 | `acquire`、`FileLease` |
 | `src/tools/*.rs` | 工具实现 | — |
 | `src/tools/question.rs` | `ask_question` 与前端提问通道 | `AskQuestionTool` |
 | `src/wasm/*.rs` | WASM 组件加载、`WasmTool`、最小 WASI shim | `load_components`、`WasmComponent`、`provider_name` |

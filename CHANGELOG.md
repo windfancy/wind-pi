@@ -6,6 +6,60 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Cross-process file leases for `edit` and `write`: a lock file next to the
+  target (`.<name>.wind-pi.lock`) names its owner, a dead pid is taken over
+  immediately, and an unparsable lock expires after 75s. The wait is bounded
+  at 5s and the failure is a tool error, so two wind-pi instances can no longer
+  interleave a read-modify-write and lose the other's change.
+
+- Takeover requests between instances. Opening a session another instance has
+  announced sends `takeover_request` and waits 2s; an accept continues, a
+  refusal or a timeout forks, matching the automatic fork a diverged write
+  already does. The TUI answers requests every 5s. Schema v3 adds
+  `events.payload` and migrates on open.
+
+- Skills that match the first task are recalled in full (up to three) into the
+  `<skills>` section; the rest stay one line each. Keywords are ASCII words of
+  three characters or more, minus stop words, plus CJK two-character windows.
+  No match or no task falls back to the name list.
+
+- `cmd.<name>` keybindings: any argument-free slash command (`cmd.plan`,
+  `cmd.instances`, `cmd.compact`, ...) binds like a built-in action, in the
+  same `keybindings.json` table.
+
+- `RiskPolicy` as a replacement gate policy (`Gate::with_policy`), with
+  `CeilingPolicy` as the built-in: `--allow-risk` raised by session grants.
+
+- Contract snapshots: `wit/plugin/` defines the 12 plugin faces, `src/ports/`
+  holds the matching traits, and `tests/contract_snapshot.rs` fails when the
+  interface set, the method set, or `API_VERSION` drifts.
+
+- Benchmarks for startup latency, append p99 and listing ten thousand
+  sessions (`tests/bench.rs`, run with `scripts/bench.sh`).
+
+- The three built-in context sources (tool rules, skills, memory) implement
+  the `ContextPort` face and are collected in `src/context.rs`; the six
+  repeated call sites in `cli.rs` and the TUI are one call.
+
+- `assembly::assemble` is now the single construction point: backend, session,
+  tools, provider, resources, memory and the initial system prompt are built in
+  one ordered function, and the modes only receive `Assembled`.
+
+### Changed
+
+- `--max-turns` no longer fails the run at the limit. It injects a wind-down
+  note and gives the model one final turn without tools, so the answer is
+  summarised instead of cut off; a tool call in that turn is refused with an
+  error result instead of running.
+
+- System-prompt sections (tools, skills, memory) now share one character
+  budget (an eighth of the context window): sections are kept by priority and
+  dropped whole when they do not fit, and a later section with the same tag
+  replaces an earlier one.
+
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

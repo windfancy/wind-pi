@@ -460,6 +460,11 @@ pub struct App {
     pub grants: Grants,
     /// A pending `ask_question` from the model.
     pub question: Option<PendingQuestion>,
+    /// The task used to recall skills into the system prompt.
+    ///
+    /// Set on the first submission of a session: the prompt is built before
+    /// any message exists, so that is the first moment a query is available.
+    pub recall_query: Option<String>,
     /// Steering and follow-up messages queued for the running turn.
     pub queue: MessageQueue,
     /// Skills and prompt templates loaded from disk.
@@ -517,6 +522,7 @@ impl App {
             ceiling_confirm: false,
             grants: Grants::new(),
             question: None,
+            recall_query: None,
             queue: MessageQueue::new(),
             resources: Resources::default(),
             memory: crate::memory::Memory::disabled(),
@@ -622,6 +628,7 @@ impl App {
                 _ => {}
             }
         }
+        let bound_command = self.keys.command(&key);
         match key.code {
             _ if self.keys.matches(KeyAction::ModelBackward, &key) => {
                 self.cycle_model(false);
@@ -783,6 +790,11 @@ impl App {
             _ if self.keys.matches(KeyAction::ScrollPageDown, &key) => {
                 self.scroll_down(10);
                 Action::None
+            }
+            // A command bound to a key runs before character input: a binding
+            // on a plain character must reach the command, not the editor.
+            _ if bound_command.is_some() => {
+                self.submit(format!("/{}", bound_command.unwrap_or_default()))
             }
             // Character input comes last: a binding the user moved onto a plain
             // character (`k` for line-up, say) has to reach its action, and an
@@ -1407,11 +1419,6 @@ impl App {
     }
 
     /// The `<memory>` section for the current budget, if memory is on.
-    pub fn memory_section(&self) -> Option<String> {
-        self.memory
-            .prompt_section(self.settings.memory.inject_chars)
-    }
-
     /// Rebuilds the visible transcript from restored session messages.
     pub fn restore_transcript(&mut self, messages: &[Message]) {
         self.items.clear();
@@ -3739,7 +3746,11 @@ mod command_tests {
             crate::memory::MemoryPaths::new(&dir, &dir.join("config")),
         ));
         app.settings.memory.inject_chars = 1_000;
-        assert!(app.memory_section().is_none());
+        assert!(
+            app.memory
+                .prompt_section(app.settings.memory.inject_chars)
+                .is_none()
+        );
         app.memory
             .remember(
                 "tests run with cargo test --lib",
@@ -3748,7 +3759,10 @@ mod command_tests {
                 crate::memory::MemoryScope::Project,
             )
             .unwrap();
-        let section = app.memory_section().expect("section");
+        let section = app
+            .memory
+            .prompt_section(app.settings.memory.inject_chars)
+            .expect("section");
         assert!(section.starts_with("<memory>"), "{section}");
         assert!(section.contains("cargo test --lib"), "{section}");
         let _ = std::fs::remove_dir_all(&dir);

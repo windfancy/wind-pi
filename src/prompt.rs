@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::ai::types::ToolSpec;
+use crate::ports::context::Section;
 
 /// One-line tool descriptions shown to the model.
 fn tool_snippet(name: &str) -> Option<&'static str> {
@@ -93,26 +94,71 @@ pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], context_files: &[(Pat
     sections.join("\n\n")
 }
 
-/// Appends the extra system-prompt sections: skills, then component
-/// instructions, then memory.
+/// Appends the extra system-prompt sections: tools, skills, memory.
 ///
 /// Separate from `build_system_prompt` because the sections come from loaded
 /// resources and tools, which the builder does not see, and because a custom
-/// `--system-prompt` still gets them.
+/// `--system-prompt` still gets them. The sources live in [`crate::context`].
 ///
-/// A section whose opening tag is already in the prompt is skipped: a session
-/// resumed from disk carries the system prompt it was created with, sections
-/// included, and appending again would put two copies in front of the model
-/// (two `<memory>` blocks with different facts).
-pub fn append_sections(prompt: &mut String, sections: impl IntoIterator<Item = Option<String>>) {
-    for section in sections.into_iter().flatten() {
-        if prompt.contains(section_tag(&section)) {
+/// `budget` caps the characters the sections may add (0 = unlimited): when the
+/// total does not fit, sections are considered by descending priority and the
+/// ones that do not fit are dropped whole. A section whose opening tag is
+/// already in the prompt is skipped: a session resumed from disk carries the
+/// system prompt it was created with, sections included, and appending again
+/// would put two copies in front of the model (two `<memory>` blocks with
+/// different facts).
+///
+/// A later section with the same tag replaces an earlier one, so a plugin can
+/// take over `<skills>`. Accepted sections are written in priority order.
+pub fn append_sections(
+    prompt: &mut String,
+    sections: impl IntoIterator<Item = Section>,
+    budget: usize,
+) {
+    let mut kept: Vec<Section> = Vec::new();
+    for section in sections {
+        if section.content.trim().is_empty() {
             continue;
         }
+        if prompt.contains(section_tag(&section.content)) {
+            continue;
+        }
+        match kept.iter_mut().find(|existing| existing.tag == section.tag) {
+            Some(existing) => *existing = section,
+            None => kept.push(section),
+        }
+    }
+
+    let mut order: Vec<usize> = (0..kept.len()).collect();
+    order.sort_by(|a, b| kept[*b].priority.cmp(&kept[*a].priority).then(a.cmp(b)));
+    let mut used = 0usize;
+    let mut accepted = Vec::with_capacity(kept.len());
+    for index in order {
+        let cost = kept[index].content.chars().count();
+        if budget > 0 && used + cost > budget {
+            continue;
+        }
+        used += cost;
+        accepted.push(index);
+    }
+    accepted.sort_unstable_by_key(|index| std::cmp::Reverse(kept[*index].priority));
+    for index in accepted {
         prompt.push_str("\n\n");
-        prompt.push_str(&section);
+        prompt.push_str(&kept[index].content);
     }
 }
+
+/// The characters the system-prompt sections may take: an eighth of the
+/// context window, at the usual four characters per token. 0 (pruning
+/// disabled) means unlimited, matching `--context-tokens 0`.
+pub fn section_budget(context_tokens: usize) -> usize {
+    if context_tokens == 0 {
+        0
+    } else {
+        context_tokens / 8 * 4
+    }
+}
+
 
 /// The opening tag of a rendered section (`<skills>`, `<memory>`, ...).
 fn section_tag(section: &str) -> &str {
@@ -143,6 +189,15 @@ pub fn load_context_files(cwd: &Path) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn section(id: &str, tag: &str, priority: u8, content: &str) -> Section {
+        Section {
+            id: id.to_string(),
+            tag: Some(tag.to_string()),
+            priority,
+            content: content.to_string(),
+        }
+    }
     use serde_json::json;
 
     fn spec(name: &str) -> ToolSpec {
@@ -178,10 +233,11 @@ mod tests {
         append_sections(
             &mut prompt,
             [
-                Some("<skills>\ns</skills>".to_string()),
-                None,
-                Some("<memory>\nm</memory>".to_string()),
+                section("skills", "skills", 30, "<skills>\ns</skills>"),
+                section("tools", "tools", 40, ""),
+                section("memory", "memory", 20, "<memory>\nm</memory>"),
             ],
+            0,
         );
         assert_eq!(
             prompt,
@@ -189,8 +245,62 @@ mod tests {
         );
 
         let mut unchanged = String::from("base");
-        append_sections(&mut unchanged, [None, None]);
+        append_sections(
+            &mut unchanged,
+            [
+                section("tools", "tools", 40, ""),
+                section("memory", "memory", 20, ""),
+            ],
+            0,
+        );
         assert_eq!(unchanged, "base");
+    }
+
+    #[test]
+    fn the_budget_drops_the_lowest_priority_section_whole() {
+        let mut prompt = String::from("base");
+        let tools = format!("<tools>\n{}\n</tools>", "t".repeat(50));
+        let memory = format!("<memory>\n{}\n</memory>", "m".repeat(50));
+        append_sections(
+            &mut prompt,
+            [section("tools", "tools", 40, &tools), section("memory", "memory", 20, &memory)],
+            tools.chars().count() + 5,
+        );
+        assert!(prompt.contains(&tools), "tools are kept first");
+        assert!(!prompt.contains("<memory>"), "memory did not fit");
+    }
+
+    #[test]
+    fn a_zero_budget_keeps_everything() {
+        let mut prompt = String::from("base");
+        let memory = format!("<memory>\n{}\n</memory>", "m".repeat(5000));
+        append_sections(
+            &mut prompt,
+            [section("memory", "memory", 20, &memory)],
+            0,
+        );
+        assert!(prompt.contains(&memory));
+    }
+
+    #[test]
+    fn a_later_section_with_the_same_tag_replaces_the_earlier_one() {
+        let mut prompt = String::from("base");
+        append_sections(
+            &mut prompt,
+            [
+                section("builtin", "skills", 30, "<skills>\nold</skills>"),
+                section("plugin", "skills", 30, "<skills>\nnew</skills>"),
+            ],
+            0,
+        );
+        assert!(prompt.contains("new"));
+        assert!(!prompt.contains("old"));
+    }
+
+    #[test]
+    fn section_budget_follows_the_context_window() {
+        assert_eq!(section_budget(0), 0);
+        assert_eq!(section_budget(128_000), 128_000 / 8 * 4);
     }
 
     #[test]
@@ -200,7 +310,8 @@ mod tests {
         let mut prompt = String::from("base\n\n<memory>\nold fact\n</memory>");
         append_sections(
             &mut prompt,
-            [Some("<memory>\nnew fact\n</memory>".to_string())],
+            [section("memory", "memory", 20, "<memory>\nnew fact\n</memory>")],
+            0,
         );
         assert_eq!(prompt, "base\n\n<memory>\nold fact\n</memory>");
         assert!(!prompt.contains("new fact"));

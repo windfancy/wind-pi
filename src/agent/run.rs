@@ -7,6 +7,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::budget::{Action, Budget, WIND_DOWN_NOTE};
 use crate::agent::events::AgentEvent;
 use crate::agent::reflect::{Reflect, Tried, TurnFacts};
 use crate::compaction::estimate_tokens;
@@ -53,14 +54,17 @@ async fn run_loop<P: Provider>(
     let tool_specs = tools.specs();
 
     let mut turn = 0usize;
+    let mut budget = Budget::new(config.max_turns);
     // One correction of each kind per run: a repeated correction that already
     // failed only spends tokens.
     let mut reflections = Tried::default();
     // `name|arguments` to how often this run has made that exact call.
     let mut repeated: HashMap<String, usize> = HashMap::new();
     loop {
-        if config.max_turns > 0 && turn >= config.max_turns {
-            bail!("reached the maximum number of turns ({})", config.max_turns);
+        match budget.check(turn) {
+            Action::Continue => {}
+            Action::WindDown => push_note(WIND_DOWN_NOTE, context, listener),
+            Action::Stop => break Ok(()),
         }
         if config.cancel.is_cancelled() {
             bail!("aborted");
@@ -68,10 +72,16 @@ async fn run_loop<P: Provider>(
         inject(&config.queue.take_steering(), context, listener);
         listener.on_event(AgentEvent::TurnStart { turn });
 
-        // The request borrows the transcript only while the provider builds its
-        // wire body; the returned stream owns its data.
+        // The final turn has no tools: the model has to answer, not start new
+        // work. The request borrows the transcript only while the provider
+        // builds its wire body; the returned stream owns its data.
+        let available_tools: &[crate::ai::types::ToolSpec] = if budget.tools_allowed() {
+            &tool_specs
+        } else {
+            &[]
+        };
         let mut events =
-            stream_with_retry(provider, model, config, context, &tool_specs).await?;
+            stream_with_retry(provider, model, config, context, available_tools).await?;
 
         let mut builder = ResponseBuilder::default();
         let mut aborted = false;
@@ -166,6 +176,40 @@ async fn run_loop<P: Provider>(
 
         for call in &tool_calls {
             listener.on_event(AgentEvent::ToolExecutionStart { call });
+        }
+
+        // The wind-down turn is tool-free, but a provider may still emit calls
+        // it was not offered. Refuse them with error results (the transcript
+        // must keep call/result pairing) and end the run.
+        if !budget.tools_allowed() {
+            let mut turn_results = Vec::new();
+            for call in &tool_calls {
+                let output = ToolOutput::error(
+                    "the turn budget is spent; no tool runs in the final turn",
+                );
+                listener.on_event(AgentEvent::ToolExecutionEnd {
+                    call,
+                    output: &output,
+                });
+                let result_message = Message::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    content: output.text,
+                    images: Vec::new(),
+                    is_error: true,
+                    timestamp: now_millis(),
+                };
+                context.messages.push(result_message.clone());
+                listener.on_event(AgentEvent::MessageEnd {
+                    message: &result_message,
+                });
+                turn_results.push(result_message);
+            }
+            listener.on_event(AgentEvent::TurnEnd {
+                message: &message,
+                tool_results: &turn_results,
+            });
+            return Ok(());
         }
 
         // A length stop means the model's output limit may have cut the
@@ -568,12 +612,15 @@ mod tests {
     /// A provider that replays scripted event batches, one batch per request.
     struct ScriptedProvider {
         scripts: Mutex<VecDeque<Vec<AssistantEvent>>>,
+        /// `tools.len()` of every request, in order.
+        request_tools: Mutex<Vec<usize>>,
     }
 
     impl ScriptedProvider {
         fn new(scripts: Vec<Vec<AssistantEvent>>) -> Self {
             Self {
                 scripts: Mutex::new(scripts.into()),
+                request_tools: Mutex::new(Vec::new()),
             }
         }
     }
@@ -586,9 +633,13 @@ mod tests {
         fn stream(
             &self,
             _model: &Model,
-            _request: ChatRequest<'_>,
+            request: ChatRequest<'_>,
         ) -> impl std::future::Future<Output = Result<UnboundedReceiver<AssistantEvent>>> + Send + 'static
         {
+            self.request_tools
+                .lock()
+                .expect("request lock")
+                .push(request.tools.len());
             let events = {
                 let mut scripts = self.scripts.lock().expect("script lock");
                 scripts.pop_front().unwrap_or_default()
@@ -1123,26 +1174,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The turn limit no longer fails the run: the model gets one final turn
+    /// without tools to land, and the run then ends normally.
     #[tokio::test]
-    async fn stops_at_the_turn_limit() {
+    async fn winds_down_at_the_turn_limit() {
         let dir = unique_dir("turns");
-        let provider = ScriptedProvider::new(vec![read_call("a.txt"), read_call("b.txt")]);
-        let tools = ToolRegistry::new(vec![]);
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let provider = ScriptedProvider::new(vec![read_call("a.txt"), done_text("done")]);
+        let tools = ToolRegistry::new(vec![Box::new(ReadTool)]);
         let mut context = AgentContext::new();
         let mut listener = Recorder::default();
 
-        let error = run_agent_loop(
+        run_agent_loop(
             &provider,
             &test_model(),
             &tools,
-            &config(&dir, 2),
+            &config(&dir, 1),
             &mut context,
             &mut listener,
         )
         .await
-        .unwrap_err();
+        .unwrap();
 
-        assert!(error.to_string().contains("maximum number of turns"));
+        // The first request advertises the tool; the final turn does not.
+        assert_eq!(
+            provider.request_tools.lock().expect("request lock").as_slice(),
+            [1, 0]
+        );
+        let notes: Vec<&str> = context
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Turn budget reached"), "{}", notes[0]);
+        assert_eq!(listener.text, "done");
+        assert_eq!(listener.tool_results.len(), 1);
+        assert!(!listener.tool_results[0].is_error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A provider that emits a call in the tool-free turn is refused, not
+    /// executed, and the run still ends cleanly.
+    #[tokio::test]
+    async fn refuses_tools_in_the_wind_down_turn() {
+        let dir = unique_dir("turns-refuse");
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let provider = ScriptedProvider::new(vec![read_call("a.txt"), read_call("a.txt")]);
+        let tools = ToolRegistry::new(vec![Box::new(ReadTool)]);
+        let mut context = AgentContext::new();
+        let mut listener = Recorder::default();
+
+        run_agent_loop(
+            &provider,
+            &test_model(),
+            &tools,
+            &config(&dir, 1),
+            &mut context,
+            &mut listener,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(listener.tool_results.len(), 2);
+        assert!(!listener.tool_results[0].is_error);
+        assert!(listener.tool_results[1].is_error);
+        assert!(
+            listener.tool_results[1].text.contains("turn budget is spent"),
+            "{}",
+            listener.tool_results[1].text
+        );
+        // assistant, tool result, wind-down note, final assistant, refused result.
+        assert_eq!(context.messages.len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

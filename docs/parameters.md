@@ -50,7 +50,7 @@
 | `--temperature` | 浮点 | 采样温度 | `temperature` |
 | `--thinking` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | 思考预算 | `thinking` |
 | `--context-tokens` | 整数 | 请求窗口；`0` 关闭裁剪与压缩 | `context-tokens` |
-| `--max-turns` | 整数 | 单轮工具调用次数；`0` 不限 | `max-turns` |
+| `--max-turns` | 整数 | 单轮工具调用次数；`0` 不限；到上限后软着陆（收尾提示 + 一次无工具收尾） | `max-turns` |
 | `--models` | 逗号分隔 | `Ctrl+P` 轮换的模型模式 | `models` |
 
 ### 1.3 工具与扩展
@@ -150,7 +150,7 @@
 | `temperature` | number | 空 = 厂商默认 | 采样温度 | `--temperature` |
 | `thinking` | enum | 空 | 7 档：`off`…`max` | `--thinking` |
 | `context-tokens` | number | 空 = 查模型目录 | `0` 关闭裁剪与压缩 | `--context-tokens` |
-| `max-turns` | number | `0`（不限） | 单轮工具调用上限 | `--max-turns` |
+| `max-turns` | number | `0`（不限） | 单轮工具调用上限；到上限后软着陆 | `--max-turns` |
 | `models` | list | 空 = 全部 | `Ctrl+P` 轮换范围（内部名 `scoped_models`） | `--models` |
 | `compaction-enabled` | bool | `true` | 自动压缩 | — |
 | `reserve-tokens` | number | `16384` | 压缩预留窗口 | — |

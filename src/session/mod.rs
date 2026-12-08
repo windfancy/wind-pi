@@ -379,6 +379,49 @@ impl SessionManager {
         self.fork_notice.take()
     }
 
+    /// Announces this instance as the session's holder, so another instance
+    /// asks before taking it over. A no-op on the JSONL backend.
+    pub fn announce(&self) -> Result<()> {
+        self.store.announce_session(&self.id)
+    }
+
+    /// Withdraws the announcement; called when the session is closed.
+    pub fn release(&self) -> Result<()> {
+        self.store.release_session(&self.id)
+    }
+
+    /// The instance holding this session, when another one announced it.
+    pub fn holder(&self) -> Result<Option<String>> {
+        self.store.session_holder(&self.id)
+    }
+
+    /// Asks the holder to release the session.
+    pub fn request_takeover(
+        &self,
+        requester: &str,
+    ) -> Result<Option<crate::session::store::TakeoverRequest>> {
+        self.store.request_takeover(&self.id, requester)
+    }
+
+    /// Whether the holder accepted or refused a request, once it answered.
+    pub fn takeover_answer(&self, seq: i64) -> Result<Option<bool>> {
+        self.store.takeover_answer(seq)
+    }
+
+    /// The oldest unanswered takeover request for this instance.
+    pub fn pending_takeover(&self) -> Result<Option<crate::session::store::TakeoverRequest>> {
+        self.store.pending_takeover(&self.id)
+    }
+
+    /// Answers a request; accepting also withdraws the announcement.
+    pub fn answer_takeover(
+        &self,
+        request: &crate::session::store::TakeoverRequest,
+        accept: bool,
+    ) -> Result<()> {
+        self.store.answer_takeover(request, accept)
+    }
+
     /// Persists the active leaf through the store.
     fn sync_header(&mut self) -> Result<()> {
         let version = self
