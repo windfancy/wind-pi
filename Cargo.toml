@@ -74,3 +74,8 @@ libc = "=0.2.191"
 # built without debug info while everything else keeps its symbols.
 [profile.dev.package.libsqlite3-sys]
 debug = false
+
+# Same toolchain limitation for the WASM fiber C source (`cl -Z7` fails to
+# load c1.dll here); Rust-level debugging never steps into it either.
+[profile.dev.package.wasmtime-internal-fiber]
+debug = false

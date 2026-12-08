@@ -7,6 +7,7 @@
 pub mod mcp;
 pub mod assembly;
 pub mod plugin;
+pub mod plugin_wasm;
 pub mod wasm;
 
 #[cfg(test)]

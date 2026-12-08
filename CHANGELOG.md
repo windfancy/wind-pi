@@ -84,6 +84,12 @@ All notable changes to wind-pi are recorded here. The format follows
   `tmpl.kb`), and the risk-gate tests use `scan.web-methods` (medium) so they
   still exercise the approval path.
 
+- The WASM carrier for the 12-face contract runs the `tool` world end to end:
+  `wit/plugin/worlds.wit` defines one world per face, `host/src/plugin_wasm.rs`
+  generates the bindings, links WASI, and wraps a component as a kernel
+  `Extension`; `examples/wt-plugin-tool` in windtoolkit-wit is the example
+  component. The other 11 faces still need their bindings and adapters.
+
 - The 12-face loader is in place (`host/src/plugin.rs`): face validation, a
   numeric contract check against `API_VERSION`, one probe per face with a
   per-face fallback (`Registry::fail_face`) and drain before replacement.

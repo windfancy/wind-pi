@@ -204,7 +204,7 @@ fn wit_methods_match_port_traits() {
 #[test]
 fn provider_stream_resource_matches_chunk_stream() {
     let body = interface_block("provider");
-    let start = body.find("resource stream {").expect("resource stream");
+    let start = body.find("resource chunk-stream {").expect("resource stream");
     let rest = &body[start..];
     let end = rest.find("\n  }").expect("resource closes");
     let wit = resource_methods(&rest[..end]);

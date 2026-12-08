@@ -4,12 +4,12 @@ interface provider {
   use types.{model-info, provider-request, chunk};
 
   // 拉取式流：宿主一次要一批，逐 token 跨界太贵。
-  resource stream {
+  resource chunk-stream {
     next: func(max: u32) -> list<chunk>;
     close: func();
   }
 
   provider-models: func(handle: u32, base-url: string) -> list<model-info>;
 
-  provider-start: func(handle: u32, request: provider-request) -> result<own<stream>, string>;
+  provider-start: func(handle: u32, request: provider-request) -> result<own<chunk-stream>, string>;
 }

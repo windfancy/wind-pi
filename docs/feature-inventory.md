@@ -162,7 +162,7 @@
 | WASM-04 | MCP stdio 客户端（工具注册、reload、失败降级） | 现有 | 完成 | `mcp.rs` |
 | WASM-05 | 组件编译缓存（`<sha256>.cwasm`，3.0s → 0.24s） | 新增 | 完成 | `wasm/runtime.rs::compile_component` |
 | WASM-06 | `--watch-components` 热重载（TUI，默认关） | 新增 | 完成 | `wasm/watch.rs`、`tui/mod.rs` |
-| WASM-07 | 12 面插件机制（`wit/plugin/` + 端口 + 宿主） | 新增 | 未完成 | S0 契约、S1 机制、S2 内置实现、装载器（ENG-27）已完成；差 wasmtime 12 面绑定与示例组件端到端 |
+| WASM-07 | 12 面插件机制（`wit/plugin/` + 端口 + 宿主） | 新增 | 未完成 | S0 契约、S1 机制、S2 内置实现、装载器（ENG-27）已完成；tool 面的 wasmtime 绑定 + 示例组件端到端已打通（host/src/plugin_wasm.rs、testdata/plugin-tool.wasm）；其余 11 面绑定/适配待补 |
 | WASM-08 | 组件依赖图与反依赖卸载 | 新增 | 不做 | `redesign.md` 已定不做：无消费者；现有 wt 契约无 `depends_on`，加字段会破坏已编译组件 |
 | WASM-09 | 组件签名验证 | 新增 | 不做 | 无信任锚；校验和只防撕裂 |
 | WASM-10 | 通用进程插件宿主（非 MCP） | 新增 | 不做 | MCP stdio 已承担进程插件角色；再建一套 JSON-RPC 宿主是重复能力，收益不足 |

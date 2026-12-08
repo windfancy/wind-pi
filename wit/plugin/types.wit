@@ -20,7 +20,7 @@ interface types {
     parameters: string,
   }
 
-  record tool-call {
+  record tool-request {
     id: string,
     arguments: string,
     arguments-error: option<string>,
@@ -169,6 +169,13 @@ interface types {
 
   record view {
     rows: list<row>,
+  }
+
+  record registration {
+    kind: string,
+    handle: u32,
+    priority: u32,
+    version: string,
   }
 
   record command-spec {

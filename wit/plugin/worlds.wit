@@ -1,0 +1,76 @@
+package wind-pi:plugin@1.0.0;
+
+// 每个面一个 world：插件只导出它实现的面，宿主按 world 探测。
+// 组件 / 进程载体各自实现需要的 world（见 plugin-architecture.md §1）。
+
+world tool-plugin {
+  import host;
+  export init;
+  export tool;
+}
+
+world provider-plugin {
+  import host;
+  export init;
+  export provider;
+}
+
+world store-plugin {
+  import host;
+  export init;
+  export store;
+}
+
+world context-plugin {
+  import host;
+  export init;
+  export context;
+}
+
+world compactor-plugin {
+  import host;
+  export init;
+  export compactor;
+}
+
+world planner-plugin {
+  import host;
+  export init;
+  export planner;
+}
+
+world reflector-plugin {
+  import host;
+  export init;
+  export reflector;
+}
+
+world budget-plugin {
+  import host;
+  export init;
+  export budget;
+}
+
+world channel-plugin {
+  import host;
+  export init;
+  export channel;
+}
+
+world renderer-plugin {
+  import host;
+  export init;
+  export renderer;
+}
+
+world command-plugin {
+  import host;
+  export init;
+  export command;
+}
+
+world hook-plugin {
+  import host;
+  export init;
+  export hook;
+}

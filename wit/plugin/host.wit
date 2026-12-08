@@ -15,14 +15,9 @@ interface host {
   log: func(level: string, message: string);
 }
 
-record registration {
-  kind: string,
-  handle: u32,
-  priority: u32,
-  version: string,
-}
-
 /// 每个插件唯一的入口：拿配置，返回它导出的面。
 interface init {
+  use types.{registration};
+
   init: func(config: string) -> result<list<registration>, string>;
 }
