@@ -590,7 +590,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             // and only stages candidates.
                             let ending = session_state.context.lock().await.messages.clone();
                             spawn_memory_extraction(&app, &session_state, ending, memory_source(&app));
-                            if let Some(session) = &session_state.session {
+                            if session_state.session.is_some() {
                                 match SessionManager::create_with(
                                     session_state.store.clone(),
                                     &config.cwd,
@@ -599,7 +599,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                     Ok(manager) => {
                                         let path = manager.path().to_path_buf();
                                         let name = manager.name();
-                                        *session.lock().expect("session lock") = manager;
+                                        replace_session(&mut app, &session_state, manager);
                                         *session_state.context.lock().await = AgentContext::new();
                                         app.reset_transcript(Some(path), name);
                                     }
@@ -765,7 +765,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                     Ok(manager) => {
                                         let path = manager.path().to_path_buf();
                                         let name = manager.name();
-                                        *session.lock().expect("session lock") = manager;
+                                        replace_session(&mut app, &session_state, manager);
                                         app.session_path = Some(path);
                                         app.session_name = name;
                                         app.push_notice("cloned the current session");
@@ -777,7 +777,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                         }
                         Action::ResumeSession(path) => {
-                            if let Some(session) = &session_state.session {
+                            if session_state.session.is_some() {
                                 match SessionManager::open_with(
                                     session_state.store.clone(),
                                     &path.to_string_lossy(),
@@ -806,7 +806,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                             app.recall_query.as_deref(),
                                             app.settings.context_budget(),
                                         );
-                                        *session.lock().expect("session lock") = manager;
+                                        replace_session(&mut app, &session_state, manager);
                                         *session_state.context.lock().await =
                                             AgentContext {
                                                 messages: messages.clone(),
@@ -854,8 +854,8 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                         app.recall_query.as_deref(),
                                         app.settings.context_budget(),
                                     );
-                                    if let Some(session) = &session_state.session {
-                                        *session.lock().expect("session lock") = manager;
+                                    if session_state.session.is_some() {
+                                        replace_session(&mut app, &session_state, manager);
                                     }
                                     *session_state.context.lock().await = AgentContext {
                                         messages: messages.clone(),
@@ -1918,6 +1918,24 @@ impl Session {
 
 /// Copies the active branch at `target` (or the latest user message) into a new
 /// session and makes it current.
+/// Switches the loaded session, handing the old one's announcement back and
+/// announcing the new one.
+///
+/// Without this, another instance opening the session this TUI just left sees
+/// no holder and writes into it; the announcement is what turns that into a
+/// takeover request.
+fn replace_session(app: &mut App, session_state: &Session, manager: SessionManager) {
+    if let Some(session) = &session_state.session {
+        let _ = session.lock().expect("session lock").release();
+    }
+    if let Err(error) = manager.announce() {
+        app.push_error(format!("could not announce the session: {error:#}"));
+    }
+    if let Some(session) = &session_state.session {
+        *session.lock().expect("session lock") = manager;
+    }
+}
+
 async fn fork_from(
     app: &mut App,
     session_state: &Session,
@@ -1952,7 +1970,7 @@ async fn fork_from(
             let path = manager.path().to_path_buf();
             let messages = manager.messages();
             let name = manager.name();
-            *session.lock().expect("session lock") = manager;
+            replace_session(app, session_state, manager);
             *session_state.context.lock().await = AgentContext {
                 messages: messages.clone(),
             };

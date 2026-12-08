@@ -164,3 +164,63 @@ fn assembly_happens_in_one_place() {
         );
     }
 }
+
+/// The kernel crate is the trust boundary of the plugin architecture: it may
+/// not reach for IO crates, and it may not name a business module. Otherwise a
+/// carrier could bypass the ports by calling an implementation directly.
+#[test]
+fn the_kernel_crate_has_no_io_and_no_business_modules() {
+    let kernel = manifest_dir().join("crates/kern/src");
+    let mut violations = Vec::new();
+    for path in rust_files(&kernel) {
+        let source = read(&path);
+        let production = production_part(&source);
+        // Documentation may name what the kernel deliberately does not use.
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("
+");
+        for forbidden in [
+            "std::fs",
+            "std::process",
+            "std::net",
+            "tokio",
+            "rusqlite",
+            "wasmtime",
+            "reqwest",
+        ] {
+            if code.contains(forbidden) {
+                violations.push(format!("{}: {forbidden}", path.display()));
+            }
+        }
+        for forbidden in [
+            "crate::tools",
+            "crate::session",
+            "crate::ai",
+            "crate::tui",
+            "crate::cli",
+            "crate::assembly",
+            "wind_pi::",
+        ] {
+            if code.contains(forbidden) {
+                violations.push(format!("{}: {forbidden}", path.display()));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+/// The root crate re-exports the kernel ports; a second copy in `src/` would
+/// let the two drift while the snapshot test still passes.
+#[test]
+fn the_ports_live_in_the_kernel_crate() {
+    assert!(manifest_dir().join("crates/kern/src/ports/mod.rs").is_file());
+    assert!(!manifest_dir().join("src/ports").exists());
+    let lib = read(&manifest_dir().join("src/lib.rs"));
+    assert!(
+        lib.contains("pub use wind_pi_kern::ports;"),
+        "src/lib.rs should re-export the kernel ports"
+    );
+}

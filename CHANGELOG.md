@@ -17,8 +17,10 @@ All notable changes to wind-pi are recorded here. The format follows
 - Takeover requests between instances. Opening a session another instance has
   announced sends `takeover_request` and waits 2s; an accept continues, a
   refusal or a timeout forks, matching the automatic fork a diverged write
-  already does. The TUI answers requests every 5s. Schema v3 adds
-  `events.payload` and migrates on open.
+  already does. The TUI answers requests every 5s, and releases the old
+  announcement and announces the next session when `/new`, `/resume`,
+  `/import`, `/clone` or `/fork` switches it. Schema v3 adds `events.payload`
+  and migrates on open.
 
 - Skills that match the first task are recalled in full (up to three) into the
   `<skills>` section; the rest stay one line each. Keywords are ASCII words of
@@ -28,6 +30,22 @@ All notable changes to wind-pi are recorded here. The format follows
 - `cmd.<name>` keybindings: any argument-free slash command (`cmd.plan`,
   `cmd.instances`, `cmd.compact`, ...) binds like a built-in action, in the
   same `keybindings.json` table.
+
+- The `tool` face is now the call site: `tools/port.rs` wraps every built-in
+  `Tool` as a `ToolPort`, and the registry lists, gates and calls through the
+  port (async call and call-risk, structured details and images preserved), so
+  a built-in, a WASM component and an MCP tool answer the same way.
+
+- The `renderer` face is live: `src/renderers.rs` holds a renderer registry
+  with the built-in markdown and plain renderers. Rendering is data (rows of
+  spans with semantic colors), and the TUI only maps those tokens to its theme,
+  so replacing the markdown renderer does not touch interface code.
+
+- `ai/pull.rs`: the pull-based provider face over the push-based `Provider`
+  trait. The loop now opens every stream through the port; the adapter borrows
+  the provider, so no runtime, thread or `'static` bound is needed, and every
+  event keeps its shape (tool-call deltas, stop reason, usage) in the chunk
+  text. Context-overflow retry still works through the same path.
 
 - `RiskPolicy` as a replacement gate policy (`Gate::with_policy`), with
   `CeilingPolicy` as the built-in: `--allow-risk` raised by session grants.
@@ -46,6 +64,19 @@ All notable changes to wind-pi are recorded here. The format follows
 - `assembly::assemble` is now the single construction point: backend, session,
   tools, provider, resources, memory and the initial system prompt are built in
   one ordered function, and the modes only receive `Assembled`.
+
+- The kernel crate gained `Gate` (policy + approval channel, built-in `Ceiling`),
+  `Assembly` (manifest + loader, core defaults, failed components reported as
+  warnings) and a `turn` loop (pull the stream, run each call through the gate,
+  collect replies). S1 is complete: no IO in the kernel, a fake provider and
+  tool drive the empty loop, and the root crate still uses its own gate,
+  assembly and loop untouched.
+
+- `crates/kern`: the 12 port traits moved out of the root crate, joined by
+  `Slot`, `Registry` and `Bus` (priority resolution, failed/obsolescent
+  fallback, one-owner removal, an observation bus). The root crate re-exports
+  the ports, and two architecture guards keep the kernel free of IO crates and
+  business modules.
 
 ### Changed
 

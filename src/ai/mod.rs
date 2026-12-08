@@ -5,6 +5,7 @@ pub mod bedrock;
 pub mod event;
 pub mod google;
 pub mod openai;
+pub mod pull;
 pub mod retry;
 pub mod sse;
 pub mod types;

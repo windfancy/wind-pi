@@ -16,8 +16,12 @@ pub struct RenderTarget {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Span {
     pub text: String,
+    /// A semantic color token (`text`, `accent`, `dim`, `code`,
+    /// `diff-add`, ...); the interface maps it to its theme.
+    pub color: Option<String>,
     pub bold: bool,
     pub dim: bool,
+    pub italic: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

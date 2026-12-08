@@ -1,0 +1,13 @@
+[package]
+name = "wind-pi-kern"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "wind-pi kernel: the 12 plugin faces, the slot registry and the bus"
+license = "MIT"
+
+[dependencies]
+serde_json = "=1.0.154"
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["macros", "rt"] }

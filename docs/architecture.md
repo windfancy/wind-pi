@@ -37,10 +37,13 @@
 | `src/main.rs` | 入口、`auth` 子命令分派、退出码 | — |
 | `src/cli.rs` | 加载配置/会话、text/json/rpc 分派、一次性运行 | `RunContext`、`JsonListener` |
 | `src/config.rs` | CLI 解析、参数覆盖 | `Config`、`Overrides`、`Mode`、`SessionChoice` |
+| `crates/kern/src/` | 内核层：12 面端口 trait（根包 re-export）、`Slot`/`Registry`/`Bus`；不含 IO 与业务类型 | `ports`、`Slot`、`Registry`、`Bus` |
 | `src/settings.rs` | 全局/项目配置、环境变量、设置草稿 | `Settings`、`SettingsDraft`、`CompactionSettings` |
 | `src/models.rs` | 内置模型元数据、`models.json` 覆盖 | `ModelCatalog`、`ModelInfo` |
 | `src/assembly.rs` | 唯一的装配点：store/会话/工具/组件/MCP/provider/资源/memory/初始 prompt，按配置与信任决定 | `Assembled`、`assemble`、`build_tools` |
 | `src/context.rs` | 内置 context 来源（工具规则/skills/memory），实现 `ContextPort` | `append_system_sections` |
+| `src/renderers.rs` | 渲染器插件面：注册表 + 内置 markdown/plain，输出语义色数据 | `Renderers`、`MarkdownRenderer`、`PlainRenderer` |
+| `src/ai/pull.rs` | provider 拉取式适配器：async 推送流 → 有界同步批量拉取 | `PullProvider`、`ChannelStream`、`decode_done` |
 | `src/session/` | 会话树、分支、压缩条目、导出；持久化经 `SessionStore` 端口 | `SessionManager`、`SessionStore`、`JsonlStore`、`SqliteStore`、`EntryData` |
 | `src/prompt.rs` | 系统提示词、项目上下文（AGENTS.md） | `build_system_prompt` |
 | `src/input.rs` | `@path` 展开、图片 base64 | `ExpandedInput`、`Image` |

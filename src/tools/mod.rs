@@ -7,6 +7,7 @@ pub mod find;
 pub mod glob;
 pub mod grep;
 pub mod ls;
+pub mod port;
 pub mod read;
 #[cfg(windows)]
 pub mod powershell;
@@ -29,6 +30,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::ai::types::{Image, ToolSpec};
+use crate::ports::tool::ToolPort as _;
 
 /// What the front end decided about one approval request.
 ///
@@ -580,23 +582,28 @@ impl ToolRegistry {
 
     /// Whether this tool may run beside others; unknown names are allowed to,
     /// because an unknown name fails later anyway.
-    pub fn concurrency_safe(&self, name: &str) -> bool {        self.inner
+    pub fn concurrency_safe(&self, name: &str) -> bool {
+        let tool = self
+            .inner
             .lock()
             .expect("tool registry lock")
             .tools
             .get(name)
-            .map(|tool| tool.concurrency_safe())
+            .cloned();
+        tool.map(|tool| port::BuiltinTool::metadata(tool).concurrency_safe())
             .unwrap_or(true)
     }
 
     /// The static level a tool declares, for `/tools` and the tests.
     pub fn risk_of(&self, name: &str) -> Option<crate::risk::RiskLevel> {
-        self.inner
+        let tool = self
+            .inner
             .lock()
             .expect("tool registry lock")
             .tools
             .get(name)
-            .map(|tool| tool.risk())
+            .cloned();
+        tool.map(|tool| port::to_level(port::BuiltinTool::metadata(tool).risk()))
     }
 
     /// The component instructions to append to the system prompt, if any.
@@ -611,7 +618,10 @@ impl ToolRegistry {
             if inner.hidden.contains(name) {
                 continue;
             }
-            let Some(section) = inner.tools.get(name).and_then(|tool| tool.prompt_section()) else {
+            let Some(tool) = inner.tools.get(name) else {
+                continue;
+            };
+            let Some(section) = port::BuiltinTool::metadata(tool.clone()).prompt_section() else {
                 continue;
             };
             if !sections.contains(&section) {
@@ -772,7 +782,13 @@ impl ToolRegistry {
             .iter()
             .filter(|name| !inner.hidden.contains(*name))
             .filter_map(|name| inner.tools.get(name))
-            .map(|tool| tool.spec())
+            .filter_map(|tool| {
+                port::BuiltinTool::metadata(tool.clone())
+                    .list()
+                    .into_iter()
+                    .next()
+            })
+            .map(port::to_ai_spec)
             .collect();
         inner.specs = Some((inner.revision, specs.clone()));
         specs
@@ -793,20 +809,31 @@ impl ToolRegistry {
         let Some(tool) = tool else {
             return ToolOutput::error(format!("Unknown tool: {name}"));
         };
+        // Every call goes through the `tool` port, so the source (built-in,
+        // WASM, MCP) cannot change the call site.
+        let call = crate::ports::tool::ToolCall {
+            id: String::new(),
+            arguments: arguments.to_string(),
+            arguments_error: None,
+        };
+        let metadata = port::BuiltinTool::metadata(tool.clone());
         // Every tool source passes the same gate, so which module produced the
         // tool cannot change what is allowed.
-        let risk = tool.call_risk(arguments).await;
+        let risk = port::to_level(metadata.call_risk(&call).await);
         let gate = gate::Gate::new(self.risk_limit, context.grants(), context.approval());
         match gate
-            .admit(name, risk, &tool.summary(), arguments, context.cancel())
+            .admit(name, risk, &metadata.summary(), arguments, context.cancel())
             .await
         {
             gate::Admission::Allow => {}
             gate::Admission::Deny(output) => return output,
         }
-        match tool.execute(arguments, context).await {
-            Ok(output) => output,
-            Err(error) => ToolOutput::error(format!("{error:#}")),
+        match port::BuiltinTool::with_context(tool, context)
+            .call(&call)
+            .await
+        {
+            Ok(reply) => port::to_output(reply),
+            Err(error) => ToolOutput::error(error),
         }
     }
 }

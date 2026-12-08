@@ -15,6 +15,7 @@ interface types {
 
   record tool-spec {
     id: string,
+    brief: option<string>,
     description: string,
     parameters: string,
   }
@@ -22,11 +23,19 @@ interface types {
   record tool-call {
     id: string,
     arguments: string,
+    arguments-error: option<string>,
+  }
+
+  record image {
+    mime: string,
+    data: string,
   }
 
   record tool-reply {
     content: string,
     is-error: bool,
+    details: option<string>,
+    images: list<image>,
   }
 
   enum chunk-kind {
@@ -48,6 +57,7 @@ interface types {
 
   record provider-request {
     model: string,
+    system-prompt: string,
     messages: string,
     tools: string,
   }
@@ -146,8 +156,10 @@ interface types {
 
   record span {
     text: string,
+    color: option<string>,
     bold: bool,
     dim: bool,
+    italic: bool,
   }
 
   record row {

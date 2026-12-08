@@ -45,7 +45,7 @@
 | `77942bd` | `recursive-planner` | KERN-10 |
 | `64134ac` | 会话选择器可读标签 | SES-10 |
 | `08207b5` / `c46d877` | 0.2.0 发布 + README | ENG-09 |
-| 待提交 | 逐项销号：契约快照、预算软着陆、基准、文件租约、接管、段落预算、技能召回、命令绑定、门禁策略、store 端口、context 面、装配集中；SES-12/13、WASM-08、WASM-10 不做 | ENG-11/12、KERN-11、TOOL-12/13、MP-06/07、CTX-06/07/08、UI-07、GATE-08、SES-14、CFG-09 |
+| 待提交 | 逐项销号：工具端口、渲染器面、契约快照、预算软着陆、基准、文件租约、接管、段落预算、技能召回、命令绑定、门禁策略、store 端口、context 面、装配集中、kern 骨架与 Gate/Assembly、TUI 切换登记；SES-12/13、WASM-08、WASM-10 不做 | ENG-11/12/13/14、KERN-11、TOOL-12/13、MP-06/07、CTX-06/07/08、UI-07、GATE-08、SES-14/15、CFG-09 |
 
 ---
 
@@ -87,7 +87,7 @@
 | TOOL-13 | 跨进程文件租约（`edit`/`write` 包住读-改-写） | 新增 | 完成 | `edit`/`write` 取租约，`tests/file_lease.rs` 双进程验证 |
 | TOOL-14 | 原子写与统一截断 | 现有 | 完成 | `tools/mod.rs::write_atomically`、`truncate.rs` |
 | TOOL-15 | 内置工具声明静态风险档 | 新增 | 完成 | `read/grep/find/ls=low`，写与执行 `medium`，`ask_question=none` |
-| TOOL-16 | 工具实现改为 `tool` 插件面 | 新增 | 未完成 | 方案 S2 |
+| TOOL-16 | 工具实现改为 `tool` 插件面 | 新增 | 完成 | `tools/port.rs`：Registry 的全部调用点走 `ToolPort`（list/call/risk/call_risk/summary/concurrency_safe/prompt_section），内置/WASM/MCP 同构 |
 
 ## 3. Provider
 
@@ -104,7 +104,7 @@
 | AIP-09 | 思考等级与 per-model 预算 | 现有 | 完成 | `ai/*`、`models.rs` |
 | AIP-10 | 提示缓存（Anthropic `cache_control`） | 现有 | 完成 | `ai/anthropic.rs` |
 | AIP-11 | `api_key_command` 凭据钩子 + 401 刷新重试 | 现有 | 完成 | `credentials.rs`、`settings.rs` |
-| AIP-12 | provider 改为 `provider` 插件面（拉取式流） | 新增 | 未完成 | 方案 S2/S3 |
+| AIP-12 | provider 改为 `provider` 插件面（拉取式流） | 新增 | 完成 | `ai/pull.rs` + `agent/run.rs::open_port_stream`：环经端口拉取，端口异步、事件保真 |
 
 ## 4. 会话与存储
 
@@ -124,6 +124,7 @@
 | SES-12 | 计划节点自动推进 | 新增 | 不做 | 计划是「可审阅的指引」，不驱动环；按轮自动勾选会与模型实际进度错位，推进应由 planner/replan 显式表达 |
 | SES-13 | 计划表 SQLite 投影（`plans`/`plan_nodes`） | 新增 | 不做 | entry 即权威，无按节点查询需求；投影是第二份状态 |
 | SES-14 | store 改为 `store` 插件面 | 新增 | 完成 | `session/store.rs` 端口 + SQLite/JSONL 两实现 + `wit/plugin/store.wit`；WASM 载体见 WASM-07 |
+| SES-15 | TUI 切换会话时释放旧登记并登记新会话 | 新增 | 完成 | `tui/mod.rs::replace_session`：`/new`、`/resume`、`/import`、`/clone`、`/fork` 全覆盖 |
 
 ## 5. 多实例
 
@@ -166,7 +167,7 @@
 | WASM-09 | 组件签名验证 | 新增 | 不做 | 无信任锚；校验和只防撕裂 |
 | WASM-10 | 通用进程插件宿主（非 MCP） | 新增 | 不做 | MCP stdio 已承担进程插件角色；再建一套 JSON-RPC 宿主是重复能力，收益不足 |
 | WASM-11 | 组件间互调（Channel 消息层） | 新增 | 不做 | 单进程内把 trait 调用降级为序列化 |
-| WASM-12 | 四层 crate 拆分（kern/base/feat/ui/host） | 新增 | 未完成 | 方案 S1 |
+| WASM-12 | 四层 crate 拆分（kern/base/feat/ui/host） | 新增 | 未完成 | 同 ENG-10：kern 已建，其余四层待拆 |
 
 ## 8. 上下文与资源
 
@@ -192,7 +193,7 @@
 | UI-05 | `Ctrl+G` 外部编辑器 | 现有 | 完成 | `tui/editor.rs` |
 | UI-06 | 审批/提问/树/选择器/设置面板 | 现有 | 完成 | `tui/app.rs` |
 | UI-07 | 动作字符串化（`Action` enum → 动作 id 表） | 新增 | 完成 | `keybindings.rs`：id 字符串表 + `cmd.<name>` 命令绑定 |
-| UI-08 | 渲染器插件面（工具卡片/JSON 树/预览） | 新增 | 未完成 | 方案 S6 |
+| UI-08 | 渲染器插件面（工具卡片/JSON 树/预览） | 新增 | 完成 | `renderers.rs`：`RendererPort` 注册表 + 内置 markdown/plain；span 用语义色，TUI 只做主题映射 |
 | UI-09 | 通道插件面（tui/text/json/rpc 作为内置组件） | 新增 | 未完成 | 方案 S2 |
 | UI-10 | `web` 内置通道 | 新增 | 不做 | 违反「单二进制无运行时依赖」 |
 
@@ -223,9 +224,13 @@
 | ENG-07 | 插件化方案 | 新增 | 完成 | `docs/plugin-architecture.md`（设计定稿，未实现） |
 | ENG-08 | 功能台账（本文件） | 新增 | 完成 | 每次改动必须更新 |
 | ENG-09 | 0.2.0 发布（tag + 三平台产物） | 新增 | 完成 | `v0.2.0`、`scripts/dist.sh` |
-| ENG-10 | 拆 crate（kern/base/feat/ui/host） | 新增 | 未完成 | 方案 S1 |
+| ENG-10 | 拆 crate（kern/base/feat/ui/host） | 新增 | 未完成 | 依赖 ENG-13（kern 骨架已完成）；base/feat/ui/host 未拆 |
 | ENG-11 | 契约快照测试（WIT ↔ trait 一致） | 新增 | 完成 | `wit/plugin/` 12 面 + `src/ports/`，`tests/contract_snapshot.rs` |
 | ENG-12 | 基准脚本（启动、append p99、`list` 万条会话） | 新增 | 完成 | `tests/bench.rs`、`scripts/bench.sh`（`--ignored`） |
+| ENG-13 | `crates/kern` 骨架（12 面端口迁移 + Slot/Registry/Bus + 假实现测试） | 新增 | 完成 | S1 第一步；根包 `pub use wind_pi_kern::ports`，架构守卫禁止 kern 引 IO 与业务模块 |
+| ENG-14 | `crates/kern` 的 Gate/Assembly + 假实现（S1 收尾） | 新增 | 完成 | `crates/kern/src/{gate,assembly}.rs`：策略/审批通道/装载器由上层实现，内置 `Ceiling` |
+| ENG-15 | `crates/kern` 的 turn 环（拉流 + 工具 + Gate，假实现） | 新增 | 完成 | `crates/kern/src/turn.rs`；S1 出口达成：无 IO 依赖、假实现跑通空环、旧代码未动 |
+| ENG-16 | provider 拉取式适配器（async 推送 → 同步批量拉取） | 新增 | 完成 | `ai/pull.rs`：事件保真编码（工具调用增量、stop/usage）、有界背压、错误转 Done |
 
 ---
 
@@ -234,18 +239,18 @@
 | 状态 | 数量 |
 | --- | --- |
 | 现有（行为未变） | 56 |
-| 新增 | 62 |
+| 新增 | 67 |
 | 改动 | 4 |
 | 去掉 | 1 |
 
 | 进度 | 数量 |
 | --- | --- |
-| 完成 | 106 |
-| 未完成 | 7 |
+| 完成 | 114 |
+| 未完成 | 4 |
 | 回退 | 1 |
 | 不做 | 9 |
 
-共 123 行功能项（不含第 14 节的回退与不做索引）。
+共 128 行功能项（不含第 14 节的回退与不做索引）。
 
 > 数字随表变动。复核命令：
 >
@@ -258,9 +263,8 @@
 | 组 | 功能 ID | 对应方案片 |
 | --- | --- | --- |
 | 契约与内核 | WASM-12、ENG-10 | S1 |
-| 内置组件化 | TOOL-16、AIP-12、UI-09 | S2 |
+| 内置组件化 | UI-09 | S2 |
 | WASM 宿主 | WASM-07 | S3 |
-| 渲染外部化 | UI-08 | S6 |
 
 ## 14. 回退与不做（备查）
 

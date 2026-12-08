@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/kern"]
+resolver = "3"
+
 [package]
 name = "wind-pi"
 version = "0.2.0"
@@ -15,6 +19,7 @@ name = "wind-pi"
 path = "src/main.rs"
 
 [dependencies]
+wind-pi-kern = { path = "crates/kern" }
 anyhow = "=1.0.105"
 hmac = "=0.12.1"
 sha2 = "=0.10.9"

@@ -1,15 +1,28 @@
 //! `provider` port: models plus a pull-based chunk stream.
 //!
 //! `next(max)` returns a batch: a token per boundary crossing would dominate
-//! the cost of small models.
+//! the cost of small models. Both methods are asynchronous on the Rust side so
+//! the kernel loop can drive a provider without a thread or a nested runtime;
+//! the WIT face stays synchronous and the carrier (a WASM or process host)
+//! bridges the wait.
+
+use std::future::Future;
+use std::pin::Pin;
+
+/// One request to open a stream.
+pub type StartFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Box<dyn ChunkStream>, String>> + Send + 'a>>;
+
+/// One batch from a stream.
+pub type NextFuture<'a> = Pin<Box<dyn Future<Output = Vec<Chunk>> + Send + 'a>>;
 
 pub trait ProviderPort: Send + Sync {
     fn models(&self, base_url: &str) -> Vec<ModelInfo>;
-    fn start(&self, request: &ProviderRequest) -> Result<Box<dyn ChunkStream>, String>;
+    fn start<'a>(&'a self, request: &'a ProviderRequest) -> StartFuture<'a>;
 }
 
 pub trait ChunkStream: Send {
-    fn next(&mut self, max: usize) -> Vec<Chunk>;
+    fn next<'a>(&'a mut self, max: usize) -> NextFuture<'a>;
     fn close(&mut self);
 }
 
@@ -24,6 +37,9 @@ pub struct ModelInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRequest {
     pub model: String,
+    /// The system prompt is separate from the transcript: providers that
+    /// accept it as its own field must not have to guess.
+    pub system_prompt: String,
     pub messages: String,
     pub tools: String,
 }

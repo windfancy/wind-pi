@@ -12,12 +12,13 @@ use crate::agent::events::AgentEvent;
 use crate::agent::reflect::{Reflect, Tried, TurnFacts};
 use crate::compaction::estimate_tokens;
 use crate::agent::{AgentConfig, AgentContext, AgentListener};
-use crate::ai::ChatRequest;
 use crate::ai::Provider;
 use crate::ai::event::AssistantEvent;
+use crate::ai::pull::PullProvider;
 use crate::ai::types::{
     AssistantMessage, Content, Message, Model, StopReason, ToolCall, Usage, now_millis,
 };
+use crate::ports::provider::{ProviderPort, ProviderRequest};
 use crate::tools::{ToolContext, ToolOutput, ToolRegistry};
 
 /// Runs turns until the model stops calling tools.
@@ -346,13 +347,11 @@ async fn stream_with_retry<P: Provider>(
     context: &mut AgentContext,
     tools: &[crate::ai::types::ToolSpec],
 ) -> Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>> {
+    // The provider is reached through its port: a built-in today, a WASM or
+    // process plugin later, with the same stream handling either way.
+    let port = PullProvider::new(provider, model.clone());
     let start = request_start(&context.messages, config.context_tokens);
-    let request = ChatRequest {
-        system_prompt: &config.system_prompt,
-        messages: &context.messages[start..],
-        tools,
-    };
-    match provider.stream(model, request).await {
+    match open_port_stream(&port, &config.system_prompt, &context.messages[start..], tools).await {
         Ok(events) => Ok(events),
         Err(error) if is_context_overflow(&error.to_string()) => {
             crate::compaction::compact_now(
@@ -366,15 +365,64 @@ async fn stream_with_retry<P: Provider>(
             .map_err(|compact_error| {
                 anyhow::anyhow!("context overflow; compaction failed: {compact_error:#}")
             })?;
-            let request = ChatRequest {
-                system_prompt: &config.system_prompt,
-                messages: &context.messages,
-                tools,
-            };
-            provider.stream(model, request).await
+            open_port_stream(&port, &config.system_prompt, &context.messages, tools).await
         }
         Err(error) => Err(error),
     }
+}
+
+/// Opens one stream through the provider port and turns its chunks back into
+/// the events the loop consumes.
+async fn open_port_stream<P: Provider>(
+    port: &PullProvider<'_, P>,
+    system_prompt: &str,
+    messages: &[Message],
+    tools: &[crate::ai::types::ToolSpec],
+) -> Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>> {
+    let request = ProviderRequest {
+        model: String::new(),
+        system_prompt: system_prompt.to_string(),
+        messages: serde_json::to_string(messages)
+            .map_err(|error| anyhow::anyhow!("could not encode the transcript: {error}"))?,
+        tools: port_tools(tools),
+    };
+    let mut stream = port
+        .start(&request)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let batch = stream.next(64).await;
+            if batch.is_empty() {
+                break;
+            }
+            for chunk in batch {
+                if let Some(event) = crate::ai::pull::decode(chunk)
+                    && sender.send(event).is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+    Ok(receiver)
+}
+
+/// Encodes the request's tool declarations for the port.
+fn port_tools(tools: &[crate::ai::types::ToolSpec]) -> String {
+    let values: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "id": tool.name,
+                "brief": tool.brief,
+                "description": tool.description,
+                "parameters": tool.parameters.to_string(),
+            })
+        })
+        .collect();
+    Value::Array(values).to_string()
 }
 
 /// Provider wording for a request that exceeds the model's context window.

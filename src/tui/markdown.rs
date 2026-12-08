@@ -1,114 +1,64 @@
 //! Markdown rendering for assistant messages and tool details.
+//!
+//! Parsing lives in [`crate::renderers`] behind the `renderer` port; this
+//! module maps the semantic color tokens to the current theme and keeps the
+//! tool-detail styling. A replaced renderer therefore needs no interface
+//! change.
 
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::ports::renderer::View;
+use crate::renderers::default_renderers;
 use crate::tui::theme::Theme;
 
-/// Renders Markdown as styled lines: headings, emphasis, code blocks, lists,
-/// and quotes. Diff code blocks color added and removed lines.
+/// Renders Markdown as styled lines through the active renderer set.
 pub fn render(text: &str, theme: &Theme) -> Vec<Line<'static>> {
-    let base = Style::new().fg(theme.text);
-    let mut style = base;
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut code_lang = String::new();
-    let mut in_code = false;
-
-    for event in Parser::new(text) {
-        match event {
-            Event::Start(Tag::Paragraph) => flush(&mut lines, &mut spans),
-            Event::End(TagEnd::Paragraph) => flush(&mut lines, &mut spans),
-            Event::Start(Tag::Heading { .. }) => {
-                flush(&mut lines, &mut spans);
-                style = base.fg(theme.accent).add_modifier(Modifier::BOLD);
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                flush(&mut lines, &mut spans);
-                style = base;
-            }
-            Event::Start(Tag::Strong) => style = style.add_modifier(Modifier::BOLD),
-            Event::End(TagEnd::Strong) => style = style.remove_modifier(Modifier::BOLD),
-            Event::Start(Tag::Emphasis) => style = style.add_modifier(Modifier::ITALIC),
-            Event::End(TagEnd::Emphasis) => style = style.remove_modifier(Modifier::ITALIC),
-            Event::Start(Tag::BlockQuote(..)) => {
-                flush(&mut lines, &mut spans);
-                style = Style::new().fg(theme.dim);
-            }
-            Event::End(TagEnd::BlockQuote(_)) => {
-                flush(&mut lines, &mut spans);
-                style = base;
-            }
-            Event::Start(Tag::Item) => {
-                flush(&mut lines, &mut spans);
-                spans.push(Span::styled("- ", Style::new().fg(theme.dim)));
-            }
-            Event::End(TagEnd::Item) => flush(&mut lines, &mut spans),
-            Event::Start(Tag::CodeBlock(kind)) => {
-                flush(&mut lines, &mut spans);
-                in_code = true;
-                code_lang = match kind {
-                    CodeBlockKind::Fenced(lang) => lang.to_string(),
-                    CodeBlockKind::Indented => String::new(),
-                };
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                in_code = false;
-                code_lang.clear();
-            }
-            Event::Text(text) => {
-                if in_code {
-                    let mut rows: Vec<&str> = text.split('\n').collect();
-                    if rows.len() > 1 && rows.last() == Some(&"") {
-                        rows.pop();
-                    }
-                    for row in rows {
-                        lines.push(Line::styled(
-                            format!("  {row}"),
-                            code_line_style(row, &code_lang, theme),
-                        ));
-                    }
-                } else {
-                    spans.push(Span::styled(text.to_string(), style));
-                }
-            }
-            Event::Code(code) => spans.push(Span::styled(
-                code.to_string(),
-                Style::new().fg(theme.accent),
-            )),
-            Event::SoftBreak | Event::HardBreak => flush(&mut lines, &mut spans),
-            Event::Rule => {
-                flush(&mut lines, &mut spans);
-                lines.push(Line::styled("---", Style::new().fg(theme.dim)));
-            }
-            _ => {}
-        }
-    }
-    flush(&mut lines, &mut spans);
-    while lines.last().is_some_and(|line| line.spans.is_empty()) {
-        lines.pop();
-    }
-    lines
+    to_lines(default_renderers().render("markdown", text, 0), theme)
 }
 
-fn flush(lines: &mut Vec<Line<'static>>, spans: &mut Vec<Span<'static>>) {
-    if !spans.is_empty() {
-        lines.push(Line::from(std::mem::take(spans)));
-    }
+/// Maps one renderer view to terminal lines.
+///
+/// This is the only place that knows both worlds: a renderer emits semantic
+/// color tokens, the theme decides what they look like.
+pub fn to_lines(view: View, theme: &Theme) -> Vec<Line<'static>> {
+    view.rows
+        .into_iter()
+        .map(|row| {
+            let spans: Vec<Span<'static>> = row
+                .spans
+                .into_iter()
+                .map(|span| {
+                    let mut style = Style::new().fg(color_of(span.color.as_deref(), theme));
+                    if span.bold {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
+                    if span.dim {
+                        style = style.add_modifier(Modifier::DIM);
+                    }
+                    if span.italic {
+                        style = style.add_modifier(Modifier::ITALIC);
+                    }
+                    Span::styled(span.text, style)
+                })
+                .collect();
+            Line::from(spans)
+        })
+        .collect()
 }
 
-/// Colors one code block line; diff blocks mark additions and removals.
-pub fn code_line_style(line: &str, lang: &str, theme: &Theme) -> Style {
-    if lang == "diff" || lang == "patch" {
-        if line.starts_with('+') {
-            return Style::new().fg(theme.diff_add);
-        }
-        if line.starts_with('-') {
-            return Style::new().fg(theme.diff_remove);
-        }
+fn color_of(token: Option<&str>, theme: &Theme) -> Color {
+    match token {
+        Some("accent") => theme.accent,
+        Some("dim") => theme.dim,
+        Some("error") => theme.error,
+        Some("user") => theme.user,
+        Some("tool") => theme.tool,
+        Some("code") => theme.code,
+        Some("diff-add") => theme.diff_add,
+        Some("diff-remove") => theme.diff_remove,
+        _ => theme.text,
     }
-    Style::new().fg(theme.code)
 }
 
 /// Colors one line of tool output; diff-style +/- lines are highlighted.
@@ -133,19 +83,60 @@ mod tests {
             "## Title\n\n- one\n- two\n\n```diff\n+added\n-removed\n```\n",
             &theme,
         );
-        assert!(lines.iter().any(|line| line.spans.iter().any(|span| span.content.contains("Title"))));
-        assert!(lines.iter().any(|line| line.spans.iter().any(|span| span.content == "- ")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.spans.iter().any(|span| span.content.contains("Title")))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.spans.iter().any(|span| span.content == "- "))
+        );
         let added = lines
             .iter()
             .find(|line| line.spans.iter().any(|span| span.content.contains("+added")))
             .expect("added diff line");
-        assert_eq!(added.style.fg, Some(theme.diff_add));
+        assert_eq!(added.spans[0].style.fg, Some(theme.diff_add));
     }
 
     #[test]
     fn renders_inline_code() {
         let lines = render("run `cargo test` now", &Theme::dark());
-        let joined: String = lines[0].spans.iter().map(|span| span.content.as_ref()).collect();
+        let joined: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
         assert!(joined.contains("cargo test"));
+    }
+
+    #[test]
+    fn semantic_colors_map_to_the_theme() {
+        let theme = Theme::dark();
+        let view = View {
+            rows: vec![crate::ports::renderer::Row {
+                spans: vec![
+                    crate::ports::renderer::Span {
+                        text: "a".to_string(),
+                        color: Some("accent".to_string()),
+                        bold: true,
+                        dim: false,
+                        italic: false,
+                    },
+                    crate::ports::renderer::Span {
+                        text: "b".to_string(),
+                        color: Some("diff-remove".to_string()),
+                        bold: false,
+                        dim: false,
+                        italic: false,
+                    },
+                ],
+                indent: 0,
+            }],
+        };
+        let lines = to_lines(view, &theme);
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme.accent));
+        assert_eq!(lines[0].spans[1].style.fg, Some(theme.diff_remove));
     }
 }

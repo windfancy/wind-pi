@@ -3542,8 +3542,17 @@ dependencies = [
  "url",
  "wasmparser 0.247.0",
  "wasmtime",
+ "wind-pi-kern",
  "windows-sys",
  "x509-parser",
+]
+
+[[package]]
+name = "wind-pi-kern"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

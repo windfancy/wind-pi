@@ -1,4 +1,4 @@
-//! Contract snapshots: `wit/plugin/*.wit` and `src/ports/*.rs` must agree.
+//! Contract snapshots: `wit/plugin/*.wit` and `crates/kern/src/ports/*.rs` must agree.
 //!
 //! This is the S0 guard from `docs/plugin-architecture.md`: every interface has
 //! a trait of the same face, with exactly the same method set (the WIT method
@@ -69,7 +69,7 @@ fn interface_block(face: &str) -> String {
 
 /// The Rust source owning one face's trait.
 fn port_source(file: &str) -> String {
-    let path = repository().join("src").join("ports").join(file);
+    let path = repository().join("crates").join("kern").join("src").join("ports").join(file);
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
@@ -104,7 +104,7 @@ fn rust_trait_methods(source: &str, trait_name: &str) -> BTreeSet<String> {
             let line = line.trim_start();
             line.strip_prefix("fn ")
                 .and_then(|rest| rest.split('(').next())
-                .map(str::to_string)
+                .map(|name| name.split('<').next().unwrap_or(name).to_string())
         })
         .collect()
 }
@@ -170,7 +170,7 @@ fn every_face_has_a_wit_interface_and_a_port_file() {
         let source = port_source(&file);
         assert!(
             source.contains(&format!("pub trait {trait_name}")),
-            "src/ports/{file} has no `pub trait {trait_name}`"
+            "crates/kern/src/ports/{file} has no `pub trait {trait_name}`"
         );
     }
     let mut expected: BTreeSet<&str> = FACES.iter().map(|(face, _)| *face).collect();
@@ -180,11 +180,11 @@ fn every_face_has_a_wit_interface_and_a_port_file() {
         "wit/plugin declares an interface no port or loader owns"
     );
     for (face, _) in FACES {
-        let ports_mod = fs::read_to_string(repository().join("src/ports/mod.rs"))
-            .expect("read src/ports/mod.rs");
+        let ports_mod = fs::read_to_string(repository().join("crates/kern/src/ports/mod.rs"))
+            .expect("read crates/kern/src/ports/mod.rs");
         assert!(
             ports_mod.contains(&format!("pub mod {face};")),
-            "src/ports/mod.rs does not declare `{face}`"
+            "crates/kern/src/ports/mod.rs does not declare `{face}`"
         );
     }
 }
@@ -228,7 +228,7 @@ fn host_and_init_interfaces_stay_minimal() {
 
 #[test]
 fn repository_paths_are_what_the_guards_read() {
-    let ports = repository().join("src").join("ports");
+    let ports = repository().join("crates").join("kern").join("src").join("ports");
     assert!(ports.is_dir(), "{} is not a directory", ports.display());
     assert!(
         Path::new(&repository()).join("wit").join("plugin").is_dir(),
