@@ -65,7 +65,7 @@ All notable changes to wind-pi are recorded here. The format follows
   interface set, the method set, or `API_VERSION` drifts.
 
 - Benchmarks for startup latency, append p99 and listing ten thousand
-  sessions (`tests/bench.rs`, run with `scripts/bench.sh`).
+  sessions (`tests/bench.rs`; `cargo test --release --test bench -- --ignored`).
 
 - The three built-in context sources (tool rules, skills, memory) implement
   the `ContextPort` face and are collected in `src/context.rs`; the six
@@ -74,6 +74,28 @@ All notable changes to wind-pi are recorded here. The format follows
 - `assembly::assemble` is now the single construction point: backend, session,
   tools, provider, resources, memory and the initial system prompt are built in
   one ordered function, and the modes only receive `Assembled`.
+
+- `crates/base` now owns the built-in tools, the input expansion, the file
+  lease and the config-directory resolution; the root re-exports `tools`,
+  `input`, `lock` and `paths`, and the layer guards scan the base crate.
+
+- The 12-face loader is in place (`host/src/plugin.rs`): face validation, a
+  numeric contract check against `API_VERSION`, one probe per face with a
+  per-face fallback (`Registry::fail_face`) and drain before replacement.
+
+- `crates/ui` holds the whole UI layer now: the one-shot channels, the renderer
+  registry, the keybindings and the TUI. `crates/host` holds the WASM and MCP
+  carriers plus the component loader. The root crate only keeps the binary, CLI
+  parsing, setup and the run assembler.
+
+- `crates/feat` starts the feature layer: the budget policy, the turn reflector,
+  the planner and the system-prompt section arbiter moved out of the root crate
+  (which re-exports them), so the policies sit below the agent loop.
+
+- `crates/base` is the base layer now: message/event types, the risk level, the
+  plan domain, the provider trait and request, compaction, and the whole session
+  side (entry shapes, `SessionStore` port, JSONL and SQLite backends, the
+  manager). The root crate re-exports every path, so call sites are unchanged.
 
 - The kernel crate gained `Gate` (policy + approval channel, built-in `Ceiling`),
   `Assembly` (manifest + loader, core defaults, failed components reported as

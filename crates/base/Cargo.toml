@@ -1,0 +1,36 @@
+[package]
+name = "wind-pi-base"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "wind-pi base layer: the domain types shared by providers, tools and storage"
+license = "MIT"
+
+[dependencies]
+wind-pi-kern = { path = "../kern" }
+futures-util = "=0.3.34"
+hmac = "=0.12.1"
+hex = "=0.4.3"
+sha2 = "=0.10.9"
+native-tls = "=0.2.18"
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream", "blocking", "default-tls", "native-tls", "socks"] }
+url = "=2.5.9"
+x509-parser = "=0.16.0"
+getrandom = "=0.2.17"
+anyhow = "=1.0.105"
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tokio = { version = "=1.54.1", features = ["rt", "macros", "process", "time", "io-util", "sync", "fs", "net"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
+regex = "=1.13.2"
+base64 = "=0.22.1"
+unicode-width = "=0.2.3"
+similar = "=3.2.1"
+tempfile = "=3.27.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"

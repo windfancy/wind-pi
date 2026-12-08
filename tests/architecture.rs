@@ -81,14 +81,14 @@ fn assert_no_imports(dir: &Path, forbidden: &[&str]) {
 /// way around.
 #[test]
 fn the_store_layer_does_not_reference_the_interface() {
-    assert_no_imports(&manifest_dir().join("src/session"), &["tui", "cli"]);
+    assert_no_imports(&manifest_dir().join("crates/base/src/session"), &["tui", "cli"]);
 }
 
 /// Tools are what the interface and the loop run; neither may be a dependency
 /// of a tool implementation.
 #[test]
 fn tools_do_not_reference_the_interface() {
-    assert_no_imports(&manifest_dir().join("src/tools"), &["tui", "cli"]);
+    assert_no_imports(&manifest_dir().join("crates/base/src/tools"), &["tui", "cli"]);
 }
 
 /// The agent loop may know the tool contract, not the tool implementations.
@@ -109,7 +109,7 @@ fn the_agent_loop_depends_only_on_tool_contracts() {
         "ToolSpec",
     ];
     let mut violations = Vec::new();
-    for path in rust_files(&manifest_dir().join("src/agent")) {
+    for path in rust_files(&manifest_dir().join("crates/feat/src/agent")) {
         let source = read(&path);
         for line in production_part(&source).lines() {
             let line = line.trim_start();
@@ -141,7 +141,7 @@ fn assembly_happens_in_one_place() {
     let source = read(&assembly);
     for required in [
         "ToolRegistry::coding_agent",
-        "load_components_many_with_report",
+        "load_components",
         "mcp::load",
         "AnyProvider::for_model",
     ] {

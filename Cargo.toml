@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/kern"]
+members = ["crates/kern", "crates/base", "crates/feat", "crates/ui", "crates/host"]
 resolver = "3"
 
 [package]
@@ -20,6 +20,10 @@ path = "src/main.rs"
 
 [dependencies]
 wind-pi-kern = { path = "crates/kern" }
+wind-pi-base = { path = "crates/base" }
+wind-pi-feat = { path = "crates/feat" }
+wind-pi-ui = { path = "crates/ui" }
+wind-pi-host = { path = "crates/host" }
 anyhow = "=1.0.105"
 hmac = "=0.12.1"
 sha2 = "=0.10.9"

@@ -38,6 +38,10 @@
 | `src/cli.rs` | 加载配置/会话、text/json/rpc 分派、一次性运行 | `RunContext`、`JsonListener` |
 | `src/config.rs` | CLI 解析、参数覆盖 | `Config`、`Overrides`、`Mode`、`SessionChoice` |
 | `crates/kern/src/` | 内核层：12 面端口 trait（根包 re-export）、`Slot`/`Registry`/`Bus`；不含 IO 与业务类型 | `ports`、`Slot`、`Registry`、`Bus` |
+| `crates/base/src/` | 基础层：消息/事件/风险/计划/provider trait/压缩/会话域与后端/工具/输入/文件租约 | `types`、`event`、`risk`、`plan`、`provider`、`compaction`、`session`、`tools`、`input`、`lock` |
+| `crates/feat/src/` | 功能层：预算、轮末反思、计划器、提示词段落仲裁 | `budget`、`reflect`、`planner`、`prompt` |
+| `crates/ui/src/` | UI 层：内置通道（text/json/rpc）、渲染器注册表、TUI、键位 | `channel`、`renderers`、`tui`、`keybindings` |
+| `crates/host/src/` | 宿主层：WASM 组件宿主（含 WIT 契约）、MCP stdio、组件装载 | `wasm`、`mcp`、`assembly` |
 | `src/settings.rs` | 全局/项目配置、环境变量、设置草稿 | `Settings`、`SettingsDraft`、`CompactionSettings` |
 | `src/models.rs` | 内置模型元数据、`models.json` 覆盖 | `ModelCatalog`、`ModelInfo` |
 | `src/assembly.rs` | 唯一的装配点：store/会话/工具/组件/MCP/provider/资源/memory/初始 prompt，按配置与信任决定 | `Assembled`、`assemble`、`build_tools` |

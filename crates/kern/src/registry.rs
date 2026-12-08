@@ -47,6 +47,18 @@ impl Registry {
         self.for_owner(id, |slot| slot.fail(reason))
     }
 
+    /// Marks one owner's slot on one face failed; returns how many.
+    pub fn fail_face(&mut self, kind: &str, id: &str, reason: &str) -> usize {
+        let mut failed = 0;
+        if let Some(slots) = self.slots.get_mut(kind) {
+            for slot in slots.iter_mut().filter(|slot| slot.id == id) {
+                slot.fail(reason);
+                failed += 1;
+            }
+        }
+        failed
+    }
+
     /// Removes every slot of `id`; returns how many.
     pub fn remove(&mut self, id: &str) -> usize {
         let mut removed = 0;

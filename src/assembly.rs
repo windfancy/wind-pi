@@ -410,65 +410,7 @@ pub fn build_provider(settings: &Settings, config: &Config) -> Result<crate::ai:
     .with_refresh(settings.key_refresh(&config.cwd)))
 }
 
-/// Loads only the component tools.
-///
-/// Used at startup and by the watcher: a reload must not re-run the built-in
-/// construction or reconnect every MCP server.
-pub fn load_components(
-    config: &Config,
-    trusted: bool,
-) -> (Vec<Box<dyn crate::tools::Tool>>, Vec<ComponentReport>) {
-    if config.no_tools || config.no_components {
-        return (Vec::new(), Vec::new());
-    }
-    let scope = crate::wasm::Scope {
-        allow_any: config.allow_any,
-        allow_private: config.allow_private,
-        allow_hosts: config.allow_hosts.clone(),
-        proxies: config.proxies.clone(),
-        read_roots: config.read_roots.clone(),
-        listen_any: config.listen_any,
-        net_probe: config.net_probe.clone(),
-        component_limits: config.component_limits.clone(),
-    };
-    crate::wasm::load_components_many_with_report(
-        &component_dirs(config, trusted),
-        report_dir(&config.cwd),
-        &scope,
-    )
-}
-
-/// Component directories: an explicit `--components` wins; otherwise the
-/// trusted project's folders come first, then the config directory.
-pub fn component_dirs(config: &Config, trusted: bool) -> Vec<PathBuf> {
-    if let Some(dir) = &config.components_dir {
-        return vec![dir.clone()];
-    }
-    let mut dirs = Vec::new();
-    if trusted {
-        for name in ["Component", "components"] {
-            let dir = config.cwd.join(name);
-            if dir.is_dir() && !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
-        }
-    }
-    let installed = config_directory().join("components");
-    if installed.is_dir() && !dirs.contains(&installed) {
-        dirs.push(installed);
-    }
-    dirs
-}
-
-/// Where run output other than sessions lands:
-/// `<cwd>/reports/<YYYY-MM-DD>/<component id>/…`.
-///
-/// Component payloads (`raw/` downloads, job checkpoints, the audit stream) are
-/// dated so a day's artefacts stay together and nothing accumulates in the
-/// config directory.
-pub fn report_dir(cwd: &Path) -> PathBuf {
-    cwd.join("reports").join(crate::session::today_stamp())
-}
+pub use wind_pi_host::assembly::{component_dirs, load_components, report_dir};
 
 /// The directory holding the config file, with `components/` beside it.
 fn config_directory() -> PathBuf {

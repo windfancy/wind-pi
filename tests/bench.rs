@@ -4,7 +4,7 @@
 //! Ignored by default so `cargo test` stays fast; run them in release mode:
 //!
 //! ```bash
-//! scripts/bench.sh
+//! cargo test --release --test bench -- --ignored --nocapture
 //! cargo test --release --test bench -- --ignored --nocapture
 //! ```
 //!

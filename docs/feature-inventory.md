@@ -167,7 +167,7 @@
 | WASM-09 | 组件签名验证 | 新增 | 不做 | 无信任锚；校验和只防撕裂 |
 | WASM-10 | 通用进程插件宿主（非 MCP） | 新增 | 不做 | MCP stdio 已承担进程插件角色；再建一套 JSON-RPC 宿主是重复能力，收益不足 |
 | WASM-11 | 组件间互调（Channel 消息层） | 新增 | 不做 | 单进程内把 trait 调用降级为序列化 |
-| WASM-12 | 四层 crate 拆分（kern/base/feat/ui/host） | 新增 | 未完成 | 同 ENG-10：kern 已建，其余四层待拆 |
+| WASM-12 | 四层 crate 拆分（kern/base/feat/ui/host） | 新增 | 完成 | 同 ENG-10：五层 crate 建成，根只留 bin 与装配；分层守卫扫描各 crate |
 
 ## 8. 上下文与资源
 
@@ -224,12 +224,22 @@
 | ENG-07 | 插件化方案 | 新增 | 完成 | `docs/plugin-architecture.md`（设计定稿，未实现） |
 | ENG-08 | 功能台账（本文件） | 新增 | 完成 | 每次改动必须更新 |
 | ENG-09 | 0.2.0 发布（tag + 三平台产物） | 新增 | 完成 | `v0.2.0`、`scripts/dist.sh` |
-| ENG-10 | 拆 crate（kern/base/feat/ui/host） | 新增 | 未完成 | 依赖 ENG-13（kern 骨架已完成）；base/feat/ui/host 未拆 |
+| ENG-10 | 拆 crate（kern/base/feat/ui/host） | 新增 | 完成 | 五层 crate 建成：kern（端口/槽/总线/门禁/环）、base（类型/provider/会话/工具/配置）、feat（策略/资源/环）、ui（通道/渲染器/TUI）、host（WASM/MCP）；根只留 bin 与装配 |
 | ENG-11 | 契约快照测试（WIT ↔ trait 一致） | 新增 | 完成 | `wit/plugin/` 12 面 + `src/ports/`，`tests/contract_snapshot.rs` |
-| ENG-12 | 基准脚本（启动、append p99、`list` 万条会话） | 新增 | 完成 | `tests/bench.rs`、`scripts/bench.sh`（`--ignored`） |
+| ENG-12 | 基准脚本（启动、append p99、`list` 万条会话） | 新增 | 完成 | `tests/bench.rs`（`--ignored`，纯 cargo 命令运行） |
 | ENG-13 | `crates/kern` 骨架（12 面端口迁移 + Slot/Registry/Bus + 假实现测试） | 新增 | 完成 | S1 第一步；根包 `pub use wind_pi_kern::ports`，架构守卫禁止 kern 引 IO 与业务模块 |
 | ENG-14 | `crates/kern` 的 Gate/Assembly + 假实现（S1 收尾） | 新增 | 完成 | `crates/kern/src/{gate,assembly}.rs`：策略/审批通道/装载器由上层实现，内置 `Ceiling` |
 | ENG-15 | `crates/kern` 的 turn 环（拉流 + 工具 + Gate，假实现） | 新增 | 完成 | `crates/kern/src/turn.rs`；S1 出口达成：无 IO 依赖、假实现跑通空环、旧代码未动 |
+| ENG-18 | `crates/base` 起步：消息/事件/风险类型下沉 | 新增 | 完成 | `crates/base/src/{types,event,risk}.rs`；根包 `ai::types`、`ai::event`、`risk` 改为 re-export |
+| ENG-19 | `plan` 域下沉到 base | 新增 | 完成 | `crates/base/src/plan.rs`；根包 `agent::plan` re-export，`node_mut` 公开供会话重放 |
+| ENG-20 | 会话域类型与 `store` 端口下沉到 base | 新增 | 完成 | `crates/base/src/session/{mod,store}.rs`；根 `session` 的条目/摘要/store 路径改为 re-export |
+| ENG-21 | base 层完成：provider trait、compactor、会话后端与 manager 下沉 | 新增 | 完成 | `crates/base/src/{provider,compaction}.rs`、`session/*`；根 `ai::Provider`、`compaction`、`session` 改为 re-export |
+| ENG-22 | `crates/feat` 起步：预算、反思、计划、提示词 | 新增 | 完成 | `crates/feat/src/{budget,reflect,planner,prompt}.rs`；根 `agent::{budget,reflect,planner}` 与 `prompt` re-export |
+| ENG-23 | 工具实现、输入展开与文件租约下沉 base | 新增 | 完成 | `crates/base/src/tools/*`、`input.rs`、`lock.rs`；根 `tools`、`input`、`lock` re-export；分层守卫路径同步 |
+| ENG-25 | `crates/ui` 起步与配置目录解析下沉 base | 新增 | 完成 | `crates/ui/src/{channel,renderers}.rs`；`crates/base/src/paths.rs`（settings 与组件缓存共用） |
+| ENG-26 | 配置层、provider 协议、agent 环、TUI 与组件装载各归其层 | 新增 | 完成 | base：settings/config/providers/models/credentials/profiles/trust/ai；feat：agent；ui：tui/keybindings；host：assembly |
+| ENG-27 | 12 面插件装载器（注册校验、版本、探针、drain） | 新增 | 完成 | `crates/host/src/plugin.rs` + `Registry::fail_face`：未知面与新版本拒绝、按面探针失败回落、卸载后不再解析 |
+| WASM-13 | 插件仓库同步与全量重建（windtoolkit-wit） | 新增 | 完成 | 同步 `wit/wt` 命名；15 个插件按当前契约重建到 `dist/components`；wind-pi `testdata` 更新 7 个组件并通过 wasm 冒烟 |
 | ENG-16 | provider 拉取式适配器（async 推送 → 同步批量拉取） | 新增 | 完成 | `ai/pull.rs`：异步借用式适配器，事件保真（工具调用增量、stop/usage），环已接线（AIP-12） |
 | UI-11 | CLI 三通道走 `ChannelPort`（text/json/rpc） | 新增 | 完成 | `channel.rs::LineChannel`：text 的 delta 不换行、json/rpc 逐行；输出与原来逐字节一致 |
 | UI-12 | TUI 通道的事件编解码（`RenderEvent` + `TuiChannel`） | 新增 | 完成 | `tui/channel.rs`：12 类渲染事件 JSON 往返，审批/提问按 Gate 通道直连；待接入 ChannelListener（UI-09） |
@@ -241,18 +251,18 @@
 | 状态 | 数量 |
 | --- | --- |
 | 现有（行为未变） | 56 |
-| 新增 | 69 |
+| 新增 | 79 |
 | 改动 | 4 |
 | 去掉 | 1 |
 
 | 进度 | 数量 |
 | --- | --- |
-| 完成 | 117 |
-| 未完成 | 3 |
+| 完成 | 129 |
+| 未完成 | 1 |
 | 回退 | 1 |
 | 不做 | 9 |
 
-共 130 行功能项（不含第 14 节的回退与不做索引）。
+共 140 行功能项（不含第 14 节的回退与不做索引）。
 
 > 数字随表变动。复核命令：
 >
@@ -264,7 +274,6 @@
 
 | 组 | 功能 ID | 对应方案片 |
 | --- | --- | --- |
-| 契约与内核 | WASM-12、ENG-10 | S1 |
 | WASM 宿主 | WASM-07 | S3 |
 
 ## 14. 回退与不做（备查）
