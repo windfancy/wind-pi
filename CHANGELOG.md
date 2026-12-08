@@ -84,10 +84,14 @@ All notable changes to wind-pi are recorded here. The format follows
   `tmpl.kb`), and the risk-gate tests use `scan.web-methods` (medium) so they
   still exercise the approval path.
 
+- Hot replacement and load-failure fallback are tested with real components
+  (a newer instance replaces the old one, draining it falls back; a component
+  missing the face fails to load).
+
 - All 12 faces have WASM adapters and example components: `all-faces` covers
   `tool`/`store`/`context`/`compactor`/`planner`/`reflector`/`budget`/`channel`/
   `renderer`/`command`/`hook`, and `provider` lists models. Pulling a provider
-  resource stream and the hot-replace/crash scenarios are still open.
+  resource stream is still open; hot replace and load-failure fallback are tested.
 
 - The WASM carrier runs the `tool` and `context` worlds end to end:
   `wit/plugin/worlds.wit` defines one world per face, `host/src/plugin_wasm.rs`

@@ -1122,3 +1122,59 @@ mod provider_tests {
         assert!(start.is_err(), "{start:?}");
     }
 }
+
+#[cfg(test)]
+mod hot_swap_tests {
+    use super::*;
+    use std::sync::Arc;
+    use wind_pi_kern::Registry;
+
+    fn tool_bytes() -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("testdata")
+            .join("plugin-tool.wasm");
+        std::fs::read(&path).expect("read the tool component")
+    }
+
+    fn load_tool(engine: &Engine, priority: u32) -> (Arc<WasmExtension>, crate::plugin::Registration) {
+        let (extension, _) = WasmExtension::load(engine, &tool_bytes(), "{}").expect("load");
+        (
+            Arc::new(extension),
+            crate::plugin::Registration::new("tool", 7, priority, "1.0.0"),
+        )
+    }
+
+    #[test]
+    fn a_newer_component_replaces_the_old_one_and_draining_falls_back() {
+        let engine = Engine::default();
+        let mut registry = Registry::new();
+        let (old, old_registration) = load_tool(&engine, 10);
+        let (new, new_registration) = load_tool(&engine, 20);
+        crate::plugin::load(&mut registry, "old", old, vec![old_registration]).expect("old");
+        crate::plugin::load(&mut registry, "new", new, vec![new_registration]).expect("new");
+        assert_eq!(registry.resolve("tool").expect("tool").id, "new");
+
+        // Draining the newer plugin makes the older one answer again.
+        assert_eq!(crate::plugin::drain(&mut registry, "new"), 1);
+        assert_eq!(registry.resolve("tool").expect("tool").id, "old");
+    }
+
+    #[test]
+    fn a_component_missing_the_face_fails_to_load_instead_of_answering() {
+        // The provider component does not export `tool`; loading it as a tool
+        // world must fail, so the caller can fall back instead of registering
+        // a slot that can never answer.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("testdata")
+            .join("plugin-provider.wasm");
+        let bytes = std::fs::read(&path).expect("read the provider component");
+        assert!(
+            WasmExtension::load(&Engine::default(), &bytes, "{}").is_err(),
+            "a component without the tool face must not load as a tool plugin"
+        );
+    }
+}
