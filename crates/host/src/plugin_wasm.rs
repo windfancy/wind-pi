@@ -83,7 +83,7 @@ struct Inner {
 
 impl WasmExtension {
     /// Instantiates one component and calls its `init`.
-    pub fn load(engine: &Engine, bytes: &[u8], config: &str) -> Result<(Self, Vec<wind_pi::plugin::types::Registration>)> {
+    pub fn load(engine: &Engine, bytes: &[u8], config: &str) -> Result<(Self, Vec<crate::plugin::Registration>)> {
         let component = Component::new(engine, bytes).map_err(|error| anyhow::anyhow!("could not compile the component: {error}"))?;
         let mut linker: Linker<HostState> = Linker::new(engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
@@ -102,7 +102,15 @@ impl WasmExtension {
             Self {
                 inner: Mutex::new(Inner { store, plugin }),
             },
-            registrations,
+            registrations
+                .into_iter()
+                .map(|registration| crate::plugin::Registration::new(
+                    registration.kind,
+                    registration.handle,
+                    registration.priority,
+                    registration.version,
+                ))
+                .collect(),
         ))
     }
 }
@@ -237,5 +245,186 @@ mod tests {
             .invoke("tool", 7, "tool-unknown", "")
             .expect_err("unknown method");
         assert!(error.contains("does not export"), "{error}");
+    }
+}
+
+// The remaining faces generate their own worlds. They live in submodules so
+// each world's `wind_pi::plugin` namespace stays separate; their adapters are
+// added face by face.
+// `context` keeps serde derives so its records cross the JSON port without a
+// hand-written conversion.
+pub mod context {
+    wasmtime::component::bindgen!({
+        path: "../../wit/plugin",
+        world: "context-plugin",
+        additional_derives: [serde::Serialize, serde::Deserialize],
+    });
+}
+
+macro_rules! impl_face_host {
+    ($module:ident) => {
+        impl $module::wind_pi::plugin::types::Host for HostState {}
+
+        impl $module::wind_pi::plugin::host::Host for HostState {
+            fn call(
+                &mut self,
+                capability: String,
+                method: String,
+                payload: String,
+            ) -> Result<String, String> {
+                Err(format!(
+                    "capability {capability}.{method} is not enabled for this host ({})",
+                    payload.len()
+                ))
+            }
+
+            fn emit(&mut self, topic: String, payload: String) {
+                self.emitted.push((topic, payload));
+            }
+
+            fn log(&mut self, level: String, message: String) {
+                self.logs.push(format!("{level}: {message}"));
+            }
+        }
+    };
+}
+
+impl_face_host!(context);
+
+macro_rules! bind_face {
+    ($module:ident, $world:literal) => {
+        pub mod $module {
+            wasmtime::component::bindgen!({
+                path: "../../wit/plugin",
+                world: $world,
+            });
+        }
+    };
+}
+
+bind_face!(provider, "provider-plugin");
+bind_face!(store, "store-plugin");
+bind_face!(compactor, "compactor-plugin");
+bind_face!(planner, "planner-plugin");
+bind_face!(reflector, "reflector-plugin");
+bind_face!(budget, "budget-plugin");
+bind_face!(channel, "channel-plugin");
+bind_face!(renderer, "renderer-plugin");
+bind_face!(command, "command-plugin");
+bind_face!(hook, "hook-plugin");
+
+/// The `context` face as a WASM carrier: one component instance, one face.
+pub struct WasmContextExtension {
+    inner: Mutex<ContextInner>,
+}
+
+struct ContextInner {
+    store: Store<HostState>,
+    plugin: context::ContextPlugin,
+}
+
+impl WasmContextExtension {
+    pub fn load(
+        engine: &Engine,
+        bytes: &[u8],
+        config: &str,
+    ) -> Result<(Self, Vec<crate::plugin::Registration>)> {
+        let component = Component::new(engine, bytes)
+            .map_err(|error| anyhow::anyhow!("could not compile the component: {error}"))?;
+        let mut linker: Linker<HostState> = Linker::new(engine);
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
+            .map_err(|error| anyhow::anyhow!("could not link wasi: {error}"))?;
+        context::ContextPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state: &mut HostState| state)
+            .map_err(|error| anyhow::anyhow!("could not link the host interface: {error}"))?;
+        let mut store = Store::new(engine, HostState::default());
+        let plugin = context::ContextPlugin::instantiate(&mut store, &component, &linker)
+            .map_err(|error| anyhow::anyhow!("could not instantiate the component: {error}"))?;
+        let registrations = plugin
+            .wind_pi_plugin_init()
+            .call_init(&mut store, config)
+            .map_err(|error| anyhow::anyhow!("init failed: {error}"))?
+            .map_err(|error| anyhow::anyhow!("init failed: {error}"))?;
+        Ok((
+            Self {
+                inner: Mutex::new(ContextInner { store, plugin }),
+            },
+            registrations
+                .into_iter()
+                .map(|registration| crate::plugin::Registration::new(
+                    registration.kind,
+                    registration.handle,
+                    registration.priority,
+                    registration.version,
+                ))
+                .collect(),
+        ))
+    }
+}
+
+impl Extension for WasmContextExtension {
+    fn invoke(
+        &self,
+        kind: &str,
+        handle: u32,
+        method: &str,
+        payload: &str,
+    ) -> Result<String, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "the component lock is poisoned".to_string())?;
+        let ContextInner { store, plugin } = &mut *inner;
+        match method {
+            "context-build" => {
+                let input: context::wind_pi::plugin::types::ContextInput =
+                    serde_json::from_str(payload)
+                        .map_err(|error| format!("bad context input: {error}"))?;
+                let sections = plugin
+                    .wind_pi_plugin_context()
+                    .call_context_build(&mut *store, handle, &input)
+                    .map_err(|error| error.to_string())?;
+                serde_json::to_string(&sections).map_err(|error| error.to_string())
+            }
+            "init" => {
+                let registrations = plugin
+                    .wind_pi_plugin_init()
+                    .call_init(&mut *store, payload)
+                    .map_err(|error| error.to_string())?;
+                serde_json::to_string(&registrations).map_err(|error| error.to_string())
+            }
+            _ => Err(format!("the context component does not export {kind}.{method}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    fn bytes() -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("testdata")
+            .join("plugin-context.wasm");
+        std::fs::read(&path).expect("read the context component")
+    }
+
+    #[test]
+    fn the_context_component_answers_context_build() {
+        let (extension, registrations) =
+            WasmContextExtension::load(&Engine::default(), &bytes(), "{}").expect("load");
+        assert_eq!(registrations.len(), 1);
+        assert_eq!(registrations[0].kind, "context");
+        let output = extension
+            .invoke(
+                "context",
+                registrations[0].handle,
+                "context-build",
+                r#"{"cwd":"/work","model":"test","budget":0}"#,
+            )
+            .expect("build");
+        assert!(output.contains("example context"), "{output}");
+        assert!(output.contains("/work"), "{output}");
     }
 }
