@@ -1,0 +1,8 @@
+package windtoolkit:wt@1.0.0;
+
+interface sysinfo {
+  use host-types.{host-error, json};
+
+  host: func() -> result<json, host-error>;
+  net: func() -> result<json, host-error>;
+}

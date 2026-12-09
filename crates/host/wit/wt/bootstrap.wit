@@ -1,0 +1,19 @@
+package windtoolkit:wt@1.0.0;
+
+// 每个组件必须导出：装载期登记、静态元信息、配置卡片与卸载钩子。
+
+interface bootstrap {
+  use types.{plugin-manifest};
+
+  record registration {
+    kind: string,
+    handle: u32,
+    priority: u32,
+    version: string,
+  }
+
+  init: func(config: string) -> result<list<registration>, string>;
+  manifest: func() -> plugin-manifest;
+  settings: func() -> string;
+  shutdown: func();
+}

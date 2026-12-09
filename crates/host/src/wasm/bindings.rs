@@ -1,11 +1,22 @@
-//! wasmtime component bindings for the `windtoolkit:wt` contract and the
-//! minimal WASI surface the guest std requires.
+//! wasmtime component bindings：typed 能力域 + 最小 WASI shim。
+//!
+//! `wt` 负责 import 面（宿主能力域），`plugin` 取导出面的实例类型。
+//! 两者共用同一份 WIT 契约，所以接口名与类型完全一致。
 
-/// `windtoolkit:wt` plugin world: exports `core`, imports `host`.
+/// 宿主能力域：编译期强制 HostState 实现每一个 domain trait。
 pub mod wt {
     wasmtime::component::bindgen!({
         path: "wit/wt",
-        world: "plugin",
+        world: "host-domains",
+        additional_derives: [serde::Serialize, serde::Deserialize],
+    });
+}
+
+/// 插件导出面：`bootstrap` + `tool`。导入由上面的 linker 提供。
+pub mod plugin {
+    wasmtime::component::bindgen!({
+        path: "wit/wt",
+        world: "sdk",
     });
 }
 

@@ -52,6 +52,7 @@ pub struct TuiSession {
     pub config: Config,
     pub settings: Settings,
     pub tools: Arc<ToolRegistry>,
+    pub plugins: Arc<wind_pi_host::wasm::PluginManager>,
     pub provider: Arc<AnyProvider>,
     pub store: Arc<dyn wind_pi_base::session::SessionStore>,
     /// Warnings produced before the interface starts, shown as notices.
@@ -72,6 +73,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         config,
         settings,
         tools,
+        plugins,
         provider,
         store,
         notices,
@@ -147,22 +149,8 @@ pub async fn run(input: TuiSession) -> Result<()> {
     {
         app.open_resume_panel(sessions);
     }
-    if config.watch_components && !config.no_components {
-        let dirs = wind_pi_host::assembly::component_dirs(&config, trusted);
-        match wind_pi_host::wasm::watch::ComponentWatcher::start(&dirs) {
-            Ok(watcher) => {
-                let tx = session_state.ui_tx.clone();
-                std::thread::spawn(move || {
-                    while watcher.wait(std::time::Duration::from_secs(1)) {
-                        if tx.send(UiEvent::ComponentsChanged).is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-            Err(error) => app.push_notice(format!("component watcher: {error:#}")),
-        }
-    }
+    // Components are explicit now: only `/plusin load` registers a plugin.
+    // The old directory watcher would violate that contract, so it is gone.
     let mut terminal = TerminalSession::new(initial_font)?;
     if let Some(warning) = terminal.font_warning() {
         app.push_notice(warning.to_string());
@@ -334,6 +322,29 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 }
                             }
                             app.push_notice(lines.join("\n"));
+                        }
+                        Action::Plugin(spec) => {
+                            if let Some((verb, arg)) = spec.split_once(' ') {
+                                let result = match verb {
+                                    "load" => plugins.load(arg.trim()).map(|names| {
+                                        format!("loaded {} tool(s): {}", names.len(), names.join(", "))
+                                    }),
+                                    "unload" => plugins.unload(arg.trim()).map(|names| {
+                                        format!("unloaded {} tool(s): {}", names.len(), names.join(", "))
+                                    }),
+                                    other => Err(anyhow::anyhow!("unknown /plusin verb: {other}")),
+                                };
+                                match result {
+                                    Ok(message) => {
+                                        app.components = plugins.list();
+                                        rebuild_prompt(&mut app, &mut session_state, &config);
+                                        app.push_notice(message);
+                                    }
+                                    Err(error) => app.push_error(format!("{error:#}")),
+                                }
+                            } else {
+                                app.push_error("usage: /plusin load <dir> | /plusin unload <id|dir>".to_string());
+                            }
                         }
                         Action::Remember(text) => {
                             match app.memory.remember(

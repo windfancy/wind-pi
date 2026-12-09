@@ -1,0 +1,21 @@
+package windtoolkit:wt@1.0.0;
+
+/// 字符集解码。纯计算域：不碰 IO、不占资源，因此宿主侧不做能力校验，
+/// 也不需要插件在 manifest 里声明 capability。
+///
+/// 放在宿主是为了让 guest 不带编码表：encoding_rs 一份约 220KB，
+/// 8 个组件各存一份就是 1.7MB。
+interface text {
+  use host-types.{host-error};
+
+  record decoded {
+    /// 解码后的文本（无法识别的字节按编码规则替换）。
+    text: string,
+    /// 实际使用的编码名（IANA 规范名，如 `UTF-8`、`GBK`）。
+    encoding: string,
+  }
+
+  /// 按 Content-Type 的 charset 声明解码；未声明或声明为 utf-8 时，
+  /// 再嗅探文档头部的 `<meta charset>`，都没有就按 UTF-8 有损解码。
+  decode: func(body: list<u8>, content-type: string) -> result<decoded, host-error>;
+}

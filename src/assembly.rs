@@ -46,8 +46,9 @@ pub async fn build_tools(config: &Config, trusted: bool) -> Result<Tools> {
         ToolRegistry::coding_agent()
     };
 
-    let (wasm_tools, components) = load_components(config, trusted);
-    registry.extend(wasm_tools);
+    // Startup never loads external plugins. `/plusin load <dir>` is the only
+    // way to compile and register a WASM component in this session.
+    let components = Vec::new();
     let mut registry = registry.with_risk_limit(config.allow_risk);
 
     let mut servers = Vec::new();
@@ -83,6 +84,8 @@ pub struct Assembled {
     pub store: Arc<dyn SessionStore>,
     pub session: Option<SessionManager>,
     pub tools: Arc<ToolRegistry>,
+    /// Explicit-load plugin manager; empty until the user runs `/plusin load`.
+    pub plugins: Arc<crate::wasm::PluginManager>,
     pub provider: Arc<crate::ai::AnyProvider>,
     pub resources: Resources,
     pub memory: Memory,
@@ -146,6 +149,11 @@ pub async fn assemble(
     let mcp = built.servers;
     let components = built.components;
     let tools = Arc::new(built.registry);
+    let plugins = Arc::new(wind_pi_host::assembly::plugin_manager(
+        config,
+        trusted,
+        tools.clone(),
+    )?);
     let provider = Arc::new(build_provider(settings, config)?);
 
     let mut system_prompt = if let Some(custom) = &config.system_prompt {
@@ -227,6 +235,7 @@ pub async fn assemble(
         store,
         session,
         tools,
+        plugins,
         provider,
         resources,
         memory,

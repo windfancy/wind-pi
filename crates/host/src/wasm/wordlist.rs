@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
+use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::state::HostState;
 
 const MAX_ITEMS: usize = 2_000_000;

@@ -1,0 +1,157 @@
+package windtoolkit:wt@1.0.0;
+
+// 宿主能力域的共享类型。typed 接口只在这里定义结构化形状；
+// JSON 字符串只用于本来就无 schema 的载荷（job spec、sysinfo、kv value 等）。
+
+interface host-types {
+  /// 无 schema 的 JSON 载荷。仍经 typed 函数与 typed import 面传递。
+  type json = string;
+
+  enum level {
+    debug,
+    info,
+    warn,
+    error,
+  }
+
+  variant host-error {
+    denied(string),
+    invalid(string),
+    network(string),
+    timeout,
+    runtime(string),
+  }
+
+  record header {
+    name: string,
+    value: string,
+  }
+
+  record http-request {
+    method: string,
+    url: string,
+    headers: list<header>,
+    body: option<string>,
+    timeout-ms: option<u64>,
+    follow: bool,
+    binary: bool,
+    max-bytes: option<u64>,
+    tls-identity: option<string>,
+    session: option<string>,
+  }
+
+  record http-response {
+    status: u16,
+    headers: list<header>,
+    body: string,
+    body-b64: option<string>,
+    bytes: u64,
+    final-url: string,
+    elapsed-ms: u64,
+    redirects: u32,
+    truncated: bool,
+  }
+
+  record tcp-request {
+    host: string,
+    port: u16,
+    tls: bool,
+    payload-b64: string,
+    read-ms: u64,
+    expect-bytes: u32,
+  }
+
+  record tcp-response {
+    open: bool,
+    banner-b64: string,
+    elapsed-ms: u64,
+    error: option<string>,
+  }
+
+  record tcp-step-reply {
+    data-b64: string,
+    written: u64,
+    closed: bool,
+  }
+
+  record udp-request {
+    host: string,
+    port: u16,
+    payload-b64: string,
+    read-ms: u64,
+    expect-bytes: u32,
+  }
+
+  record udp-response {
+    responded: bool,
+    data-b64: string,
+    elapsed-ms: u64,
+    remote: string,
+    error: option<string>,
+  }
+
+  record dns-record {
+    kind: string,
+    ttl: u32,
+    value: string,
+  }
+
+  record cert-info {
+    subject: string,
+    issuer: string,
+    common-name: option<string>,
+    serial: string,
+    alt-names: list<string>,
+    not-before: string,
+    not-after: string,
+    days-left: s64,
+    expired: bool,
+    not-yet-valid: bool,
+    sig-alg: string,
+    weak-signature: bool,
+    is-ca: bool,
+    self-signed: bool,
+  }
+
+  record fs-entry {
+    path: string,
+    bytes: u64,
+    mtime-ms: u64,
+  }
+
+  record fs-list-request {
+    root: string,
+    extensions: list<string>,
+    recursive: bool,
+    limit: u32,
+    offset: u32,
+    path-contains: string,
+    include-hidden: bool,
+  }
+
+  record fs-content {
+    path: string,
+    bytes: u64,
+    truncated: bool,
+    text: option<string>,
+    bytes-b64: option<string>,
+  }
+
+  record wordlist-info {
+    handle: string,
+    kind: string,
+    total: u32,
+  }
+
+  record listener-info {
+    id: string,
+    bind: string,
+    port: u16,
+  }
+
+  record kb-hit {
+    title: string,
+    body: string,
+    score: u32,
+  }
+}

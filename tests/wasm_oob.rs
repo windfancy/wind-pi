@@ -30,7 +30,7 @@ fn find_key(value: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
 #[tokio::test]
 async fn oob_listener_captures_callback_bytes() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.oob.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.oob/component.wasm");
     if !source.is_file() {
         return;
     }
@@ -76,7 +76,7 @@ async fn oob_listener_captures_callback_bytes() {
 #[tokio::test]
 async fn oob_http_parses_callback_request() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.oob.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.oob/component.wasm");
     if !source.is_file() {
         return;
     }
@@ -155,7 +155,7 @@ fn spawn_dns() -> u16 {
 #[tokio::test]
 async fn oob_dns_reports_observed_callback() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.oob.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.oob/component.wasm");
     if !source.is_file() {
         return;
     }

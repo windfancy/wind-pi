@@ -44,7 +44,7 @@ fn spawn_ftp() -> u16 {
 #[tokio::test]
 async fn auth_ftp_completes_a_real_login() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.auth.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.auth/component.wasm");
     if !source.is_file() {
         return;
     }
@@ -89,7 +89,12 @@ async fn auth_ftp_completes_a_real_login() {
         )
         .await;
     assert!(!output.is_error, "{}", output.text);
-    assert!(output.text.contains("1 命中"), "{}", output.text);
+    assert!(
+        output.text.contains("1 命中"),
+        "{} details={}",
+        output.text,
+        serde_json::to_string(&output.details).unwrap_or_default()
+    );
     let mysql_port = spawn_mysql();
     let output = registry
         .execute(

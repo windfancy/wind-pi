@@ -17,7 +17,7 @@ fn work_dir() -> PathBuf {
 #[tokio::test]
 async fn cve_scan_reads_disk_index() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.cve.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.cve/component.wasm");
     let index = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../windtoolkit-wit/plugins/wt-cve/data/cve_index.json.gz");
     if !source.is_file() || !index.is_file() {

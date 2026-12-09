@@ -1,217 +1,163 @@
-# WASM 扩展（组件工具）
+# WASM 扩展（组件插件）
 
-> 状态：**Phase 2 已实现**。wind-pi 可以加载 windtoolkit 的完整组件集，通过 `host.call` 提供 HTTP/TCP/会话/存储能力。
->
-> Phase 2 的 Scope、审计、风险 gate、TUI 交互式审批已接入。
+> 状态：**wt@2.0.0 显式装载版**。启动不加载任何插件，只能通过 `/plusin` 装载。
+> 不考虑旧 wt@1 组件兼容性；插件仓库为 `windtoolkit-wit`。
 
-## 已实现的能力
+## 运行形态
 
-- 组件格式：`wasm32-wasip2` 的 **WASM 组件**。
-- 契约：`wit/wt/`（`windtoolkit:wt@1.0.0`）。
-- 运行时：`wasmtime` 44，只启用 `runtime` + `cranelift` + `component-model`，**不启用 async / wasmtime-wasi**。
-- WASI：`wit/wasi/` 的最小 shim，只实现 clock / poll / random；cli 与 streams 是资源桩。
-- 组件目录：启动目录的 `Component/` 和 `components/`，再回退到 `<配置目录>/components`；可用 `--components <dir>` 或 `WIND_PI_COMPONENTS` 覆盖。
-- 加载全部 10 个组件 / 41 个工具，但受 Scope 与风险 gate 约束。
-- release 构建首次装载 7 个组件约 6 秒（Cranelift 编译 + 写缓存），之后约 0.3 秒：
-  编译产物按组件内容的 SHA-256 缓存在配置目录旁的 `wasmtime-cache/`，升级组件自然失效。
-  debug 构建明显更慢，日常使用建议 release。
+- 组件格式：`wasm32-wasip2` WASM 组件。
+- 契约：`crates/host/wit/wt/`，与 `windtoolkit-wit/wit/` 同步。
+- 导出面：`bootstrap`（`init/manifest/settings/shutdown`）+ `tool`（工具面）。
+- 导入面：typed 能力域，不再是 `host.call(method, payload)` 字符串通孔。
+- 执行引擎：**Winch** 基线 JIT（x86_64 默认）；编译缓存 key 带 `w1_` 前缀。
+- WASI：最小 shim（clocks/poll/random + cli/stream 桩），不依赖 `wasmtime-wasi`。
 
-## 运行期热插拔（`--watch-components`，仅 TUI）
-
-默认关闭。打开后会在后台监听组件目录（目录还不存在时监听它的父目录），
-目录变动后重新扫描并替换组件工具：
-
-- 事件只是「目录变了」；400ms 静默期把编辑器一次保存产生的多个事件合成一次重扫。
-- 重扫只重建组件部分（`assembly::load_components`），不会重连 MCP 服务器；
-  编译缓存命中，通常几十毫秒。
-- 按工具名 diff：消失的名字被移除，其余全部重装——升级会保留工具名，
-  所以「名字还在」不等于「没变」。
-- 正在执行的调用持有 `Arc<dyn Tool>`，卸载只从注册表删除，不会把运行中的工具拆掉。
-- 生效范围是**下一轮请求**：系统提示词里的工具声明与函数表在下一轮才更新。
-
-## 工具名映射
-
-provider 的函数名不接受点号，组件 id 会映射成安全名：
+## 显式装载
 
 ```text
-hash.identify          -> hash_identify
-scan.web-banner        -> scan_web_banner
-payload.reverse-shell  -> payload_reverse_shell
+/plusin load <插件子目录>      编译并注册该目录下的 .wasm 组件
+/plusin unload <id|目录|工具名> 从注册表移除并调用组件 shutdown
+/components                    列出已加载组件与其工具
 ```
 
-规则：只保留 `a-z A-Z 0-9 _`，其余字符替换为 `_`；开头不是字母时加 `w`；最长 64 字符。
-`--tools` / `--exclude-tools` 同时接受原始 id 和安全名。
+- 启动流程只装配内置工具和 MCP，`WasmComponent` 一个都不创建。
+- `<插件子目录>` 在允许的插件根目录下解析：`--components` / `WIND_PI_COMPONENTS`
+  优先；未配置时依次是 `<cwd>/Component`、`<cwd>/components`、配置目录 `components`；
+  都没有时用 `<cwd>`。绝对路径必须在允许根目录内。
+- 旧 `--watch-components` 自动重扫已移除；插件变化只能由 `/plusin` 显式触发。
+- 卸载只从注册表移除；已持有 `Arc<dyn Tool>` 的在飞调用自然跑完，不强拆。
+- 工具名冲突（包括内置工具和 MCP）会拒绝装载并回滚本次加载的全部工具。
 
-## host.call
+推荐目录布局（由 `windtoolkit-wit/scripts/build_wasm.sh` 生成）：
 
-组件通过 `windtoolkit:wt/host` 调用宿主：
+```text
+dist/plugins/
+  wt.scan-web/
+    plugin.toml
+    component.wasm
+    manifest.json
+```
 
-| method | 能力 | 当前实现 |
+## 能力域（typed import）
+
+| 域 | 主要能力 | 旧 method |
 |---|---|---|
-| `http` / `http_batch` | `http` | reqwest blocking，重定向/超时/截断 |
-| `session_*` | `session` | 命名 Cookie 罐，手动跟随 302 |
-| `tcp` / `tcp_batch` | `tcp` | 单次连接 + payload + banner（可走代理） |
-| `tcp_open` / `tcp_step` / `tcp_close` | `tcp_stream` | 宿主持有 TcpStream/TLS，多轮收发，不透明句柄 + TTL |
-| `job_start` / `job_poll` / `job_cancel` | `job` | 宿主批处理（`http_batch` / `tcp_batch` / 组件 `runner`），绕过 30s 工具超时 |
-| `wordlist_open` / `wordlist_next` / `wordlist_seek` / `wordlist_close` | `wordlist` | 宿主持有字典，按目录白名单读取并分批下发 |
-| `fs_list` | `fs` | 在 `--allow-dir` 根下递归列文件，按扩展名/路径过滤 |
-| `fs_read` | `fs` | 读取 `--allow-dir` 根下文件；文本/二进制统一返回 |
-| `listener_open` / `listener_poll` / `listener_close` | `listen` | 通用 TCP/TLS 监听；默认 loopback，`--listen-any` 放开 bind |
-| `tls_identity_set` / `tls_identity_close` | `tls_identity` | 命名 TLS identity；组件读 PEM 后注册，宿主不读文件 |
-| `job_resume` | `job` | 从 data-dir/jobs checkpoint 恢复未完成 job |
-| `udp` | `udp` | 单包探测 |
-| `dns` / `dns_query` | `dns` | 系统解析 / A、AAAA、CNAME、NS、MX、SRV、TXT、PTR（可指定 resolver） |
-| `sysinfo` | `sysinfo` | 主机名/用户/主 IP |
-| `kb_search` | `kb` | `<component-data>/kb.json` |
-| `raw_store` / `raw_stat` | `store` | `<component-data>/raw`，路径规范化 |
-| `kv_get` / `kv_put` | `kv` | `<component-data>/kv` |
-| `audit` | `audit` | `<component-data>/audit.jsonl` |
-| `tls_cert` | `tls` | 用 native-tls 握手，x509-parser 解析证书字段 |
+| `wt:host/http` | 请求 / 批量 / 会话 | `http*`、`session_*` |
+| `wt:host/net-tcp` | 探测 / 批量 / 多轮流 | `tcp*` |
+| `wt:host/net-udp` | 单包探测 | `udp` |
+| `wt:host/net-dns` | 解析与记录查询 | `dns*`（含 resolver、qtype） |
+| `wt:host/net-listen` | TCP/TLS 监听 | `listener_*` |
+| `wt:host/tls` | 证书解析 / 身份注册 | `tls_cert`、`tls_identity_*` |
+| `wt:host/fs` | 列目录 / 读文件 | `fs_list`、`fs_read` |
+| `wt:host/store` | KB / KV / raw 落盘 | `kb_*`、`kv_*`、`raw_*` |
+| `wt:host/jobs` | 批处理调度、命中、取消 | `job_*` |
+| `wt:host/wordlist` | 字典句柄 | `wordlist_*` |
+| `wt:host/sysinfo` | 主机 / 网卡信息 | `sysinfo` |
+| `wt:host/text` | 字符集解码（Content-Type / meta 嗅探） | 新增（原在 guest 侧用 encoding_rs） |
+| `wt:host/audit` | 审计写入 | `audit` |
+| `wt:host/log` | 日志 | `log` |
 
-每次 `host.call` 都写审计；`Scope` 在 HTTP/TCP/UDP 入口校验。能力检查以当前工具的 `capabilities` 为准，组件 manifest 的并集只用于装载展示。
+`proxy` 不是独立接口：它是宿主 Scope 配置，注入 HTTP/TCP 能力，能力不丢。
 
-## 批量任务交给插件：`job-runner`
+`HostState` 实现所有域 trait；每个 trait 都把 typed 请求序列化后汇入**同一个**
+`dispatch()`，Scope、能力白名单、URL/路径校验和审计仍只有一条路径。参数形状中
+本来就没有 schema 的部分（job spec、sysinfo、kv value、raw 元数据）用 `json`
+别名保留 JSON，其余为 typed record。
 
-宿主只负责调度（队列、并发、限速、重试、熔断、checkpoint、取消、findings 回收），**不认识工作项的含义**。工作项怎么处理和怎么判定，由组件自己声明：
+例外是 `wt:host/text`：它只做字节到文本的纯计算，没有 IO、没有资源、没有可校验
+的 Scope，所以直接实现 trait 而不过 `dispatch()`，也不消耗任何 capability。顺带
+省掉 body 的 base64 往返，并让编码表只存在宿主这一份（每个组件因此少约 175KB）。
 
-1. 在 `core.tools()` 里导出一个工具，`capabilities` 加上标记串 `job-runner`。
-2. 调用 `host.call("job_start", {...})` 时用 `runner` 指定该工具，`items` 传任意 JSON 数组。
+## 安全与预算
 
-```json
-{
-  "runner": "recon::probe-one",
-  "items": [{ "host": "10.0.0.1", "port": 22 }, { "host": "10.0.0.2", "port": 22 }],
-  "concurrency": 8,
-  "rate_per_sec": 20,
-  "retries": 1,
-  "circuit_break": true
-}
+- 能力声明来自组件实际 import 面 + manifest `capabilities` + 工具级 `tool-spec.capabilities`；
+  运行期仍按 `Scope.allows()`、`--allow-dir`、`--allow-host` 校验。
+- `--allow-risk` 默认 `medium`；`risk-for` 参数级判定与静态档取较高者。
+- 单次调用 `FUEL = 1e10`、`TIMEOUT_MS = 30_000`，epoch 每 100ms 递增。
+- 默认内存 512 MiB / 实例，`--component-limit <id>:<instances>:<memory_mb>` 可覆盖。
+
+## IO 端口（`wt-port`）
+
+`wt-core` 的出网 / 文件 / 字典 / 长任务不再直接 import SDK，而是经 `crates/wt-port` 的
+域 trait 分派：
+
+- 值类型（`HttpReq` / `HttpResp` / `TcpReq` / `TcpSession` / `FsContent` / `Wordlist` …）
+  与 trait 都在 `wt-port`，所以 `wt-core` 能编到任何目标（含 x86），且**已完全不依赖
+  `wt-wasm-sdk`** —— 纯计算 crate（`wt-kit` / `wt-port` / `wt-core`）可以在宿主机上单测。
+- 端口按宿主能力域切成 **9 个 trait**（37 个方法）：`Http`（含 session 与 `decode_body`）、
+  `Net`（无状态探测 + 有状态 `tcp_open/step/close` + UDP + DNS）、`Listen`（OOB 回连）、
+  `Fs`、`Tls`、`Store`（知识库 / raw 落盘 / 审计）、`Sys`、`Words`（字典游标）、`Job`。
+- **组件只装自己列出的域**：`declare_plugin!` 的 `domains: [..]` 编译期决定生成哪几个
+  `Rc<dyn X>` 强制转换（那一步是链接根）。没列 = 不会被 LTO 保留 = 不占体积、不进 import 面。
+  少写在首次调用时报「没有安装 X 域端口」；多写白付体积。`domains` 应与 `capabilities` 相符。
+- 分派走 **thread-local**，每域一个槽；`bootstrap.init` 与 `tool_call` 各装一次（覆盖式，幂等）。
+- 原生单测用 `wt_port::scope(Rc<Fake>)` 装全 9 域，guard drop 恢复原值，并行测试互不干扰。
+  假端口（`wt-core/src/testkit.rs`）支持 HTTP 路由表、脚本化 TCP 服务端
+  （`tcp_server(|sent| -> Vec<u8>)`）、登记文件、命中上报。范例见 `auth::port_tests`：
+  FTP 多轮登录、banner 不符即止损、以及**逐字节投递的跨包分片重组**——最后这条真 socket
+  造不出来（无法确定性「一次只给一个字节」），却是 SMB NEGOTIATE 真实丢帧的原因。
+- 实测（2026-12-09 r7，`wt-inspect` 逐组件核对）：`net` 切分 + `redteam` 纯/网切分 +
+  `domains` 精确化之后 dist **6.04 MB**，import 面按组件拉开了差距：
+  **`wt.crypto` / `wt.payload` 零 IO 域**，`wt.pwd` 只剩 `Net`（3 个 net-* 接口），
+  `wt.web` 10 → 4，`wt.scan-web` / `wt.scan-code` / `wt.cve` 各 11 → 4（`fs`/`http`/`jobs`/`text`），
+  `wt.auth` 11 → 7，`wt.tmpl` 10 → 5，`wt.scan-sqlmap` 9 → 5，`wt.oob` 4，`wt.auth-driver` 2。
+
+## `redteam` 的纯计算 / 联网切分
+
+`redteam.rs` 以前一个文件一个 feature，于是 `wt.crypto`（只算哈希）也要为 `recon` 的
+HTTP 与 `pwd` 的 TCP 付体积。现在按**是否触网**拆开，一个文件一个 feature：
+
+| 文件 | feature | 工具 | 消费者 |
+|---|---|---|---|
+| `compute.rs` | `redteam` | hash.identify / hash.crack / enc.transform / payload.reverse-shell / wordlist.mutate / pw.inspect / pw.derive | wt.crypto、wt.payload |
+| `recon.rs` | `redteam-recon` | recon.whois / crawl / js-endpoints / ip-info / localnet | wt.recon |
+| `netx.rs` | `redteam-netx` | net.ping-sweep | wt.recon |
+| `pwd.rs` | `redteam-pwd` | pwd.winrm / mysql / mssql / postgres | wt.pwd |
+| `transfer.rs` | `redteam-transfer` | transfer.download / upload | wt.transfer |
+| `web.rs` | `redteam-web` | web.harvest-words、socks.http | wt.web |
+| `util.rs` | `redteam-base`（内部） | 参数读取、脱敏、URL 拼接 | 上面全部 |
+
+`redteam`（纯计算）保留原名，所以 `wt.crypto` / `wt.payload` 的声明不用改；联网侧各
+feature 隐含内部的 `redteam-base`，`mod redteam` 的编译门只挂在它上面。
+判定「哪个函数触网」的标准只有一条：函数体（含其调用的子函数）里出现 `net::` 或
+`port::`。按这条标准，`recon.js-endpoints` 是纯计算（只吃传进来的 JS 文本），但按命名
+留在 `recon.rs`。
+
+## `net` 的职责切分
+
+`crate::net` 以前是杂物间：一个模块包了 http / tcp / udp / dns / tls_cert / sysinfo /
+kb_search / raw_store / audit / session，于是任何用到 `net::get` 的模块都会把整套
+端口域拉进组件。现在按「落到哪个端口域」拆成六块，各带一个 feature：
+
+| 子模块 | 入口 | 端口域 | feature | 谁在用 |
+|---|---|---|---|---|
+| `net::http` | `request` / `get` / `get_batch` / `Resp` | Http | `net-http` | auth nikto nuclei cve sqlmap webhead enum、redteam-recon/-transfer/-web |
+| `net::session` | `session_*` | Http | `net-session` | webhead |
+| `net::tcp` | `tcp` / `tcp_exchange` | Net | `net-tcp` | sqlmap、redteam-recon/-netx/-pwd |
+| `net::probe` | `udp` / `dns` / `tls_cert` | Net + Tls | `net-probe` | 暂无 |
+| `net::local` | `sysinfo` | Sys | `net-local` | redteam-recon |
+| `net::store` | `kb_search` / `raw_store` / `audit` | Store | `net-store` | nuclei、redteam-transfer |
+
+顶层名原样 re-export，调用点零改动。feature 依赖写在 wt-core 的 `[features]` 里
+（`auth = [.., "net-http"]` 这种），所以插件只要照旧写 `features = ["nikto"]` 就够。
+
+`domains:` 不再靠手写猜。`scripts/derive_domains.py` 按插件实际启用的 feature 闭包
+扫源码里的 `port::<函数>` 调用点，推出该装哪些域，`--write` 直接写回：
+
+```bash
+python scripts/derive_domains.py           # 只看差异
+python scripts/derive_domains.py --write   # 写回 17 个插件
 ```
 
-每个 item 会作为该工具的参数原样传入（`args = item`）。工具返回 `tool-reply.ok` 为真时记为成功，`ok = false` 或 trap 记为失败（失败会按 `retries` 重试）。findings 里每条形如：
+**它是超集判定**：代码里写了就得装（哪怕某分支运行期不达），所以不会漏装；多装则由
+`scripts/verify_imports.sh` 抓——那个脚本比对 `domains` 声明与实际 import 面，两边
+任一不一致都 FAIL。
 
-```json
-{ "index": 0, "ok": true, "result": { "summary": "...", "detail": {...}, "duration_ms": 42 } }
-```
+## 已知边界
 
-`runner` 可以写全名 `component::tool`、工具 id，或组件 id（唯一时）。约束：
-
-- **同一组件的单实例场景会被拒绝**：若 runner 属于发起调用的组件本身且其实例池为 1（声明了 `session` / `store` / `kv`，或被 `component-limits.instances` 限制为 1），worker 会等不到实例，`job_start` 直接返回 `invalid`。
-- **runner 内不能再开 job**：worker 线程里调用 `job_start` 返回 `denied`。
-- **断点续跑**：`kind` 记为 `plugin`，checkpoint 里的 `items` 只保留未完成的项，`job_resume` 按 `done_indexes` 过滤后重跑。
-- 发起方仍需声明 `job` 能力；runner 工具自己用什么能力由它在 `tool-spec.capabilities` 里声明。
-- **runner 注册表是进程级的**：一个组件注册的 runner 可以被另一个组件提交的任务使用（brain/heads 分离）。各组件的流/job/kv 仍然隔离，只有 runner 命名空间共享。
-
-### 协作式停止（stop_after / hits）
-
-调度器在把 item 交给 runner 前注入 `job_id`。runner 可在自己的循环里：
-
-- `host.call("job_should_stop", {"job_id": "..."})` → `{"stop": bool}`，读到 true 就提前收尾；
-- `host.call("job_report_hit", {"job_id": "...", ...})` → `{"stop_triggered": bool}`，报告命中。
-
-`job_start` 的 `stop_after: N`（0 = 不限）表示累计 N 次命中后自动置停止标志；worker 只在批次之间检查，正在运行的批次由 runner 通过 `job_should_stop` 协作退出。命中记录在 `job_poll` 的 `hits` 数组和 checkpoint 里；其他字段与 findings 一致（上限 500）。这是协议中性的调度原语，`job_should_stop` 需要 `job` 能力。
-
-## Scope
-
-默认只放行回环地址：
-
-```powershell
-wind-pi --components <dir> --allow-host example.com "..."
-wind-pi --components <dir> --allow-host "*.example.com" "..."
-wind-pi --components <dir> --allow-host "192.168.1.0/24" "..."
-wind-pi --components <dir> --allow-host "2001:db8::/32" "..."
-wind-pi --components <dir> --allow-private "..."
-wind-pi --components <dir> --allow-any "..."   # 仅测试
-wind-pi --components <dir> --proxy socks5://127.0.0.1:1080 "..."
-wind-pi --components <dir> --wordlist-dir D:\wordlists "..."
-```
-
-`10.0.0.1`、`192.168.x.x`、公网域名默认返回 `permission denied`。
-
-## 风险 gate 与 TUI 审批
-
-`--allow-risk <none|low|medium|high|critical>` 默认 `medium`：
-
-- `none` / `low` / `medium` 直接可用，**medium 不会弹出审批**；
-- `high` / `critical` 需要显式提高，例如：
-  ```powershell
-  wind-pi --allow-risk high "..."
-  ```
-  提高之后风险门不再拦截，也不会再弹审批。
-
-按组件自带的静态档位，只有 5 个工具是 `high`：`scan.sqlmap`、`scan.sqlmap-inject`、`scan.sqlmap-exploit`、`tmpl.scan`、`tmpl.workflow`。`pwd.*`、`oob.*`、`recon.*`、`scan.web-*` 里的一部分是 `medium`，默认可用。
-
-### 会话内授权
-
-TUI 里审批面板除了「只允许这一次」，还可以把授权留在本会话（见 [tui.md](tui.md)）：
-
-- **允许该工具**：只放行这个工具名，不动整体上限；
-- **提高本会话上限**：把上限提到被拦调用那一档（例如 `medium` → `high`），之后所有不高于该档的工具都不再询问，需要第二次确认才生效。
-
-两者都只活在本会话：`/new`、恢复其他会话或退出程序都会失效，不会写回 `config.json`（`/clear` 只清屏幕，`/clone` 与 `/fork` 只分叉会话文件，都不动授权）。授权的实际判定在 `permitted_rank()`（`src/wasm/tool.rs`）：工具被单独允许时直接放行，否则取「配置上限」与「会话上限」中较高者。
-
-被拒绝或被拦住时，工具结果带有 `details.needs_approval` 与 `details.needed_risk`，文字里直接要求模型说明所需授权而不是换参数重试。
-
-### 参数级风险（`risk-for`）
-
-静态档位只描述工具本身，所以宿主在每次审批之前都会调用组件的 `core.risk-for(tool, args)`，并取「静态档」与「参数级判定」中较高者（`WasmTool::dynamic_risk`）。组件可以按参数收紧，审批就从「按工具」变成「按动作」。当前 windtoolkit 各组件仍返回静态档，行为不变，但契约已真正生效。
-
-`risk-for` 声明为纯函数：它失败或 trap 时宿主回退到静态档并打印 warning，而不是让该工具的所有调用都失败（出问题的实例槽会被重建）。
-
-## 目录布局
-
-```text
-<startup_dir>/Component/*.wasm   # 启动目录，优先
-<startup_dir>/components/*.wasm  # 兼容小写目录
-
-<config_dir>/
-  components/                    # 全局组件目录，回退
-
-<cwd>/reports/<YYYY-MM-DD>/      # 组件产物，按日期分目录
-  wt.web/
-    audit.jsonl
-    raw/
-    kv/
-```
-
-搜索顺序：`--components` / `WIND_PI_COMPONENTS` 显式指定时只用该目录；否则依次查找启动目录的 `Component`、`components`，再回退到配置目录。
-
-## 工具层接入
-
-`WasmTool` 实现现有 `Tool` trait：
-
-```rust
-fn name(&self) -> &str;                 // provider 安全名
-fn spec(&self) -> ToolSpec;             // 装载时缓存
-fn concurrency_safe(&self) -> bool;     // 组件的 tool-spec 声明
-fn prompt_section(&self) -> Option<String>; // 组件的 prompt-sections
-fn execute(...) -> ToolFuture;          // spawn_blocking + core.call
-```
-
-要点：
-
-- 每个组件维护一个实例池：无状态组件最多 4 个实例并行；`session` / `store` / `kv` 组件和 `wt.cve` 固定 1 个，保证 Cookie、文件和索引的一致性；
-- 实例池按需扩容，trap 后槽位重建；
-- `core.tools()` 只在装载时读一次；
-- `concurrency-safe` 变成真实约束：声明 `false` 的工具在同一批里单独串行执行，其余仍并行；无论落在哪一组，结果顺序始终等于模型给出的调用顺序（`agent::run::execute_tools`）；
-- `core.prompt-sections()` 在装载时读一次，渲染成 `<component_instructions>`，按组件自己的 `order` 排序、跨工具去重；`/tools` 关掉的工具不再注入。注入走 `prompt::append_sections`，与 skills 同一位置，`/cd`、`/reload`、恢复与导入会话都会重新拼；
-- `core.call` 的 `summary` 进入模型上下文，`detail` 进入 `ToolOutput.details`；
-- `ok:false` 映射为 `ToolOutput::error`；
-- trap 后实例标记 poisoned，下次调用重建；
-- 单次调用有 fuel / epoch deadline（30s），单实例内存默认 512 MiB（`--component-limit` 可改，wt.cve 解析索引时可调大）。
-
-## 待做
-
-- 公网目标的端到端回归。
-
-## 非目标
-
-- 不实现进程内的 TypeScript / JS 扩展（宿主不嵌 JavaScript 运行时）。
-- 不执行任意原生代码。
-- 不提供无限制的文件系统或 socket 访问。
-
-## 通用资源策略
-
-- `--component-limit <id>:<instances>:<memory_mb>` 为任意组件配置实例池与内存上限；宿主不再为单个组件写特判；
-- `--net-probe <host:port>` 仅用于 `sysinfo.net` 选择主网卡，未配置时返回 degraded；
-- 相对路径（如 `cve/cve_index.json.gz`）在第一个 `--allow-dir` 根下解析。
+- `net::probe`（`udp` / `dns` / `tls_cert`）目前**没有任何调用者**：`wt.enum` 与 `wt.oob`
+  用的是更细的 `port::dns_query(name, qtype, resolver)`，不是这里的 `net::dns`。保留是
+  因为它在独立 feature `net-probe` 后面，没人启用就一行不编；将来做证书类工具再接线。
+- 当前 guest SDK 仍由单个 `sdk` world 一次性生成（`wit/worlds.wit` 里的窄 world 是
+  预留，未启用）。域拆分让 import 面按组件区分开了，但还没有按 world 声明收窄。
+- Winch 仅支持 x86_64；其他架构需改用 Cranelift feature。

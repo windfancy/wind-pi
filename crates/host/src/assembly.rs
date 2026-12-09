@@ -11,15 +11,31 @@ use wind_pi_base::tools::Tool;
 
 use crate::wasm::ComponentReport;
 
-/// Loads only the component tools.
-pub fn load_components(
+/// Builds the explicit-load manager. Startup never scans component directories.
+pub fn plugin_manager(
     config: &Config,
     trusted: bool,
-) -> (Vec<Box<dyn Tool>>, Vec<ComponentReport>) {
-    if config.no_tools || config.no_components {
-        return (Vec::new(), Vec::new());
+    registry: std::sync::Arc<wind_pi_base::tools::ToolRegistry>,
+) -> std::result::Result<crate::wasm::PluginManager, anyhow::Error> {
+    let mut roots = component_dirs(config, trusted);
+    if roots.is_empty() {
+        roots.push(config.cwd.clone());
     }
-    let scope = crate::wasm::Scope {
+    let manager = crate::wasm::PluginManager::new(
+        report_dir(&config.cwd),
+        component_scope(config),
+        registry,
+        roots,
+    )?;
+    Ok(if config.no_components {
+        manager.disabled()
+    } else {
+        manager
+    })
+}
+
+fn component_scope(config: &Config) -> crate::wasm::Scope {
+    crate::wasm::Scope {
         allow_any: config.allow_any,
         allow_private: config.allow_private,
         allow_hosts: config.allow_hosts.clone(),
@@ -28,7 +44,18 @@ pub fn load_components(
         listen_any: config.listen_any,
         net_probe: config.net_probe.clone(),
         component_limits: config.component_limits.clone(),
-    };
+    }
+}
+
+/// Loads only the component tools.
+pub fn load_components(
+    config: &Config,
+    trusted: bool,
+) -> (Vec<Box<dyn Tool>>, Vec<ComponentReport>) {
+    if config.no_tools || config.no_components {
+        return (Vec::new(), Vec::new());
+    }
+    let scope = component_scope(config);
     crate::wasm::load_components_many_with_report(
         &component_dirs(config, trusted),
         report_dir(&config.cwd),

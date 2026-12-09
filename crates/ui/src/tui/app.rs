@@ -29,7 +29,7 @@ const COMMANDS: &[&str] = &[
     "/hotkeys", "/copy", "/resume", "/reload", "/fork", "/scoped-models",
     "/compact", "/session", "/name", "/new", "/clone", "/export", "/import",
     "/tree", "/tree-summary", "/share", "/clear", "/quit", "/exit", "/skills", "/mcp",
-    "/tools", "/components", "/plan", "/instances", "/cd", "/trust", "/remember", "/memory",
+    "/tools", "/components", "/plusin", "/plan", "/instances", "/cd", "/trust", "/remember", "/memory",
 ];
 
 const THINKING_LEVELS: [&str; 7] = [
@@ -63,7 +63,9 @@ Commands:
   /tree    open the session tree (Enter checkout); /tree <id> checks out directly
   /fork [id]  branch from the latest user message or from an entry id
   /tools [on|off names]  list or enable/disable tools
-  /components  list WASM components, their tools, and risk levels
+  /components  list loaded WASM plugins and their tools
+  /plusin load <dir>  load a plugin subdirectory
+  /plusin unload <id> unload a loaded plugin
   /plan    show the plan this session is following, if any
   /instances  other wind-pi processes writing to this database
   /mcp reload  reconnect MCP servers
@@ -351,6 +353,8 @@ pub enum Action {
     ShowPlan,
     ListInstances,
     McpReload,
+    /// `/plusin load <dir>` or `/plusin unload <id>`.
+    Plugin(String),
     ChangeDir(String),
     OpenTree,
     /// `/remember <text>`: store one fact for this project.
@@ -930,6 +934,10 @@ impl App {
                 return Action::None;
             }
             "/mcp reload" => return Action::McpReload,
+            "/plusin" => {
+                self.push_notice("usage: /plusin load <dir> | /plusin unload <id|dir>".to_string());
+                return Action::None;
+            }
             "/mcp" => {
                 let mut lines = vec!["MCP servers:".to_string()];
                 if self.mcp.is_empty() {
@@ -1068,6 +1076,14 @@ impl App {
                 format!("scoped models: {}", patterns.join(", "))
             });
             return Action::None;
+        }
+        if let Some(arg) = text.strip_prefix("/plusin ") {
+            let arg = arg.trim();
+            if arg.is_empty() || !(arg.starts_with("load ") || arg.starts_with("unload ")) {
+                self.push_notice("usage: /plusin load <dir> | /plusin unload <id|dir>".to_string());
+                return Action::None;
+            }
+            return Action::Plugin(arg.to_string());
         }
         if let Some(name) = text.strip_prefix("/name ") {
             return Action::SetName(name.trim().to_string());
@@ -3687,6 +3703,14 @@ mod command_tests {
         );
         assert_eq!(app.submit("/tools".to_string()), Action::ListTools);
         assert_eq!(app.submit("/components".to_string()), Action::ListComponents);
+        assert_eq!(
+            app.submit("/plusin load wt.crypto".to_string()),
+            Action::Plugin("load wt.crypto".to_string())
+        );
+        assert_eq!(
+            app.submit("/plusin unload wt.crypto".to_string()),
+            Action::Plugin("unload wt.crypto".to_string())
+        );
     }
 
     #[test]

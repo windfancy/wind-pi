@@ -1,0 +1,8 @@
+package windtoolkit:wt@1.0.0;
+
+interface fs {
+  use host-types.{host-error, fs-entry, fs-list-request, fs-content};
+
+  entries: func(req: fs-list-request) -> result<list<fs-entry>, host-error>;
+  read: func(path: string, max-bytes: u64, binary: bool) -> result<fs-content, host-error>;
+}

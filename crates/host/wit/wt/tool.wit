@@ -1,0 +1,21 @@
+package windtoolkit:wt@1.0.0;
+
+// 12 面体系中的 `tool` 面。一个组件可导出多个面；这里只定义工具面。
+
+interface tool {
+  use types.{
+    tool-spec,
+    tool-request,
+    tool-reply,
+    tool-error,
+    prompt-section,
+    risk-tier,
+  };
+
+  tool-list: func() -> list<tool-spec>;
+  tool-call: func(req: tool-request) -> result<tool-reply, tool-error>;
+  tool-risk: func(tool: string, args: string) -> risk-tier;
+  tool-prompt-sections: func() -> list<prompt-section>;
+  tool-concurrency-safe: func() -> bool;
+  tool-summary: func() -> string;
+}

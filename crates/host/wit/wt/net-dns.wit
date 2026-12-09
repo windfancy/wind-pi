@@ -1,0 +1,8 @@
+package windtoolkit:wt@1.0.0;
+
+interface net-dns {
+  use host-types.{host-error, dns-record};
+
+  resolve: func(name: string, rtype: string) -> result<list<string>, host-error>;
+  query: func(name: string, qtype: string, resolver: option<string>) -> result<list<dns-record>, host-error>;
+}

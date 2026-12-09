@@ -1,0 +1,9 @@
+package windtoolkit:wt@1.0.0;
+
+interface tls {
+  use host-types.{host-error, json, cert-info};
+
+  cert: func(host: string, port: u16, server-name: string) -> result<cert-info, host-error>;
+  identity-set: func(name: string, cert-b64: string, key-b64: string) -> result<json, host-error>;
+  identity-close: func(name: string) -> result<json, host-error>;
+}

@@ -39,7 +39,7 @@ fn spawn_binary() -> u16 {
 #[tokio::test]
 async fn transfer_download_preserves_binary_bytes() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.transfer.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.transfer/component.wasm");
     if !source.is_file() {
         return;
     }
@@ -79,7 +79,7 @@ async fn transfer_download_preserves_binary_bytes() {
 #[tokio::test]
 async fn transfer_upload_raw_sends_body() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.transfer.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.transfer/component.wasm");
     if !source.is_file() {
         return;
     }

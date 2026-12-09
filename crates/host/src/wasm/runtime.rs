@@ -8,13 +8,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Config, Engine, Store, Strategy};
 
 use wind_pi_base::tools::Tool;
 use crate::wasm::RiskLevel;
 use crate::wasm::Scope;
-use crate::wasm::bindings::wt::Plugin;
-use crate::wasm::bindings::wt::windtoolkit::wt::types::{
+use crate::wasm::bindings::plugin::Sdk as Plugin;
+use crate::wasm::bindings::plugin::windtoolkit::wt::types::{
     DetailBody, PromptSection, ToolError, ToolRequest,
 };
 use crate::wasm::shared::{
@@ -127,12 +127,12 @@ impl WasmComponent {
         let mut store = probe.store;
         let instance = probe.instance;
         let manifest = instance
-            .windtoolkit_wt_core()
-            .call_describe(&mut store)
+            .windtoolkit_wt_bootstrap()
+            .call_manifest(&mut store)
             .map_err(|error| anyhow::anyhow!("{}: describe failed: {error}", path.display()))?;
-        if !manifest.abi.starts_with("wt@1.") {
+        if !manifest.abi.starts_with("wt@2.") {
             bail!(
-                "{}: incompatible abi {} (expected wt@1.x)",
+                "{}: incompatible abi {} (expected wt@2.x)",
                 path.display(),
                 manifest.abi
             );
@@ -155,8 +155,8 @@ impl WasmComponent {
         let mut store = probe.store;
         let instance = probe.instance;
         let tool_specs = instance
-            .windtoolkit_wt_core()
-            .call_tools(&mut store)
+            .windtoolkit_wt_tool()
+            .call_tool_list(&mut store)
             .map_err(|error| anyhow::anyhow!("{}: tools failed: {error}", path.display()))?;
         let tool_capabilities: HashMap<String, HashSet<String>> = tool_specs
             .iter()
@@ -170,8 +170,8 @@ impl WasmComponent {
         // Sections are part of discovery, like the tool list: a component that
         // cannot produce them loses its instructions, not the whole component.
         let prompt_section = match instance
-            .windtoolkit_wt_core()
-            .call_prompt_sections(&mut store)
+            .windtoolkit_wt_tool()
+            .call_tool_prompt_sections(&mut store)
         {
             Ok(sections) => render_prompt_sections(sections),
             Err(error) => {
@@ -248,8 +248,8 @@ impl WasmComponent {
         };
         store.data_mut().current_tool = Some(tool_id.to_string());
         let result = instance
-            .windtoolkit_wt_core()
-            .call_call(&mut *store, &request);
+            .windtoolkit_wt_tool()
+            .call_tool_call(&mut *store, &request);
         store.data_mut().current_tool = None;
         if result.is_err() {
             *poisoned = true;
@@ -286,8 +286,8 @@ impl WasmComponent {
             .map_err(|error| anyhow::anyhow!("could not reset wasm fuel: {error}"))?;
         store.set_epoch_deadline((TIMEOUT_MS / 100).max(1));
         let result = instance
-            .windtoolkit_wt_core()
-            .call_risk_for(&mut *store, tool_id, args_json);
+            .windtoolkit_wt_tool()
+            .call_tool_risk(&mut *store, tool_id, args_json);
         if result.is_err() {
             *poisoned = true;
         }
@@ -352,6 +352,17 @@ impl WasmComponent {
         if let Ok(mut state) = self.pool.state.lock() {
             state.instances.push(inner);
             self.pool.ready.notify_one();
+        }
+    }
+
+    /// Best-effort unload hook. A trap here must not stop the unload.
+    pub fn shutdown(&self) {
+        if let Ok(mut inner) = self.acquire() {
+            let Inner { store, instance, .. } = &mut inner;
+            let _ = instance
+                .windtoolkit_wt_bootstrap()
+                .call_shutdown(&mut *store);
+            self.release(inner);
         }
     }
 
@@ -688,6 +699,8 @@ fn build_engine() -> Result<Engine> {
     config.wasm_component_model(true);
     config.consume_fuel(true);
     config.epoch_interruption(true);
+    // Winch: low-latency baseline JIT. Its AOT precompile cache is still used.
+    config.strategy(Strategy::Winch);
     Engine::new(&config)
         .map_err(|error| anyhow::anyhow!("could not create wasm engine: {error}"))
 }
@@ -722,7 +735,9 @@ fn component_cache_path(bytes: &[u8]) -> Option<PathBuf> {
         .map(|parent| parent.join("wasmtime-cache"))?;
     let digest = Sha256::digest(bytes);
     let key = hex::encode(&digest[..16]);
-    Some(dir.join(format!("{key}.cwasm")))
+    // Backend prefix prevents a pre-Winch artifact from being deserialized
+    // into a Winch engine.
+    Some(dir.join(format!("w1_{key}.cwasm")))
 }
 
 fn read_compiled(engine: &Engine, path: &Path) -> Option<Component> {
@@ -755,11 +770,31 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     use wasmtime::component::HasSelf;
 
     let mut linker: Linker<HostState> = Linker::new(engine);
-    crate::wasm::bindings::wt::windtoolkit::wt::host::add_to_linker::<HostState, HasSelf<HostState>>(
-        &mut linker,
-        |state| state,
-    )
-    .map_err(|error| anyhow::anyhow!("could not register host interface: {error}"))?;
+
+    use crate::wasm::bindings::wt::windtoolkit::wt as wt;
+    macro_rules! add_domain {
+        ($($module:ident)::+) => {
+            wt::$($module)::+::add_to_linker::<HostState, HasSelf<HostState>>(
+                &mut linker,
+                |state| state,
+            )
+            .map_err(|error| anyhow::anyhow!("could not register {}: {error}", stringify!($($module)::+)))?;
+        };
+    }
+    add_domain!(log);
+    add_domain!(audit);
+    add_domain!(http);
+    add_domain!(net_tcp);
+    add_domain!(net_udp);
+    add_domain!(net_dns);
+    add_domain!(net_listen);
+    add_domain!(tls);
+    add_domain!(fs);
+    add_domain!(store);
+    add_domain!(jobs);
+    add_domain!(wordlist);
+    add_domain!(sysinfo);
+    add_domain!(text);
 
     use crate::wasm::bindings::wasi_bindings::wasi;
     macro_rules! add {
@@ -799,10 +834,250 @@ fn start_epoch_ticker(engine: Arc<Engine>) {
     });
 }
 
+/// One explicitly loaded plugin directory. Kept so `/plusin unload` can
+/// remove exactly the tools this load added.
+struct LoadedPlugin {
+    dir: PathBuf,
+    tools: Vec<String>,
+    report: ComponentReport,
+    component: Arc<WasmComponent>,
+}
+
+/// Runtime manager for `/plusin load` / `/plusin unload`.
+///
+/// Nothing is loaded at startup: the manager owns the engine and linker, and
+/// only compiles a directory when the user asks for it.
+pub struct PluginManager {
+    engine: Arc<Engine>,
+    linker: Linker<HostState>,
+    data_dir: PathBuf,
+    scope: Scope,
+    registry: Arc<wind_pi_base::tools::ToolRegistry>,
+    roots: Vec<PathBuf>,
+    runners: Arc<crate::wasm::shared::RunnerRegistry>,
+    loaded: Mutex<HashMap<String, LoadedPlugin>>,
+    disabled: bool,
+}
+
+impl PluginManager {
+    pub fn new(
+        data_dir: PathBuf,
+        scope: Scope,
+        registry: Arc<wind_pi_base::tools::ToolRegistry>,
+        roots: Vec<PathBuf>,
+    ) -> Result<Self> {
+        let engine = Arc::new(build_engine()?);
+        start_epoch_ticker(engine.clone());
+        let linker = build_linker(&engine)?;
+        Ok(Self {
+            engine,
+            linker,
+            data_dir,
+            scope,
+            registry,
+            roots,
+            runners: Arc::new(crate::wasm::shared::RunnerRegistry::default()),
+            loaded: Mutex::new(HashMap::new()),
+            disabled: false,
+        })
+    }
+
+    /// `--no-components` turns `/plusin load` into a hard error.
+    pub fn disabled(mut self) -> Self {
+        self.disabled = true;
+        self
+    }
+
+    fn resolve_dir(&self, arg: &str) -> Result<PathBuf> {
+        let direct = PathBuf::from(arg);
+        if direct.is_absolute() {
+            if self.under_roots(&direct) {
+                return Ok(direct);
+            }
+            bail!("plugin directory is outside the allowed roots: {arg}");
+        }
+        for root in &self.roots {
+            let candidate = root.join(arg);
+            if candidate.is_dir() {
+                return Ok(candidate);
+            }
+        }
+        if direct.is_dir() && self.under_roots(&direct) {
+            return Ok(direct);
+        }
+        bail!("plugin directory not found under allowed roots: {arg}")
+    }
+
+    fn under_roots(&self, path: &Path) -> bool {
+        if self.roots.is_empty() {
+            return true;
+        }
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        self.roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|root| canonical.starts_with(root))
+                .unwrap_or(false)
+        })
+    }
+
+    /// Loads every `.wasm` in one plugin subdirectory.
+    pub fn load(&self, arg: &str) -> Result<Vec<String>> {
+        if self.disabled {
+            bail!("plugins are disabled by --no-components");
+        }
+        let dir = self.resolve_dir(arg)?;
+        if !dir.is_dir() {
+            bail!("not a plugin directory: {}", dir.display());
+        }
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .with_context(|| format!("could not read {}", dir.display()))?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("wasm"))
+            .collect();
+        paths.sort();
+        if paths.is_empty() {
+            bail!("no .wasm component in {}", dir.display());
+        }
+
+        let mut added: Vec<(String, Arc<WasmComponent>)> = Vec::new();
+        let result = (|| -> Result<(String, Vec<String>, ComponentReport, Arc<WasmComponent>)> {
+            let mut tools = Vec::new();
+            let mut report = ComponentReport {
+                id: String::new(),
+                path: dir.display().to_string(),
+                tools: Vec::new(),
+                prompt_section: None,
+            };
+            let mut component: Option<Arc<WasmComponent>> = None;
+            for path in paths {
+                let loaded = Arc::new(WasmComponent::load(
+                    &path,
+                    &self.engine,
+                    &self.linker,
+                    &self.data_dir,
+                    &self.scope,
+                    &self.runners,
+                )?);
+                for tool in &loaded.tools {
+                    let is_runner = loaded
+                        .tool_capabilities
+                        .get(&tool.id)
+                        .is_some_and(|set| set.contains(JOB_RUNNER_CAPABILITY));
+                    if is_runner {
+                        let name = format!("{}::{}", loaded.component_id, tool.id);
+                        loaded.shared.runners.register(
+                            name,
+                            Arc::new(RunnerEntry {
+                                runner: Arc::new(ComponentRunner {
+                                    component: loaded.clone(),
+                                    tool_id: tool.id.clone(),
+                                }),
+                                pool_max: loaded.pool_max(),
+                            }),
+                        );
+                    }
+                }
+                let mut component_tools = Vec::new();
+                for tool in &loaded.tools {
+                    let name = provider_name(&tool.id);
+                    if self.registry.names().contains(&name)
+                        || tools.contains(&name)
+                    {
+                        bail!("duplicate tool name: {name}");
+                    }
+                    component_tools.push(ComponentToolReport {
+                        name: name.clone(),
+                        risk: tool.risk,
+                    });
+                    tools.push(name.clone());
+                    self.registry.extend(vec![Box::new(WasmTool::new(
+                        name.clone(),
+                        tool.id.clone(),
+                        tool.brief.clone(),
+                        tool.description.clone(),
+                        tool.schema.clone(),
+                        tool.risk,
+                        tool.concurrency_safe,
+                        loaded.clone(),
+                    ))]);
+                    added.push((name, loaded.clone()));
+                }
+                report.id = loaded.component_id.clone();
+                if report.prompt_section.is_none() {
+                    report.prompt_section = loaded.prompt_section.clone();
+                }
+                report.tools.extend(component_tools);
+                component = Some(loaded);
+            }
+            let component = component.expect("paths is non-empty");
+            Ok((report.id.clone(), tools, report, component))
+        })();
+
+        match result {
+            Ok((id, tools, report, component)) => {
+                let mut loaded = self.loaded.lock().expect("plugin manager lock");
+                loaded.insert(
+                    id.clone(),
+                    LoadedPlugin {
+                        dir,
+                        tools: tools.clone(),
+                        report,
+                        component,
+                    },
+                );
+                Ok(tools)
+            }
+            Err(error) => {
+                for (name, _) in added {
+                    self.registry.remove(&name);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Unloads one plugin by component id, directory name, or one of its tools.
+    pub fn unload(&self, arg: &str) -> Result<Vec<String>> {
+        let (key, tools) = {
+            let mut loaded = self.loaded.lock().expect("plugin manager lock");
+            let key = loaded
+                .iter()
+                .find(|(id, plugin)| {
+                    id.as_str() == arg
+                        || plugin.dir.to_string_lossy() == arg
+                        || plugin.dir.file_name().is_some_and(|name| name == arg)
+                        || plugin.tools.iter().any(|tool| tool == arg)
+                })
+                .map(|(id, _)| id.clone());
+            let Some(key) = key else {
+                bail!("plugin not loaded: {arg}");
+            };
+            let plugin = loaded.remove(&key).expect("key came from the map");
+            for tool in &plugin.tools {
+                self.registry.remove(tool);
+            }
+            plugin.component.shutdown();
+            (key, plugin.tools)
+        };
+        self.runners.remove_component(&key);
+        Ok(tools)
+    }
+
+    pub fn list(&self) -> Vec<ComponentReport> {
+        let loaded = self.loaded.lock().expect("plugin manager lock");
+        let mut reports: Vec<_> = loaded.values().map(|plugin| plugin.report.clone()).collect();
+        reports.sort_by(|a, b| a.id.cmp(&b.id));
+        reports
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::render_prompt_sections;
-    use crate::wasm::bindings::wt::windtoolkit::wt::types::PromptSection;
+    use crate::wasm::Scope;
+    use crate::wasm::bindings::plugin::windtoolkit::wt::types::PromptSection;
 
     fn section(title: &str, body: &str, order: u32) -> PromptSection {
         PromptSection {
@@ -830,5 +1105,40 @@ mod tests {
             rendered,
             "<component_instructions>\n## first\nearlier\n## second\nlater\n</component_instructions>"
         );
+    }
+
+    #[test]
+    fn plugins_are_loaded_and_unloaded_explicitly() {
+        use std::sync::Arc;
+        use wind_pi_base::tools::ToolRegistry;
+
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("testdata")
+            .join("wt.crypto.wasm");
+        let dir = crate::test_support::temp_dir("plugin-manager");
+        let dest = dir.join("component.wasm");
+        std::fs::copy(&source, &dest).expect("copy the test component");
+
+        let registry = Arc::new(ToolRegistry::new(Vec::new()));
+        let manager = super::PluginManager::new(
+            dir.clone(),
+            Scope::default(),
+            registry.clone(),
+            Vec::new(),
+        )
+        .expect("manager");
+        assert!(manager.list().is_empty(), "startup loads nothing");
+
+        let names = manager.load(dir.to_str().expect("utf8 path")).expect("load");
+        assert!(!names.is_empty(), "the component exports tools");
+        assert_eq!(registry.names().len(), names.len());
+        assert_eq!(manager.list().len(), 1);
+
+        let removed = manager.unload("wt.crypto").expect("unload");
+        assert_eq!(removed.len(), names.len());
+        assert!(registry.names().is_empty(), "unload removes all tools");
+        assert!(manager.list().is_empty());
     }
 }

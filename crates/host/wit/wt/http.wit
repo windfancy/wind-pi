@@ -1,0 +1,16 @@
+package windtoolkit:wt@1.0.0;
+
+interface http {
+  use host-types.{
+    host-error, header, http-request, http-response, json,
+  };
+
+  request: func(req: http-request) -> result<http-response, host-error>;
+  batch: func(reqs: list<http-request>, concurrency: u32) -> result<list<result<http-response, string>>, host-error>;
+
+  session-open: func(name: string, base-url: string, ua: string) -> result<string, host-error>;
+  session-request: func(session: string, req: http-request) -> result<http-response, host-error>;
+  session-form: func(session: string, url: string, fields: list<header>, method: string) -> result<http-response, host-error>;
+  session-cookies: func(session: string) -> result<list<json>, host-error>;
+  session-close: func(session: string) -> result<_, host-error>;
+}

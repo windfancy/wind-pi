@@ -1,0 +1,12 @@
+package windtoolkit:wt@1.0.0;
+
+interface jobs {
+  use host-types.{host-error, json};
+
+  start: func(spec: json, concurrency: u32, rate-per-sec: u32) -> result<string, host-error>;
+  should-stop: func(job-id: string) -> result<bool, host-error>;
+  report-hit: func(job-id: string, hit: json) -> result<bool, host-error>;
+  resume: func(job-id: string) -> result<json, host-error>;
+  poll: func(job-id: string, wait-ms: u64) -> result<json, host-error>;
+  cancel: func(job-id: string) -> result<_, host-error>;
+}

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
+use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::state::HostState;
 
 const DNS_PORT: u16 = 53;

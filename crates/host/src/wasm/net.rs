@@ -10,7 +10,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::wasm::Scope;
-use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
+use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::proxy::{self, ProxyConfig};
 use crate::wasm::state::HostState;
 
@@ -369,6 +369,7 @@ impl HostState {
         Ok(json!({
             "data_b64": base64::engine::general_purpose::STANDARD.encode(&data),
             "bytes": data.len(),
+            "written": payload.len(),
             "closed": closed,
         })
         .to_string())

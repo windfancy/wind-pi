@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Map, Value};
 
-use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
+use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::state::HostState;
 
 fn required_str(value: &Value, key: &str) -> Result<String, HostError> {

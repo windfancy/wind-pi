@@ -12,7 +12,7 @@ use base64::Engine;
 use native_tls::{Identity, TlsAcceptor};
 use serde_json::{json, Value};
 
-use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
+use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::state::HostState;
 
 const DEFAULT_WAIT_MS: u64 = 500;

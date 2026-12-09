@@ -32,7 +32,7 @@ Sessions:
   --no-session            Do not persist this run
   --session-dir <dir>     Session storage directory
   --store <backend>       Session store: sqlite (default) or jsonl
-      --watch-components  Reload components when their directory changes (TUI only)
+      --watch-components  Accepted for compatibility; plugins load via /plusin only
   --reflector <mode>      Retry after a broken turn: rule (default) or none
   --planner <mode>        Plan the objective first: static (default) or recursive
   --fork <id|path>        Copy a session into a new one
@@ -76,9 +76,9 @@ Options:
                           Tool patterns to disable (same syntax, no leading -)
   -nt, --no-tools         Disable all tools, including wasm components
   -nbt, --no-builtin-tools
-                          Disable built-in tools, keep wasm components
-      --components <dir>  wasm directory (default: ./Component, ./components, then config)
-      --no-components     Do not load .wasm components
+                          Disable built-in tools, keep /plusin-loaded plugins
+      --components <dir>  allowed root for /plusin load (default: ./Component, ./components, then config)
+      --no-components     Disallow /plusin load entirely
       --no-mcp            Do not start MCP servers
       --memory            Inject remembered facts into the system prompt
       --no-memory         Ignore memory files for this run (nothing is written)

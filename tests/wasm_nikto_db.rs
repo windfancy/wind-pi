@@ -47,7 +47,7 @@ fn spawn_server() -> u16 {
 #[tokio::test]
 async fn nikto_db_matches_code_and_body() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.scan-web.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.scan-web/component.wasm");
     if !source.is_file() {
         return;
     }

@@ -1,0 +1,12 @@
+package windtoolkit:wt@1.0.0;
+
+interface wordlist {
+  use host-types.{host-error, wordlist-info};
+
+  open-path: func(path: string) -> result<wordlist-info, host-error>;
+  open-words: func(words: list<string>) -> result<wordlist-info, host-error>;
+  open-pairs: func(pairs: list<string>) -> result<wordlist-info, host-error>;
+  next: func(handle: string, n: u32) -> result<tuple<list<string>, bool>, host-error>;
+  seek: func(handle: string, position: u32) -> result<_, host-error>;
+  close: func(handle: string) -> result<_, host-error>;
+}

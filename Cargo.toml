@@ -49,12 +49,6 @@ getrandom = "=0.2.17"
 x509-parser = "=0.16.0"
 url = "=2.5.9"
 wasmparser = "=0.247.0"
-wasmtime = { version = "=44.0.3", default-features = false, features = [
-    "std",
-    "runtime",
-    "cranelift",
-    "component-model",
-] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
@@ -79,3 +73,14 @@ debug = false
 # load c1.dll here); Rust-level debugging never steps into it either.
 [profile.dev.package.wasmtime-internal-fiber]
 debug = false
+
+# Delivery profile: single binary, no symbols, fat LTO. Winch keeps the
+# dependency graph small enough that this stays practical.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = 0
+incremental = false

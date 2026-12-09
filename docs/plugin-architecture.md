@@ -1,8 +1,13 @@
 # 插件化架构：极简内核，一切皆插件
 
-> 状态：设计定稿。S0（契约快照）、S1（kern 机制）、S2（内置实现走端口）与 S3（WASM 宿主：
-> 12 面绑定与适配器、示例组件、热替换与装载失败回落）已完成；`provider-start` 的
-> resource 流不在宿主拉取，批量走 `provider-respond`。
+> 状态：设计定稿。S0（契约快照）、S1（kern 机制）、S2（内置实现走端口）与 S3（kern
+> 侧 12 面端口与示例）已完成；`provider-start` 的 resource 流不在宿主拉取，批量走
+> `provider-respond`。
+>
+> **wt@2 变更**：实际承载 41 个工具的 WASM 载体已统一到 `crates/host/src/wasm/`
+> 的 typed 能力域运行时，旧的 `plugin_wasm.rs` 12 面 WASM 适配器已删除；12 面端口
+> 契约与 kern Registry 保留。`tool` 面由 `bootstrap + tool` 导出承载，插件通过
+> `/plusin load` 显式装载，详见 [extensions.md](extensions.md)。
 > 进度见 [feature-inventory.md](feature-inventory.md)。本文档是这份工作的唯一依据。
 > 实现期间若契约不够用，停下改本文档再继续——这是唯一允许的返工点。
 

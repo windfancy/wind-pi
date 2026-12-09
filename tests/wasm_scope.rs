@@ -31,7 +31,7 @@ fn component_dir() -> Option<std::path::PathBuf> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../windtoolkit-wit/dist/components/wt.enum.wasm");
+            .join("../windtoolkit-wit/dist/plugins/wt.enum/component.wasm");
         if !source.is_file() {
             return None;
         }

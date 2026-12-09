@@ -60,6 +60,13 @@ impl RunnerRegistry {
         }
     }
 
+    /// Drops runners owned by one component when that plugin is unloaded.
+    pub fn remove_component(&self, component_id: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.retain(|_, entry| entry.runner.component_id() != component_id);
+        }
+    }
+
     /// Resolves a runner by full name (`component::tool`), bare tool id, or
     /// bare component id. Ambiguous names fail with the candidates listed.
     pub fn resolve(&self, name: &str) -> Result<std::sync::Arc<RunnerEntry>, String> {

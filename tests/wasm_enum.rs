@@ -66,7 +66,7 @@ fn registry(components: &Path) -> ToolRegistry {
 
 fn copy_component() -> Option<std::path::PathBuf> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.enum.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.enum/component.wasm");
     if !source.is_file() {
         return None;
     }
@@ -114,7 +114,12 @@ async fn enum_tools_find_mock_hits() {
         )
         .await;
     assert!(!output.is_error, "{}", output.text);
-    assert!(output.text.contains("1 个命中"), "{}", output.text);
+    assert!(
+        output.text.contains("1 个命中"),
+        "{} details={}",
+        output.text,
+        serde_json::to_string(&output.details).unwrap_or_default()
+    );
 
     let output = registry
         .execute(

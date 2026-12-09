@@ -12,18 +12,7 @@ interface types {
     critical,
   }
 
-  /// 宿主能力调用的结构化错误。
-  ///
-  /// `denied` 表示越权（换参数也没用），`invalid` 表示请求本身不合法，
-  /// `network` 表示外部世界失败，`runtime` 表示宿主内部故障。
-  variant host-error {
-    denied(string),
-    invalid(string),
-    network(string),
-    timeout,
-    runtime(string),
-  }
-
+  // 宿主能力的结构化错误已移到 host-types.wit，随能力域一起演进。
   record tool-spec {
     /// 全局唯一工具名，`命名空间.动作`，如 scan.web-banner。
     name: string,

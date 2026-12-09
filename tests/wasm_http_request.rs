@@ -19,7 +19,7 @@ fn work_dir() -> PathBuf {
 #[tokio::test]
 async fn http_request_sends_custom_method_and_headers() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.web.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.web/component.wasm");
     if !source.is_file() {
         return;
     }

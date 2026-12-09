@@ -1,0 +1,9 @@
+package windtoolkit:wt@1.0.0;
+
+interface net-listen {
+  use host-types.{host-error, json, listener-info};
+
+  open: func(bind: string, port: u16, id: string, tls-identity: string) -> result<listener-info, host-error>;
+  poll: func(id: string, wait-ms: u64) -> result<json, host-error>;
+  close: func(id: string) -> result<json, host-error>;
+}

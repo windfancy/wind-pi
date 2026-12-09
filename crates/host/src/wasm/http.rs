@@ -13,7 +13,7 @@ use reqwest::redirect::Policy;
 use serde_json::{json, Map, Value};
 
 use crate::wasm::Scope;
-use crate::wasm::bindings::wt::windtoolkit::wt::types::HostError;
+use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::proxy::ProxyConfig;
 use crate::wasm::state::HostState;
 

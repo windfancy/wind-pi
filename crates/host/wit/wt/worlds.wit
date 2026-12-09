@@ -1,15 +1,202 @@
 package windtoolkit:wt@1.0.0;
 
-// world 只描述导出/导入类型面。运行期权限由清单 capabilities + 宿主配置决定。
+// world 只描述 import 面与导出面。权限由 import 集合 + 运行期 Scope 共同决定。
+// 每个插件只用自己声明过的域；用了没 import 的域在编译期就失败。
 
-/// 纯计算组件：不导入 host，拿不到网络、文件、进程或宿主状态。
-world compute-plugin {
-  export core;
+/// SDK 统一绑定：导入全部能力域并导出 bootstrap/tool。
+/// wt-core 直接依赖 SDK 的 host 封装，因此 guest 侧先共用这一套绑定；
+/// 各插件的收窄 world 已在下面声明，可在 wt-core 解耦后切换。
+world sdk {
+  import log;
+  import audit;
+  import http;
+  import net-tcp;
+  import net-udp;
+  import net-dns;
+  import net-listen;
+  import tls;
+  import fs;
+  import store;
+  import jobs;
+  import wordlist;
+  import sysinfo;
+  import text;
+  export bootstrap;
+  export tool;
 }
 
-/// 通用组件：导出 core，导入 host。实际用到哪些 method 由代码决定，
-/// 宿主按 describe().capabilities 与配置逐项放行。
-world plugin {
-  import host;
-  export core;
+/// 宿主绑定生成用：导入全部能力域，不导出任何面。
+world host-domains {
+  import log;
+  import audit;
+  import http;
+  import net-tcp;
+  import net-udp;
+  import net-dns;
+  import net-listen;
+  import tls;
+  import fs;
+  import store;
+  import jobs;
+  import wordlist;
+  import sysinfo;
+  import text;
+}
+
+world wt-scan-web {
+  import log;
+  import audit;
+  import http;
+  import fs;
+  import jobs;
+  import text;
+  export bootstrap;
+  export tool;
+}
+
+world wt-scan-sqlmap {
+  import log;
+  import audit;
+  import http;
+  import net-tcp;
+  import net-dns;
+  import store;
+  import text;
+  export bootstrap;
+  export tool;
+}
+
+world wt-cve {
+  import log;
+  import audit;
+  import http;
+  import fs;
+  import text;
+  export bootstrap;
+  export tool;
+}
+
+world wt-tmpl {
+  import log;
+  import audit;
+  import http;
+  import fs;
+  import store;
+  import text;
+  export bootstrap;
+  export tool;
+}
+
+world wt-recon {
+  import log;
+  import audit;
+  import http;
+  import net-tcp;
+  import sysinfo;
+  import text;
+  export bootstrap;
+  export tool;
+}
+
+world wt-pwd {
+  import log;
+  import audit;
+  import net-tcp;
+  export bootstrap;
+  export tool;
+}
+
+world wt-auth {
+  import log;
+  import audit;
+  import http;
+  import net-tcp;
+  import jobs;
+  import text;
+  export bootstrap;
+  export tool;
+}
+
+world wt-enum {
+  import log;
+  import audit;
+  import http;
+  import net-dns;
+  import wordlist;
+  import jobs;
+  export bootstrap;
+  export tool;
+}
+
+world wt-oob {
+  import log;
+  import audit;
+  import net-listen;
+  import net-dns;
+  export bootstrap;
+  export tool;
+}
+
+world wt-crypto {
+  import log;
+  import audit;
+  export bootstrap;
+  export tool;
+}
+
+world wt-payload {
+  import log;
+  import audit;
+  export bootstrap;
+  export tool;
+}
+
+world wt-web {
+  import log;
+  import audit;
+  import http;
+  import fs;
+  import tls;
+  import text;
+  export bootstrap;
+  export tool;
+}
+
+world wt-transfer {
+  import log;
+  import audit;
+  import http;
+  import store;
+  import text;
+  export bootstrap;
+  export tool;
+}
+
+world wt-scan-code {
+  import log;
+  import audit;
+  export bootstrap;
+  export tool;
+}
+
+world wt-batch-lab {
+  import log;
+  import audit;
+  import jobs;
+  export bootstrap;
+  export tool;
+}
+
+world wt-auth-driver {
+  import log;
+  import audit;
+  import jobs;
+  import wordlist;
+  export bootstrap;
+  export tool;
+}
+
+/// 纯计算组件：无任何能力 import。
+world compute-plugin {
+  export bootstrap;
 }

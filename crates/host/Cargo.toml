@@ -11,6 +11,7 @@ wind-pi-base = { path = "../base" }
 wind-pi-kern = { path = "../kern" }
 anyhow = "=1.0.105"
 base64 = "=0.22.1"
+encoding_rs = "=0.8.44"
 futures-util = "=0.3.34"
 getrandom = "=0.2.17"
 hex = "=0.4.3"
@@ -24,9 +25,8 @@ tokio = { version = "=1.54.1", features = ["rt", "macros", "process", "time", "i
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 url = "=2.5.9"
 wasmparser = "=0.247.0"
-wasmtime = { version = "=44.0.3", default-features = false, features = ["std", "runtime", "cranelift", "component-model"] }
+wasmtime = { version = "=44.0.3", default-features = false, features = ["std", "runtime", "winch", "component-model"] }
 x509-parser = "=0.16.0"
-wasmtime-wasi = { version = "=44.0.3", default-features = false, features = ["p2"] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"

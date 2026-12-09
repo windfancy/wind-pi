@@ -37,7 +37,7 @@ fn spawn_server() -> u16 {
 
 fn prepare(components: &Path, templates: &Path) -> ToolRegistry {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../windtoolkit-wit/dist/components/wt.tmpl.wasm");
+        .join("../windtoolkit-wit/dist/plugins/wt.tmpl/component.wasm");
     if !source.is_file() {
         panic!("missing {}", source.display());
     }

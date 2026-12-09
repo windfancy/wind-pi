@@ -1,0 +1,11 @@
+package windtoolkit:wt@1.0.0;
+
+interface net-tcp {
+  use host-types.{host-error, tcp-request, tcp-response, tcp-step-reply};
+
+  probe: func(req: tcp-request) -> result<tcp-response, host-error>;
+  batch: func(targets: list<tcp-request>, concurrency: u32) -> result<list<tcp-response>, host-error>;
+  open: func(host: string, port: u16, tls: bool, server-name: string, connect-ms: u64) -> result<string, host-error>;
+  step: func(handle: string, payload-b64: string, read-ms: u64, expect-bytes: u32) -> result<tcp-step-reply, host-error>;
+  close: func(handle: string) -> result<_, host-error>;
+}

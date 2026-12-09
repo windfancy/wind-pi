@@ -1,0 +1,7 @@
+package windtoolkit:wt@1.0.0;
+
+interface audit {
+  use host-types.{host-error, json};
+
+  emit: func(event: string, payload: json) -> result<_, host-error>;
+}

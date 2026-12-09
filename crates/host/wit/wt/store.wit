@@ -1,0 +1,15 @@
+package windtoolkit:wt@1.0.0;
+
+interface store {
+  use host-types.{host-error, json, kb-hit};
+
+  kb-search: func(query: string, top: u32) -> result<list<kb-hit>, host-error>;
+
+  kv-get: func(ns: string, key: string) -> result<option<json>, host-error>;
+  kv-put: func(ns: string, key: string, value: json) -> result<_, host-error>;
+
+  raw-store: func(name: string, content: string, mime: string) -> result<json, host-error>;
+  raw-write: func(file: string, content-b64: string, ext: string, offset: option<u64>, digest: bool) -> result<json, host-error>;
+  raw-store-bytes: func(name: string, content-b64: string, mime: string) -> result<json, host-error>;
+  raw-stat: func(file: string, digest: bool) -> result<json, host-error>;
+}
