@@ -127,14 +127,13 @@ feature 隐含内部的 `redteam-base`，`mod redteam` 的编译门只挂在它�
 
 `crate::net` 以前是杂物间：一个模块包了 http / tcp / udp / dns / tls_cert / sysinfo /
 kb_search / raw_store / audit / session，于是任何用到 `net::get` 的模块都会把整套
-端口域拉进组件。现在按「落到哪个端口域」拆成六块，各带一个 feature：
+端口域拉进组件。现在按「落到哪个端口域」拆成五块，各带一个 feature：
 
 | 子模块 | 入口 | 端口域 | feature | 谁在用 |
 |---|---|---|---|---|
 | `net::http` | `request` / `get` / `get_batch` / `Resp` | Http | `net-http` | auth nikto nuclei cve sqlmap webhead enum、redteam-recon/-transfer/-web |
 | `net::session` | `session_*` | Http | `net-session` | webhead |
 | `net::tcp` | `tcp` / `tcp_exchange` | Net | `net-tcp` | sqlmap、redteam-recon/-netx/-pwd |
-| `net::probe` | `udp` / `dns` / `tls_cert` | Net + Tls | `net-probe` | 暂无 |
 | `net::local` | `sysinfo` | Sys | `net-local` | redteam-recon |
 | `net::store` | `kb_search` / `raw_store` / `audit` | Store | `net-store` | nuclei、redteam-transfer |
 
@@ -155,9 +154,11 @@ python scripts/derive_domains.py --write   # 写回 17 个插件
 
 ## 已知边界
 
-- `net::probe`（`udp` / `dns` / `tls_cert`）目前**没有任何调用者**：`wt.enum` 与 `wt.oob`
-  用的是更细的 `port::dns_query(name, qtype, resolver)`，不是这里的 `net::dns`。保留是
-  因为它在独立 feature `net-probe` 后面，没人启用就一行不编；将来做证书类工具再接线。
+- `net::probe`（`udp` / `dns` / `tls_cert`）曾长期零调用者，已整体删除：guest 侧
+  `Net::udp` / `Net::dns` / `Tls::tls_cert` 与 `UdpResp` / `CertInfo` 一并移除（`wt.enum`
+  与 `wt.oob` 用的是更细的 `port::dns_query(name, qtype, resolver)`）。宿主侧的
+  `net-udp` / `tls.cert` 实现仍保留 —— 通用的 UDP 探测与 X.509 解析能力，将来做证书
+  巡检时在 guest 侧加个薄壳即可。
 - 当前 guest SDK 仍由单个 `sdk` world 一次性生成（`wit/worlds.wit` 里的窄 world 是
   预留，未启用）。域拆分让 import 面按组件区分开了，但还没有按 world 声明收窄。
 - Winch 仅支持 x86_64；其他架构需改用 Cranelift feature。
