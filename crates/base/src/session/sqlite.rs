@@ -39,6 +39,11 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Opens (or creates) the database and applies the schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        // Serialized per process: two threads racing the WAL handshake can
+        // leave one of them holding a stale `-shm` view, which SQLite then
+        // reports as "attempt to write a readonly database" on the next write.
+        static OPENING: Mutex<()> = Mutex::new(());
+        let _opening = OPENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // SQLite's Windows VFS refuses a path that mixes separators
         // (`D:/work\sessions.db`, which is exactly what `session_dir.join`
         // produces when `--session-dir` uses forward slashes). Rebuilding the
@@ -916,7 +921,10 @@ mod tests {
                 for index in 0..25 {
                     let entry = entry(&format!("w{worker}-{index}"), None);
                     loop {
-                        let version = store.load(&id).unwrap().version;
+                        let version = store
+                            .load(&id)
+                            .unwrap_or_else(|error| panic!("load failed: {error:#}"))
+                            .version;
                         match store.append(&id, &entry, version) {
                             Ok(_) => break,
                             Err(error)

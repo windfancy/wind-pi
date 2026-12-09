@@ -791,52 +791,53 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             }
                         }
                         Action::ResumeSession(path) => {
-                            if session_state.session.is_some() {
-                                match SessionManager::open_with(
-                                    session_state.store.clone(),
-                                    &path.to_string_lossy(),
-                                ) {
-                                    Ok(manager) => {
-                                        let messages = manager.messages();
-                                        let name = manager.name();
-                                        let mut system_prompt =
-                                            manager.system_prompt().unwrap_or_else(|| {
-                                                let context_files =
-                                                    wind_pi_feat::prompt::load_context_files(&app.cwd);
-                                                wind_pi_feat::prompt::build_system_prompt(
-                                                    &config.cwd,
-                                                    &session_state.tools.specs(),
-                                                    &context_files,
+                            resume_session(&mut app, &mut session_state, &config, path).await;
+                        }
+                        Action::SessionList => {
+                            // `/cd` moves the working directory without
+                            // rewriting `config`, so the listing follows
+                            // `session_state.cwd` to stay in the current tree.
+                            match session_state.store.list(&session_state.cwd.to_string_lossy()) {
+                                Ok(sessions) if sessions.is_empty() => {
+                                    app.push_notice("no sessions in this directory yet");
+                                }
+                                Ok(sessions) => {
+                                    let current = session_state
+                                        .session
+                                        .as_ref()
+                                        .map(|session| {
+                                            session.lock().expect("session lock").id().to_string()
+                                        });
+                                    app.push_notice(render_recent_sessions(&sessions, current.as_deref(), 10));
+                                }
+                                Err(error) => app.push_error(format!("{error:#}")),
+                            }
+                        }
+                        Action::SessionContinue => {
+                            if session_state.session.is_none() {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            } else {
+                                match session_state.store.list(&session_state.cwd.to_string_lossy()) {
+                                    Ok(sessions) => {
+                                        let current = session_state.session.as_ref().map(|session| {
+                                            session.lock().expect("session lock").id().to_string()
+                                        });
+                                        match most_recent_other(&sessions, current.as_deref()) {
+                                            Some(path) => {
+                                                resume_session(
+                                                    &mut app,
+                                                    &mut session_state,
+                                                    &config,
+                                                    path,
                                                 )
-                                            });
-                                        // A session file predating the sections
-                                        // would otherwise resume without them.
-                                        wind_pi_feat::context::append_system_sections(
-                                            &mut system_prompt,
-                                            &app.resources,
-                                            &session_state.tools,
-                                            &app.memory,
-                                            app.settings.memory.inject_chars,
-                                            app.recall_query.as_deref(),
-                                            app.settings.context_budget(),
-                                        );
-                                        replace_session(&mut app, &session_state, manager);
-                                        *session_state.context.lock().await =
-                                            AgentContext {
-                                                messages: messages.clone(),
-                                            };
-                                        session_state.system_prompt = system_prompt;
-                                        app.restore_transcript(&messages);
-                                        // Approvals belong to the session being left.
-                                        app.grants.clear();
-                                        app.session_path = Some(path);
-                                        app.session_name = name;
-                                        app.push_notice("resumed session");
+                                                .await;
+                                            }
+                                            None => app
+                                                .push_notice("no other session to continue"),
+                                        }
                                     }
                                     Err(error) => app.push_error(format!("{error:#}")),
                                 }
-                            } else {
-                                app.push_notice("sessions are disabled (--no-session)");
                             }
                         }
                         Action::Import(source) => {
@@ -979,7 +980,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 .delete(&path.to_string_lossy().to_string());
                             match deleted {
                                 Ok(()) => {
-                                    match session_state.store.list(&config.cwd.to_string_lossy()) {
+                                    match session_state.store.list(&session_state.cwd.to_string_lossy()) {
                                         Ok(sessions) => {
                                             app.refresh_resume(sessions);
                                             app.push_notice(format!(
@@ -1006,7 +1007,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             .and_then(|mut manager| manager.set_name(&name));
                             match result {
                                 Ok(()) => {
-                                    match session_state.store.list(&config.cwd.to_string_lossy()) {
+                                    match session_state.store.list(&session_state.cwd.to_string_lossy()) {
                                         Ok(sessions) => {
                                             app.refresh_resume(sessions);
                                             app.push_notice(format!("renamed to {name}"));
@@ -1938,6 +1939,129 @@ impl Session {
 /// Without this, another instance opening the session this TUI just left sees
 /// no holder and writes into it; the announcement is what turns that into a
 /// takeover request.
+/// Switches the running session to `path` and restores its transcript.
+///
+/// Shared by `/resume` (the picker), `/session continue` (the most recent
+/// other session), and `/import` forks.
+async fn resume_session(
+    app: &mut App,
+    session_state: &mut Session,
+    config: &Config,
+    path: PathBuf,
+) {
+    if session_state.session.is_none() {
+        app.push_notice("sessions are disabled (--no-session)");
+        return;
+    }
+    // The pickers hand us a backend handle: a real file path for JSONL, the id
+    // for SQLite. `find` accepts either, and JSONL's `load` only resolves ids,
+    // so the handle must be turned into an id before opening.
+    let reference = path.to_string_lossy().into_owned();
+    let id = match session_state
+        .store
+        .find(&session_state.cwd.to_string_lossy(), &reference)
+    {
+        Ok(id) => id,
+        Err(error) => {
+            app.push_error(format!("{error:#}"));
+            return;
+        }
+    };
+    match SessionManager::open_with(session_state.store.clone(), &id) {
+        Ok(manager) => {
+            let messages = manager.messages();
+            let name = manager.name();
+            let mut system_prompt = manager.system_prompt().unwrap_or_else(|| {
+                let context_files = wind_pi_feat::prompt::load_context_files(&app.cwd);
+                wind_pi_feat::prompt::build_system_prompt(
+                    &config.cwd,
+                    &session_state.tools.specs(),
+                    &context_files,
+                )
+            });
+            // A session file predating the sections would otherwise resume without them.
+            wind_pi_feat::context::append_system_sections(
+                &mut system_prompt,
+                &app.resources,
+                &session_state.tools,
+                &app.memory,
+                app.settings.memory.inject_chars,
+                app.recall_query.as_deref(),
+                app.settings.context_budget(),
+            );
+            replace_session(app, session_state, manager);
+            *session_state.context.lock().await = AgentContext {
+                messages: messages.clone(),
+            };
+            session_state.system_prompt = system_prompt;
+            app.restore_transcript(&messages);
+            // Approvals belong to the session being left.
+            app.grants.clear();
+            app.session_path = Some(path);
+            app.session_name = name;
+            app.push_notice("resumed session");
+        }
+        Err(error) => app.push_error(format!("{error:#}")),
+    }
+}
+
+/// The newest session other than the one in use, for `/session continue`.
+///
+/// `store.list` already orders by last write, so the first hit is the one the
+/// user most likely wants; switching to the session they are already in would
+/// be a no-op that looks like a failure.
+fn most_recent_other(
+    sessions: &[wind_pi_base::session::SessionSummary],
+    current: Option<&str>,
+) -> Option<PathBuf> {
+    sessions
+        .iter()
+        .find(|session| Some(session.id.as_str()) != current)
+        .map(|session| session.path.clone())
+}
+
+/// `<name>  <n> msgs  <age>` lines for `/session list`; `*` marks the session
+/// in use so `/session continue` is obviously a switch.
+fn render_recent_sessions(
+    sessions: &[wind_pi_base::session::SessionSummary],
+    current: Option<&str>,
+    limit: usize,
+) -> String {
+    let mut lines = vec!["Recent sessions:".to_string()];
+    for session in sessions.iter().take(limit) {
+        let label = session.name.as_deref().unwrap_or(session.label.as_str());
+        let mark = if Some(session.id.as_str()) == current { "*" } else { " " };
+        lines.push(format!(
+            " {mark} {label:<30} {:>3} msgs  {}",
+            session.messages,
+            age_of(session.modified_ms)
+        ));
+    }
+    lines.push(
+        "   /session continue switches to the most recent other session; * marks this one"
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+fn age_of(modified_ms: u64) -> String {
+    let now = now_millis();
+    if modified_ms == 0 || now <= 0 {
+        return "just now".to_string();
+    }
+    let now = now as u64;
+    if modified_ms > now {
+        return "just now".to_string();
+    }
+    let secs = (now - modified_ms) / 1000;
+    match secs {
+        0..=59 => format!("{secs}s ago"),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    }
+}
+
 fn replace_session(app: &mut App, session_state: &Session, manager: SessionManager) {
     if let Some(session) = &session_state.session {
         let _ = session.lock().expect("session lock").release();
@@ -2207,6 +2331,95 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_sessions_mark_the_current_one_and_cap_the_list() {
+        let summary = |id: &str, messages: usize| wind_pi_base::session::SessionSummary {
+            path: PathBuf::from(id),
+            label: id.chars().take(8).collect(),
+            id: id.to_string(),
+            name: None,
+            messages,
+            modified_ms: 0,
+        };
+        let sessions: Vec<_> = (0..12)
+            .map(|index| summary(&format!("session{index}"), index))
+            .collect();
+        let text = render_recent_sessions(&sessions, Some("session1"), 10);
+        let lines: Vec<&str> = text.lines().collect();
+        // Header + ten rows + the hint line: the eleventh session is dropped.
+        assert_eq!(lines.len(), 12);
+        assert!(!lines[1].trim_start().starts_with('*'), "{:?}", lines[1]);
+        assert!(lines[2].trim_start().starts_with('*'), "{:?}", lines[2]);
+        assert!(lines[2].contains("session1"));
+        assert!(!text.contains("session10"));
+    }
+
+    #[test]
+    fn session_list_reads_a_real_store() {
+        use wind_pi_base::session::{SESSION_VERSION, SessionHeader, SessionStore, SqliteStore};
+
+        let dir = std::env::temp_dir().join(format!("wind-pi-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(dir.join("sessions.db")).unwrap();
+        for (id, cwd) in [("aaa-1", "/work"), ("bbb-2", "/work"), ("ccc-3", "/other")] {
+            store
+                .create(&SessionHeader {
+                    kind: "session".to_string(),
+                    version: SESSION_VERSION,
+                    id: id.to_string(),
+                    timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                    cwd: cwd.to_string(),
+                    parent_session: None,
+                    leaf_id: None,
+                })
+                .unwrap();
+        }
+        let sessions = store.list("/work").unwrap();
+        assert_eq!(sessions.len(), 2, "only this directory's sessions");
+        let text = render_recent_sessions(&sessions, Some("bbb-2"), 10);
+        assert!(text.contains("aaa-1"), "got {text}");
+        assert!(text.contains("bbb-2"), "got {text}");
+        assert!(!text.contains("ccc-3"), "other directories stay out");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continue_picks_the_newest_session_that_is_not_current() {
+        let summary = |id: &str| wind_pi_base::session::SessionSummary {
+            path: PathBuf::from(format!("/sessions/{id}.jsonl")),
+            label: id.to_string(),
+            id: id.to_string(),
+            name: None,
+            messages: 1,
+            modified_ms: 0,
+        };
+        let sessions = vec![summary("newest"), summary("older"), summary("oldest")];
+        assert_eq!(
+            most_recent_other(&sessions, Some("older")),
+            Some(PathBuf::from("/sessions/newest.jsonl"))
+        );
+        assert_eq!(
+            most_recent_other(&sessions, Some("newest")),
+            Some(PathBuf::from("/sessions/older.jsonl"))
+        );
+        assert_eq!(
+            most_recent_other(&sessions, None),
+            Some(PathBuf::from("/sessions/newest.jsonl"))
+        );
+        assert_eq!(most_recent_other(&sessions[..1], Some("newest")), None);
+        assert_eq!(most_recent_other(&[], None), None);
+    }
+
+    #[test]
+    fn ages_are_humanized() {        assert_eq!(age_of(0), "just now");
+        let now = now_millis() as u64;
+        assert!(age_of(now - 5_000).ends_with("s ago"));
+        assert_eq!(age_of(now - 90_000), "1m ago");
+        assert_eq!(age_of(now - 3 * 3_600_000), "3h ago");
+        assert_eq!(age_of(now - 2 * 86_400_000), "2d ago");
+    }
 
     #[test]
     fn summarizes_successful_and_failed_output() {

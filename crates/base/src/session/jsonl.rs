@@ -370,6 +370,9 @@ mod tests {
         let file_name = store.location(&id).unwrap();
         let stem = file_name.file_name().unwrap().to_str().unwrap();
         assert_eq!(store.find("/work", &stem[..10]).unwrap(), id);
+        // Pickers hand back the full path; `load` only resolves ids, so `find`
+        // is the one place a path can be turned into an id.
+        assert_eq!(store.find("/work", file_name.to_str().unwrap()).unwrap(), id);
         assert!(store.find("/work", "nope").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

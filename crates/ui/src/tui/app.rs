@@ -54,13 +54,15 @@ Commands:
   /thinking set the thinking level (/thinking <level>)
   /theme   set the theme (/theme <dark|light|none>)
   /compact summarize older context
-  /session show session path and name
+  /resume  open the session picker (Up/Down, Enter)
+  /session show session path and name (/session list | /session continue)
   /name    name the session (/name <name>)
   /new     start a new session
   /clone   copy the current session into a new one
   /export  export as JSONL or HTML (/export <path.html>)
   /import  import a session file (/import <path>)
   /tree    open the session tree (Enter checkout); /tree <id> checks out directly
+  /tree-summary <id>  check out an entry and summarize it into the context
   /fork [id]  branch from the latest user message or from an entry id
   /tools [on|off names]  list or enable/disable tools
   /components  list loaded WASM plugins and their tools
@@ -345,6 +347,10 @@ pub enum Action {
     Reload,
     Fork,
     ForkAt(String),
+    /// `/session list`: recent sessions for this directory.
+    SessionList,
+    /// `/session continue`: switch to the most recently used other session.
+    SessionContinue,
     TrustState,
     SetTrust(bool),
     ListTools,
@@ -876,7 +882,9 @@ impl App {
                 return Action::None;
             }
             "/session" => {
-                let summary = self.session_summary();
+                let mut summary = self.session_summary();
+                summary.push_str("\n  /session list      recent sessions in this directory (10)");
+                summary.push_str("\n  /session continue  switch to the most recent other session");
                 self.items.push(Item::Notice(summary));
                 self.mark_dirty();
                 return Action::None;
@@ -893,6 +901,14 @@ impl App {
             "/compact" => return Action::Compact,
             "/clone" => return Action::Clone,
             "/export" => return Action::Export(None),
+            "/import" => {
+                self.push_notice("usage: /import <path>".to_string());
+                return Action::None;
+            }
+            "/tree-summary" => {
+                self.push_notice("usage: /tree-summary <id>".to_string());
+                return Action::None;
+            }
             "/models" => {
                 self.model_picker = Some(ModelPicker::open(&self.settings, ""));
                 self.mark_dirty();
@@ -1084,6 +1100,16 @@ impl App {
                 return Action::None;
             }
             return Action::Plugin(arg.to_string());
+        }
+        if let Some(rest) = text.strip_prefix("/session ") {
+            return match rest.trim() {
+                "list" => Action::SessionList,
+                "continue" => Action::SessionContinue,
+                _ => {
+                    self.push_notice("usage: /session [list|continue]".to_string());
+                    Action::None
+                }
+            };
         }
         if let Some(name) = text.strip_prefix("/name ") {
             return Action::SetName(name.trim().to_string());
@@ -1916,6 +1942,7 @@ impl App {
     fn argument_candidates(&self, command: &str) -> Vec<String> {
         match command {
             "/thinking" => THINKING_LEVELS.iter().map(|level| level.to_string()).collect(),
+            "/session" => vec!["list".to_string(), "continue".to_string()],
             "/theme" => Theme::names().iter().map(|name| name.to_string()).collect(),
             "/model" => {
                 // 已配置模型优先：`/model <name>` 才是日常要打的那个。
@@ -2712,6 +2739,7 @@ fn command_takes_argument(command: &str) -> bool {
     matches!(
         command,
         "/thinking" | "/theme" | "/model" | "/export" | "/import" | "/name" | "/tree"
+            | "/session" | "/tree-summary"
     )
 }
 
@@ -4190,5 +4218,94 @@ mod completion_tests {
         app.handle_key(key(KeyCode::PageDown));
         assert_eq!(app.scroll, 10);
         assert!(app.completion.is_some(), "the list stays open");
+    }
+}
+
+#[cfg(test)]
+mod command_audit_tests {
+    use super::*;
+
+    fn new_app() -> App {
+        App::new(
+            Settings::default(),
+            PathBuf::from("."),
+            PathBuf::from("config.json"),
+        )
+    }
+
+    fn notice_after(app: &mut App, text: &str) -> String {
+        app.submit(text.to_string());
+        app.items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                Item::Notice(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every name offered by completion must actually do something: a listed
+    /// command that fell through would silently become a prompt to the model.
+    #[test]
+    fn every_listed_command_is_handled() {
+        for command in COMMANDS {
+            let mut app = new_app();
+            let action = app.submit((*command).to_string());
+            let unknown = app.items.iter().any(|item| {
+                matches!(item, Item::Notice(text) if text.starts_with("unknown command"))
+            });
+            assert!(!unknown, "{command} is listed but not handled");
+            assert!(
+                !matches!(action, Action::Submit { .. }),
+                "{command} started a run instead of acting as a command"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_commands_that_need_an_argument_print_usage() {
+        for command in ["/import", "/tree-summary", "/cd", "/remember", "/plusin"] {
+            let notice = notice_after(&mut new_app(), command);
+            assert!(
+                notice.starts_with("usage:"),
+                "{command} should explain its arguments, got {notice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_subcommands_route_to_actions() {
+        let mut app = new_app();
+        assert_eq!(app.submit("/session list".to_string()), Action::SessionList);
+        assert_eq!(
+            app.submit("/session continue".to_string()),
+            Action::SessionContinue
+        );
+        let notice = notice_after(&mut app, "/session nope");
+        assert!(notice.starts_with("usage:"), "got {notice:?}");
+    }
+
+    #[test]
+    fn session_summary_points_at_the_subcommands() {
+        let notice = notice_after(&mut new_app(), "/session");
+        assert!(notice.contains("/session list"), "got {notice:?}");
+        assert!(notice.contains("/session continue"), "got {notice:?}");
+    }
+
+    #[test]
+    fn session_arguments_complete_without_typing_them() {
+        let mut app = new_app();
+        for character in "/session ".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        let completion = app.completion.as_ref().expect("argument completion");
+        assert_eq!(completion.kind, CompletionKind::Argument);
+        assert_eq!(
+            completion.items,
+            vec!["list".to_string(), "continue".to_string()]
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input.text(), "/session list");
     }
 }
