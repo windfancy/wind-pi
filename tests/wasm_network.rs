@@ -1,4 +1,4 @@
-//! End-to-end host.call tests against a local HTTP server.
+//! End-to-end tests for the networked tools, against a local HTTP server.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -184,38 +184,66 @@ async fn risk_gate_blocks_medium_tools_by_default() {
     assert!(output.text.contains("--allow-risk"), "{}", output.text);
 }
 
+/// The sibling windtoolkit-wit build, flattened into one directory.
+///
+/// `dist/plugins/<id>/component.wasm` is one directory per plugin, while the
+/// loader only reads `.wasm` files directly under the directory it is handed.
+fn flat_dist(name: &str) -> Option<std::path::PathBuf> {
+    let plugins =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../windtoolkit-wit/dist/plugins");
+    if !plugins.is_dir() {
+        return None;
+    }
+    let flat = data_dir(name).join("flat");
+    let _ = std::fs::remove_dir_all(&flat);
+    std::fs::create_dir_all(&flat).unwrap();
+    for entry in std::fs::read_dir(&plugins).unwrap().flatten() {
+        let wasm = entry.path().join("component.wasm");
+        if !wasm.is_file() {
+            continue;
+        }
+        let file = format!("{}.wasm", entry.file_name().to_string_lossy());
+        std::fs::copy(&wasm, flat.join(file)).unwrap();
+    }
+    Some(flat)
+}
+
 /// Manual integration check against the sibling windtoolkit-wit build. Skips
 /// when that checkout is not present (CI does not have it).
 #[test]
 #[ignore = "manual integration against ../windtoolkit-wit/dist"]
-fn full_windtoolkit_dist_loads_41_tools() {
-    let dir = Path::new("D:/github/windtoolkit-wit/dist/components");
-    if !dir.is_dir() {
+fn full_windtoolkit_dist_loads_every_tool() {
+    let Some(dir) = flat_dist("full") else {
         return;
-    }
+    };
     let tools = load_components(
-        dir,
+        &dir,
         data_dir("full"),
         &Scope {
             allow_any: true,
             ..Scope::default()
         },
     );
-    assert_eq!(tools.len(), 41, "tools: {:?}", tools.iter().map(|t| t.name()).collect::<Vec<_>>());
+    let mut names: Vec<String> = tools.iter().map(|t| t.name().to_string()).collect();
+    names.sort();
+    assert_eq!(tools.len(), 78, "tools: {names:?}");
 }
 
 /// Manual CVE check against the sibling windtoolkit-wit build.
 #[tokio::test]
 #[ignore = "manual integration against ../windtoolkit-wit/dist"]
 async fn full_dist_runs_offline_cve_scan() {
-    let dir = Path::new("D:/github/windtoolkit-wit/dist/components");
-    if !dir.is_dir() {
+    let Some(dir) = flat_dist("cve") else {
         return;
-    }
+    };
+    let db = Path::new(env!("CARGO_MANIFEST_DIR")).join("../windtoolkit-wit/dist/db");
     let registry = ToolRegistry::new(load_components(
-        dir,
+        &dir,
         data_dir("cve"),
-        &Scope::default(),
+        &Scope {
+            read_roots: vec![db],
+            ..Scope::default()
+        },
     ));
     let output = registry
         .execute(
