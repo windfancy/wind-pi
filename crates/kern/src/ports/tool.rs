@@ -18,19 +18,24 @@ pub type RiskFuture<'a> = Pin<Box<dyn Future<Output = RiskTier> + Send + 'a>>;
 pub trait ToolPort: Send + Sync {
     fn list(&self) -> Vec<ToolSpec>;
     fn call<'a>(&'a self, call: &'a ToolCall) -> ToolFuture<'a>;
-    /// The static tier this tool declares.
-    fn risk(&self) -> RiskTier;
+    /// The static tier `tool` declares.
+    ///
+    /// One source may answer for several tools, so the name is part of the
+    /// question; a single-tool adapter ignores it.
+    fn risk(&self, tool: &str) -> RiskTier;
     /// The tier for one call; a component may raise it from the arguments.
     fn call_risk<'a>(&'a self, call: &'a ToolCall) -> RiskFuture<'a>;
     /// Side-effect-free summary the loader uses as a probe and the approval
     /// panel shows.
-    fn summary(&self) -> String;
+    fn summary(&self, tool: &str) -> String;
     /// Whether this tool may run next to another call in one batch.
-    fn concurrency_safe(&self) -> bool {
+    fn concurrency_safe(&self, tool: &str) -> bool {
+        let _ = tool;
         true
     }
     /// Extra system-prompt text the tool's component wants injected.
-    fn prompt_section(&self) -> Option<String> {
+    fn prompt_section(&self, tool: &str) -> Option<String> {
+        let _ = tool;
         None
     }
 }

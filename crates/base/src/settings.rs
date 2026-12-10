@@ -126,7 +126,6 @@ pub struct Settings {
     pub prompt_templates: Option<Vec<String>>,
     pub no_skills: Option<bool>,
     pub no_prompt_templates: Option<bool>,
-    pub no_themes: Option<bool>,
     pub system_prompt: Option<String>,
     pub append_system_prompt: Option<Vec<String>>,
     pub no_context_files: Option<bool>,
@@ -147,6 +146,9 @@ pub struct Settings {
     pub proxy_file: Option<String>,
     /// Per-component resource policy keyed by component id.
     pub component_limits: Option<BTreeMap<String, ComponentLimitSetting>>,
+    /// Which plugin answers each core face (`store=builtin.sqlite,...`).
+    /// Empty means every face uses its built-in default.
+    pub faces: Option<BTreeMap<String, String>>,
     /// Whether this project is trusted without asking (`--approve`).
     pub approve: Option<bool>,
     // --- session and output ---
@@ -163,8 +165,6 @@ pub struct Settings {
     pub mode: Option<String>,
     // --- interface ---
     pub verbose: Option<bool>,
-    /// ANSI colours; `false` matches `--no-color` and `NO_COLOR`.
-    pub color: Option<bool>,
 }
 
 /// One entry of `component_limits`, as stored in the config file.
@@ -211,7 +211,6 @@ impl Default for Settings {
             prompt_templates: None,
             no_skills: None,
             no_prompt_templates: None,
-            no_themes: None,
             system_prompt: None,
             append_system_prompt: None,
             no_context_files: None,
@@ -226,6 +225,7 @@ impl Default for Settings {
             proxies: None,
             proxy_file: None,
             component_limits: None,
+            faces: None,
             approve: None,
             session_dir: None,
             store: None,
@@ -234,7 +234,6 @@ impl Default for Settings {
             no_session: None,
             mode: None,
             verbose: None,
-            color: None,
         }
     }
 }
@@ -376,10 +375,6 @@ impl Settings {
         }
         if let Some(value) = env_value(&["WIND_PI_MODE"]) {
             self.mode = Some(value);
-        }
-        // `NO_COLOR` is a cross-tool convention: any value means "no colour".
-        if env::var_os("NO_COLOR").is_some() {
-            self.color = Some(false);
         }
     }
 

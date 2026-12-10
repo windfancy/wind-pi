@@ -129,11 +129,11 @@
 | `prompt_templates` | path[] | null | `--prompt-template`（**追加**） |
 | `no_skills` | bool | false | `--no-skills` |
 | `no_prompt_templates` | bool | false | `--no-prompt-templates` |
-| `no_themes` | bool | false | `--no-themes` |
 | `system_prompt` | string | null | `--system-prompt` |
 | `append_system_prompt` | string[] | null | `--append-system-prompt`（**追加**） |
 | `no_context_files` | bool | false | `-nc/--no-context-files` |
 | `shell` | string | null（`WIND_PI_SHELL`） | — |
+| `faces` | string[] | null | `face=<builtin-id>` 或 `face=wasm:<组件路径>`；未列的面用内置默认。`store` 与 `renderer` 的 `wasm:` 会接到生产路径（会话后端 / 首帧前注入渲染集） |
 
 ### 跨会话记忆
 
@@ -191,12 +191,11 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 | --- | --- | --- | --- |
 | `theme` | `dark`/`light`/`none`/主题名 | null（dark） | `--theme` |
 | `font_size` | number | null | `--font-size` |
-| `color` | bool | true | `--no-color`（设 false） |
 | `verbose` | bool | false | `--verbose` |
 
 ### 不进 settings 的参数
 
-`--help`、`--version`、prompt 正文、`-p/--print`、`-c/--continue`、`--resume`、`--session`、`--fork`、`--name`、`--list-models`
+`--help`、`--version`、prompt 正文、`-c/--continue`、`--resume`、`--session`、`--fork`、`--name`、`--list-models`
 描述的是"这一次运行做什么"，不是持久配置，因此只存在于命令行。
 
 ### 列表合并规则

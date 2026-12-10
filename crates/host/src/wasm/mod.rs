@@ -2,6 +2,7 @@
 
 mod bindings;
 mod dns;
+pub mod faces;
 mod fs;
 mod http;
 mod listener;
@@ -18,7 +19,6 @@ mod tls;
 mod tool;
 mod wasi;
 mod wordlist;
-pub mod watch;
 
 pub use wind_pi_base::risk::RiskLevel;
 

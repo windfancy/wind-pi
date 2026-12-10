@@ -85,7 +85,7 @@ pub async fn run_turn(
 
     for call in calls {
         let arguments = call.arguments.clone();
-        let tier = Tier(tools.risk() as u8);
+        let tier = Tier(tools.risk(&call.name) as u8);
         let reply = match gate.admit(&call.name, tier, &arguments) {
             Admission::Allow => tools
                 .call(&ToolCall {
@@ -235,13 +235,13 @@ mod tests {
                 })
             })
         }
-        fn risk(&self) -> RiskTier {
+        fn risk(&self, _tool: &str) -> RiskTier {
             RiskTier::Medium
         }
         fn call_risk<'a>(&'a self, _call: &'a ToolCall) -> RiskFuture<'a> {
             Box::pin(async move { RiskTier::Medium })
         }
-        fn summary(&self) -> String {
+        fn summary(&self, _tool: &str) -> String {
             "echo".to_string()
         }
     }

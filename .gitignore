@@ -1,4 +1,6 @@
 /target
+# 样例组件各自是独立 workspace，各有自己的 target
+samples/*/target
 /dist
 .wind-pi/
 /config.json

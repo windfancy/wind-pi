@@ -47,7 +47,6 @@
   "prompt_templates": null,
   "no_skills": null,
   "no_prompt_templates": null,
-  "no_themes": null,
   "system_prompt": null,
   "append_system_prompt": null,
   "no_context_files": null,
@@ -62,6 +61,7 @@
   "proxies": null,
   "proxy_file": null,
   "component_limits": null,
+  "faces": null,
   "approve": null,
   "session_dir": null,
   "store": null,
@@ -69,6 +69,5 @@
   "planner": null,
   "no_session": null,
   "mode": null,
-  "verbose": null,
-  "color": null
+  "verbose": null
 }

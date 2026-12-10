@@ -40,7 +40,7 @@ impl AgentContext {
 }
 
 /// Everything a run needs besides the provider, model, tools, and context.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentConfig {
     pub system_prompt: String,
     pub max_turns: usize,
@@ -62,4 +62,11 @@ pub struct AgentConfig {
     pub compaction: wind_pi_base::compaction::CompactionSettings,
     /// What to do after a turn that failed or stopped without a tool call.
     pub reflector: crate::agent::reflect::Reflector,
+    /// Optional plugin faces. When present, the loop asks them instead of the
+    /// built-in rule implementations; `None` keeps the direct path used by
+    /// tests and callers that do not assemble a registry.
+    pub budget_face: Option<std::sync::Arc<dyn wind_pi_kern::ports::budget::BudgetPort>>,
+    pub reflector_face: Option<std::sync::Arc<dyn wind_pi_kern::ports::reflector::ReflectorPort>>,
+    /// Hook faces, consulted at key points in the loop when assembled.
+    pub hook_registry: Option<std::sync::Arc<wind_pi_kern::Registry>>,
 }

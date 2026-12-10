@@ -193,11 +193,11 @@ wind-pi --session <id>  # 指定会话
 | 分组 | 字段 | 说明 |
 | --- | --- | --- |
 | 模型 | `model` `provider` `base_url` `api_key` `api_key_command` `max_tokens` `temperature` `thinking` `context_tokens` `max_turns` `scoped_models` `compaction` | 与对应命令行参数同名同义 |
-| 工具 | `tools` `exclude_tools` `no_tools` `no_builtin_tools` `components` `no_components` `no_mcp` `skills` `prompt_templates` `no_skills` `no_prompt_templates` `no_themes` `system_prompt` `append_system_prompt` `no_context_files` `shell` | `tools`/`exclude_tools` 被 `-t`/`-xt` 替换，其余列表追加 |
+| 工具 | `tools` `exclude_tools` `no_tools` `no_builtin_tools` `components` `no_components` `no_mcp` `skills` `prompt_templates` `no_skills` `no_prompt_templates` `system_prompt` `append_system_prompt` `no_context_files` `shell` `faces` | `tools`/`exclude_tools` 被 `-t`/`-xt` 替换，其余列表追加；`faces` 形如 `store=builtin.sqlite,budget=builtin.budget` |
 | 权限 | `allow_hosts` `allow_private` `allow_any` `allow_risk` `allow_dirs` `listen_any` `net_probe` `proxies` `proxy_file` `component_limits` `approve` | `--allow-host` / `--allow-dir` / `--proxy` 追加到配置列表 |
 | 会话 | `workdir` `session_dir` `store` `no_session` `mode` | `workdir` 是 `-C/--cwd` 的默认值；`store` 选 `sqlite`（默认）或 `jsonl` |
 | 策略 | `reflector` `planner` | 轮末反思（`rule`/`none`）与规划（`static`/`recursive`） |
-| 界面 | `theme` `font_size` `color` `verbose` | `color: false` 等同 `--no-color` |
+| 界面 | `theme` `font_size` `verbose` | 颜色由主题决定（`theme: none` 关闭） |
 
 完整字段、类型与默认值见 [docs/configuration.md](docs/configuration.md#settingsjson)，或运行 `wind-pi config keys`。
 
@@ -239,7 +239,6 @@ wind-pi --session <id>  # 指定会话
 | `WIND_PI_MODE` | 输出模式 |
 | `WIND_PI_THEME` / `WIND_PI_FONT_SIZE` | 主题 / Windows 控制台字号 |
 | `WIND_PI_HOME` | 配置目录（默认 exe 所在目录） |
-| `NO_COLOR` | 关闭 ANSI 颜色 |
 | `GITHUB_TOKEN` / `GH_TOKEN` | `/share` 的 gist 凭据 |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` | Bedrock 凭据与区域 |
 
@@ -302,7 +301,6 @@ wind-pi --no-session        # 不写盘
 - 网络 Scope 默认只允许回环；`--allow-host <host>`（可重复）、`--allow-private`、`--allow-any` 放宽。
 - 风险档 `none` / `low` / `medium` / `high` / `critical`，默认上限 `medium`；高于上限的调用在 TUI 里弹确认面板（`y`/`Enter` 允许，`n`/`Esc` 拒绝）。
 - 编译产物按组件内容的 SHA-256 缓存在 `<配置目录>/wasmtime-cache/`：7 个组件首次约 6 秒（含写缓存），之后约 0.3 秒；升级组件自然失效。
-- `--watch-components` 在 TUI 里监听组件目录，增删改后自动重扫（默认关闭）。
 
 ### MCP
 

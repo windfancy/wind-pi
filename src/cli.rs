@@ -74,6 +74,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
 
     let crate::assembly::Assembled {
         store,
+        faces,
         session,
         tools,
         plugins,
@@ -95,6 +96,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
                     settings: &settings,
                     provider: provider.as_ref(),
                     tools: tools.as_ref(),
+                    faces: faces.clone(),
                 },
                 session,
                 system_prompt,
@@ -109,6 +111,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
                     settings: settings.clone(),
                     provider: provider.clone(),
                     tools: tools.clone(),
+                    faces: faces.clone(),
                 },
                 session,
                 system_prompt,
@@ -124,6 +127,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
                         settings: &settings,
                         provider: provider.as_ref(),
                         tools: tools.as_ref(),
+                        faces: faces.clone(),
                     },
                     system_prompt,
                     messages,
@@ -146,6 +150,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
                     plugins,
                     provider,
                     store,
+                    faces,
                     notices,
                     session,
                     system_prompt,
@@ -168,6 +173,7 @@ struct RunContext<'a> {
     settings: &'a Settings,
     provider: &'a AnyProvider,
     tools: &'a ToolRegistry,
+    faces: Arc<wind_pi_kern::Registry>,
 }
 
 async fn run_once(
@@ -182,6 +188,7 @@ async fn run_once(
         settings,
         provider,
         tools,
+        faces,
     } = context;
     if let Some(command) = prompt.strip_prefix('!') {
         let tool_context = crate::tools::ToolContext::new(config.cwd.clone());
@@ -219,6 +226,10 @@ async fn run_once(
         queue: crate::agent::MessageQueue::new(),
         compaction: settings.compaction.clone(),
         reflector: config.reflector,
+        budget_face: faces.resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
+        reflector_face: faces
+            .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
+        hook_registry: Some(faces.clone()),
     };
     let mut context = AgentContext::new();
     context.messages = messages;
@@ -334,6 +345,7 @@ async fn run_json(
         settings,
         provider,
         tools,
+        faces,
     } = context;
     let Some(prompt) = config.prompt.clone() else {
         bail!("json mode requires a prompt");
@@ -378,6 +390,10 @@ async fn run_json(
         queue: crate::agent::MessageQueue::new(),
         compaction: settings.compaction.clone(),
         reflector: config.reflector,
+        budget_face: faces.resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
+        reflector_face: faces
+            .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
+        hook_registry: Some(faces.clone()),
     };
     if settings.compaction.enabled
         && let Err(error) = crate::compaction::maybe_compact(
@@ -411,6 +427,7 @@ struct RpcContext {
     settings: Settings,
     provider: Arc<AnyProvider>,
     tools: Arc<ToolRegistry>,
+    faces: Arc<wind_pi_kern::Registry>,
 }
 
 /// `--mode rpc`: JSONL commands on stdin, JSONL events on stdout. A prompt
@@ -426,6 +443,7 @@ async fn run_rpc(
         settings,
         provider,
         tools,
+        faces,
     } = context;
     if settings.api_key.trim().is_empty() {
         bail!(
@@ -537,6 +555,10 @@ async fn run_rpc(
                     queue: queue.clone(),
                     compaction: settings.compaction.clone(),
         reflector: config.reflector,
+            budget_face: faces.resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
+            reflector_face: faces
+                .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
+            hook_registry: Some(faces.clone()),
                 };
                 let provider = provider.clone();
                 let tools = tools.clone();

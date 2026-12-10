@@ -9,18 +9,18 @@ interface tool {
   /// 唯一有副作用的入口；未知工具返回错误。
   tool-call: func(handle: u32, call: tool-request) -> result<tool-reply, string>;
 
-  /// 静态风险档。
-  tool-risk: func(handle: u32) -> risk-tier;
+  /// 静态风险档。一个组件可提供多个工具，所以必须指明是哪一个。
+  tool-risk: func(handle: u32, tool: string) -> risk-tier;
 
-  /// 参数级风险判定，审批前必调。
+  /// 参数级风险判定，审批前必调。`call.id` 就是工具 id。
   tool-call-risk: func(handle: u32, call: tool-request) -> risk-tier;
 
   /// 装载探针用的无副作用摘要。
-  tool-summary: func(handle: u32) -> string;
+  tool-summary: func(handle: u32, tool: string) -> string;
 
   /// 是否可与同批其他调用并发。
-  tool-concurrency-safe: func(handle: u32) -> bool;
+  tool-concurrency-safe: func(handle: u32, tool: string) -> bool;
 
   /// 该工具要求注入 system prompt 的文本（无则空）。
-  tool-prompt-section: func(handle: u32) -> option<string>;
+  tool-prompt-section: func(handle: u32, tool: string) -> option<string>;
 }

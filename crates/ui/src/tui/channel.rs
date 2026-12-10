@@ -74,7 +74,6 @@ pub enum RenderEvent {
         ok: bool,
         text: String,
     },
-    ComponentsChanged,
 }
 
 impl RenderEvent {
@@ -163,7 +162,6 @@ impl RenderEvent {
             Self::PromptDone { ok, text } => {
                 UiEvent::PromptDone(if ok { Ok(()) } else { Err(text) })
             }
-            Self::ComponentsChanged => UiEvent::ComponentsChanged,
         }
     }
 
@@ -246,7 +244,6 @@ impl RenderEvent {
                 ok: result.is_ok(),
                 text: result.clone().err().unwrap_or_default(),
             },
-            UiEvent::ComponentsChanged => Self::ComponentsChanged,
             UiEvent::ApprovalRequest(_) | UiEvent::QuestionRequest(_) => return None,
         })
     }

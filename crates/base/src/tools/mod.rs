@@ -590,7 +590,7 @@ impl ToolRegistry {
             .tools
             .get(name)
             .cloned();
-        tool.map(|tool| port::BuiltinTool::metadata(tool).concurrency_safe())
+        tool.map(|tool| port::BuiltinTool::metadata(tool.clone()).concurrency_safe(tool.name()))
             .unwrap_or(true)
     }
 
@@ -603,7 +603,7 @@ impl ToolRegistry {
             .tools
             .get(name)
             .cloned();
-        tool.map(|tool| port::to_level(port::BuiltinTool::metadata(tool).risk()))
+        tool.map(|tool| port::to_level(port::BuiltinTool::metadata(tool.clone()).risk(tool.name())))
     }
 
     /// The component instructions to append to the system prompt, if any.
@@ -621,7 +621,7 @@ impl ToolRegistry {
             let Some(tool) = inner.tools.get(name) else {
                 continue;
             };
-            let Some(section) = port::BuiltinTool::metadata(tool.clone()).prompt_section() else {
+            let Some(section) = port::BuiltinTool::metadata(tool.clone()).prompt_section(tool.name()) else {
                 continue;
             };
             if !sections.contains(&section) {
@@ -822,7 +822,7 @@ impl ToolRegistry {
         let risk = port::to_level(metadata.call_risk(&call).await);
         let gate = gate::Gate::new(self.risk_limit, context.grants(), context.approval());
         match gate
-            .admit(name, risk, &metadata.summary(), arguments, context.cancel())
+            .admit(name, risk, &metadata.summary(name), arguments, context.cancel())
             .await
         {
             gate::Admission::Allow => {}

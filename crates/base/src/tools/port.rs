@@ -12,7 +12,7 @@ use wind_pi_kern::ports::tool::{
     ImageData, RiskFuture, RiskTier, ToolCall, ToolFuture, ToolPort, ToolReply, ToolSpec,
 };
 use crate::risk::RiskLevel;
-use crate::tools::{Tool, ToolContext};
+use crate::tools::{Tool, ToolContext, ToolOutput, ToolRiskFuture};
 
 /// Wraps one `Tool` as a `tool` face.
 pub struct BuiltinTool {
@@ -81,7 +81,8 @@ impl ToolPort for BuiltinTool {
         })
     }
 
-    fn risk(&self) -> RiskTier {
+    fn risk(&self, _tool: &str) -> RiskTier {
+        // One `Tool` behind one port: the name is redundant here.
         to_tier(self.tool.risk())
     }
 
@@ -92,15 +93,15 @@ impl ToolPort for BuiltinTool {
         })
     }
 
-    fn summary(&self) -> String {
+    fn summary(&self, _tool: &str) -> String {
         self.tool.summary()
     }
 
-    fn concurrency_safe(&self) -> bool {
+    fn concurrency_safe(&self, _tool: &str) -> bool {
         self.tool.concurrency_safe()
     }
 
-    fn prompt_section(&self) -> Option<String> {
+    fn prompt_section(&self, _tool: &str) -> Option<String> {
         self.tool.prompt_section()
     }
 }
@@ -172,6 +173,108 @@ pub fn to_ai_spec(listed: ToolSpec) -> crate::types::ToolSpec {
         description: listed.description,
         parameters: serde_json::from_str(&listed.parameters)
             .unwrap_or_else(|_| serde_json::json!({ "type": "object" })),
+    }
+}
+
+/// Wraps one tool a component advertises as a registry `Tool`.
+///
+/// The gate, approval panel and prompt builder all speak the `Tool` trait, so
+/// this is the only place a component's tool enters them. Risk levels pass
+/// through untouched: the component declares the tier, the host still decides
+/// whether to ask.
+pub struct PortTool {
+    port: Arc<dyn ToolPort>,
+    // The registry speaks the root crate's spec, not the port's wire shape.
+    spec: crate::types::ToolSpec,
+}
+
+impl PortTool {
+    pub fn new(port: Arc<dyn ToolPort>, spec: crate::types::ToolSpec) -> Self {
+        Self { port, spec }
+    }
+
+    /// Every tool one component advertises, each sharing the instance.
+    pub fn all(port: Arc<dyn ToolPort>) -> Vec<Self> {
+        port.list()
+            .into_iter()
+            .map(|listed| {
+                let spec = crate::types::ToolSpec {
+                    name: listed.id,
+                    brief: listed.brief,
+                    description: listed.description,
+                    parameters: serde_json::from_str(&listed.parameters)
+                        .unwrap_or_else(|_| serde_json::json!({ "type": "object" })),
+                };
+                Self::new(port.clone(), spec)
+            })
+            .collect()
+    }
+}
+
+impl Tool for PortTool {
+    fn name(&self) -> &str {
+        &self.spec.name
+    }
+
+    fn spec(&self) -> crate::types::ToolSpec {
+        self.spec.clone()
+    }
+
+    fn concurrency_safe(&self) -> bool {
+        self.port.concurrency_safe(&self.spec.name)
+    }
+
+    fn prompt_section(&self) -> Option<String> {
+        self.port.prompt_section(&self.spec.name)
+    }
+
+    fn risk(&self) -> RiskLevel {
+        to_level(self.port.risk(&self.spec.name))
+    }
+
+    fn call_risk<'a>(&'a self, arguments: &'a Value) -> ToolRiskFuture<'a> {
+        Box::pin(async move {
+            let call = ToolCall {
+                id: self.spec.name.clone(),
+                arguments: arguments.to_string(),
+                arguments_error: None,
+            };
+            to_level(self.port.call_risk(&call).await)
+        })
+    }
+
+    fn summary(&self) -> String {
+        self.port.summary(&self.spec.name)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        arguments: &'a Value,
+        _context: &'a ToolContext,
+    ) -> crate::tools::ToolFuture<'a> {
+        Box::pin(async move {
+            let call = ToolCall {
+                id: self.spec.name.clone(),
+                arguments: arguments.to_string(),
+                arguments_error: None,
+            };
+            let reply = self.port.call(&call).await.map_err(anyhow::Error::msg)?;
+            Ok(ToolOutput {
+                text: reply.content,
+                is_error: reply.is_error,
+                details: reply
+                    .details
+                    .and_then(|text| serde_json::from_str(&text).ok()),
+                images: reply
+                    .images
+                    .into_iter()
+                    .map(|image| crate::types::Image {
+                        data: image.data,
+                        mime_type: image.mime,
+                    })
+                    .collect(),
+            })
+        })
     }
 }
 

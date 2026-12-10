@@ -10,6 +10,9 @@ pub struct BudgetState {
     pub max_turns: u64,
     pub used_tokens: u64,
     pub budget_tokens: u64,
+    /// Set by the caller after the tool-free wind-down turn was injected.
+    /// Kept in the state, not in the port, so the port stays a pure policy.
+    pub wound_down: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

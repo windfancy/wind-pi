@@ -31,9 +31,8 @@ Sessions:
   --session <id|path>     Open a specific session
   --no-session            Do not persist this run
   --session-dir <dir>     Session storage directory
-  --store <backend>       Session store: sqlite (default) or jsonl
-      --watch-components  Accepted for compatibility; plugins load via /plusin only
-  --reflector <mode>      Retry after a broken turn: rule (default) or none
+      --store <backend>       Session store: sqlite (default) or jsonl
+      --reflector <mode>      Retry after a broken turn: rule (default) or none
   --planner <mode>        Plan the objective first: static (default) or recursive
   --fork <id|path>        Copy a session into a new one
   --name <name>           Name the session
@@ -62,7 +61,6 @@ Options:
       --no-skills         Do not discover skills
       --no-prompt-templates
                           Do not discover prompt templates
-      --no-themes         Do not load theme files
       --approve           Trust this project and load its settings/resources
       --no-approve        Do not trust this project for this run
       --theme <name|path> TUI theme: dark, light, none, a theme name, or a JSON path
@@ -94,7 +92,6 @@ Options:
       --component-limit <id>:<instances>:<memory_mb>  Generic per-component resource policy
   -C, --cwd <dir>         Working directory (default: the saved work dir)
       --verbose           Print full tool results in one-shot mode
-      --no-color          Disable ANSI colors
   -h, --help              Show this help
   -V, --version           Show the version
       --list-models [search]  List known models and the configured ones, then exit
@@ -121,7 +118,6 @@ Environment (override the config file):
   WIND_PI_SHELL           Shell used by the bash tool
   WIND_PI_COMPONENTS      Directory of windtoolkit .wasm components
   WIND_PI_HOME            Configuration directory (default: the exe's directory)
-  NO_COLOR                Disable ANSI colors
 ";
 
 /// What the command line asked for.
@@ -214,7 +210,6 @@ pub struct Config {
     /// setting decides the working directory.
     pub cwd_explicit: bool,
     pub verbose: bool,
-    pub color: bool,
     /// When set, answer once and exit instead of starting the TUI.
     pub prompt: Option<String>,
     pub mode: Mode,
@@ -228,7 +223,6 @@ pub struct Config {
     pub planner: crate::modes::Planner,
     pub session_name: Option<String>,
     pub fork: Option<String>,
-    pub print: bool,
     /// Tool filter from `--tools` and `--exclude-tools`.
     pub tools: ToolSelection,
     /// Disables every tool, including WASM components.
@@ -237,8 +231,6 @@ pub struct Config {
     pub no_builtin_tools: bool,
     pub components_dir: Option<PathBuf>,
     pub no_components: bool,
-    /// Reload components when their directory changes (`--watch-components`).
-    pub watch_components: bool,
     pub no_mcp: bool,
     /// Inject remembered facts (and allow `/remember` to write them).
     pub memory: bool,
@@ -249,7 +241,6 @@ pub struct Config {
     pub template_paths: Vec<PathBuf>,
     pub no_skills: bool,
     pub no_prompt_templates: bool,
-    pub no_themes: bool,
     /// `Some(true)` trusts the project for this run; `Some(false)` refuses.
     pub approve: Option<bool>,
     pub allow_hosts: Vec<String>,
@@ -332,7 +323,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
     let mut cwd = env::current_dir().context("could not determine the working directory")?;
     let mut cwd_explicit = false;
     let mut verbose = settings.verbose.unwrap_or(false);
-    let mut color = settings.color.unwrap_or(true) && env::var_os("NO_COLOR").is_none();
     let mut prompt_parts: Vec<String> = Vec::new();
     let mut session = if settings.no_session.unwrap_or(false) {
         SessionChoice::None
@@ -359,7 +349,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         .unwrap_or(crate::modes::Planner::Static);
     let mut session_name = None;
     let mut fork = None;
-    let mut print = false;
     let mut mode = settings
         .mode
         .as_deref()
@@ -374,7 +363,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         env::var_os("WIND_PI_COMPONENTS").map(PathBuf::from)
     });
     let mut no_components = settings.no_components.unwrap_or(false);
-    let mut watch_components = false;
     let mut no_mcp = settings.no_mcp.unwrap_or(false);
     let mut system_prompt = settings.system_prompt.clone();
     let mut append_system_prompt = settings.append_system_prompt.clone().unwrap_or_default();
@@ -395,7 +383,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         .collect();
     let mut no_skills = settings.no_skills.unwrap_or(false);
     let mut no_prompt_templates = settings.no_prompt_templates.unwrap_or(false);
-    let mut no_themes = settings.no_themes.unwrap_or(false);
     let mut memory = settings.memory.enabled;
     let mut approve = settings.approve;
     let mut allow_hosts = settings.allow_hosts.clone().unwrap_or_default();
@@ -471,7 +458,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             }
             "--no-skills" => no_skills = true,
             "--no-prompt-templates" => no_prompt_templates = true,
-            "--no-themes" => no_themes = true,
             "--approve" => approve = Some(true),
             "--no-approve" => approve = Some(false),
             "--theme" => overrides.theme = Some(next_value(&mut args, &arg)?),
@@ -501,7 +487,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             }
             "--session-dir" => session_dir = Some(PathBuf::from(next_value(&mut args, &arg)?)),
             "--store" => store = StoreChoice::parse(&next_value(&mut args, &arg)?)?,
-            "--watch-components" => watch_components = true,
             "--reflector" => {
                 let value = next_value(&mut args, &arg)?;
                 reflector = crate::modes::Reflector::parse(&value)
@@ -515,7 +500,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             }
             "--name" => session_name = Some(next_value(&mut args, &arg)?),
             "--fork" => fork = Some(next_value(&mut args, &arg)?),
-            "-p" | "--print" => print = true,
             "--mode" => mode = parse_mode(&next_value(&mut args, &arg)?)?,
             "-t" | "--tools" => {
                 cli_tools.extend(parse_list(&next_value(&mut args, &arg)?));
@@ -573,7 +557,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
                 }
             }
             "--verbose" => verbose = true,
-            "--no-color" => color = false,
             other if other.starts_with('-') => {
                 bail!("unknown option: {other}. See --help.")
             }
@@ -612,7 +595,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         cwd,
         cwd_explicit,
         verbose,
-        color,
         prompt,
         mode,
         session,
@@ -622,13 +604,11 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         planner,
         session_name,
         fork,
-        print,
         tools: ToolSelection::classify(tool_entries),
         no_tools,
         no_builtin_tools,
         components_dir,
         no_components,
-        watch_components,
         no_mcp,
         memory,
         system_prompt,
@@ -638,7 +618,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         template_paths,
         no_skills,
         no_prompt_templates,
-        no_themes,
         approve,
         allow_hosts,
         allow_private,
@@ -716,7 +695,6 @@ mod tests {
         assert_eq!(config.overrides.api_key.as_deref(), Some("secret"));
         assert_eq!(config.overrides.model.as_deref(), Some("my-model"));
         assert_eq!(config.prompt.as_deref(), Some("fix the tests"));
-        assert!(config.color);
     }
 
     #[test]
@@ -799,7 +777,6 @@ mod tests {
             session_dir: Some("D:////sessions".to_string()),
             no_session: Some(true),
             verbose: Some(true),
-            color: Some(false),
             system_prompt: Some("be terse".to_string()),
             components: Some("D:////components".to_string()),
             tools: Some(vec!["read".to_string()]),
@@ -814,7 +791,6 @@ mod tests {
         assert_eq!(config.session_dir, Some(PathBuf::from("D:////sessions")));
         assert_eq!(config.session, SessionChoice::None);
         assert!(config.verbose);
-        assert!(!config.color);
         assert_eq!(config.system_prompt.as_deref(), Some("be terse"));
         assert_eq!(config.components_dir, Some(PathBuf::from("D:////components")));
     }

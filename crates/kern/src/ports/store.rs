@@ -18,16 +18,21 @@ pub trait StorePort: Send + Sync {
     fn instances(&self) -> Vec<InstanceRow>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Mirrors the header a backend stores; `leaf` lives on the data because it
+/// changes with every checkout while the header does not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionHeader {
+    pub kind: String,
+    pub version: u32,
     pub id: String,
+    pub timestamp: String,
     pub cwd: String,
-    pub title: String,
+    pub parent_session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionData {
-    pub id: String,
+    pub header: SessionHeader,
     pub entries: Vec<String>,
     pub leaf: Option<String>,
     pub version: u64,
@@ -37,6 +42,8 @@ pub struct SessionData {
 pub struct SessionSummary {
     pub id: String,
     pub label: String,
+    pub name: Option<String>,
+    pub messages: u64,
     pub updated_at: u64,
 }
 

@@ -1,9 +1,14 @@
 //! `command` port: slash commands, exposed as `cmd.<name>` action ids so a
 //! plugin command can be bound in `keybindings.json`.
 
+use std::future::Future;
+use std::pin::Pin;
+
+pub type RunFuture<'a> = Pin<Box<dyn Future<Output = CommandOutcome> + Send + 'a>>;
+
 pub trait CommandPort: Send + Sync {
     fn list(&self) -> Vec<CommandSpec>;
-    fn run(&self, name: &str, args: &str) -> CommandOutcome;
+    fn run<'a>(&'a self, name: &'a str, args: &'a str) -> RunFuture<'a>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

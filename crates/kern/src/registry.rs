@@ -37,6 +37,22 @@ impl Registry {
             .find(|slot| slot.is_ready())
     }
 
+    /// The strongly-typed view of the slot answering `kind`, when it has one.
+    /// `T` is the port trait (`dyn StorePort`, `dyn BudgetPort`, ...), never a
+    /// concrete implementation, so a plugin can replace a built-in unseen.
+    pub fn resolve_typed<T: ?Sized + Send + Sync + 'static>(&self, kind: &str) -> Option<&T> {
+        self.resolve(kind)?.typed::<T>()
+    }
+
+    /// Owned handle to the typed view, for spawned tasks that outlive the
+    /// registry borrow.
+    pub fn resolve_typed_arc<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        kind: &str,
+    ) -> Option<std::sync::Arc<T>> {
+        self.resolve(kind)?.typed_arc::<T>()
+    }
+
     /// Marks every slot of `id` obsolescent; returns how many.
     pub fn obsolesce(&mut self, id: &str) -> usize {
         self.for_owner(id, |slot| slot.obsolesce())

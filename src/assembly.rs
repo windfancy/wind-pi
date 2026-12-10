@@ -38,7 +38,7 @@ pub struct Tools {
 
 /// Builds the tool registry from the built-ins, the WASM components and the
 /// configured MCP servers, then applies the `--tools` selection.
-pub async fn build_tools(config: &Config, trusted: bool) -> Result<Tools> {
+pub async fn build_tools(settings: &Settings, config: &Config, trusted: bool) -> Result<Tools> {
     let mut warnings = Vec::new();
     let registry = if config.no_tools || config.no_builtin_tools {
         ToolRegistry::new(Vec::new())
@@ -58,6 +58,26 @@ pub async fn build_tools(config: &Config, trusted: bool) -> Result<Tools> {
         warnings.extend(loaded.warnings);
         servers = loaded.servers;
         registry.extend(loaded.tools);
+    }
+
+    // A `tool=wasm:<path>` plugin contributes tools the same way an MCP server
+    // does: the registry sees plain `Tool`s, the gate keeps every decision.
+    if !config.no_tools
+        && let Some(path) = settings
+            .faces
+            .as_ref()
+            .and_then(|faces| faces.get("tool"))
+            .and_then(|spec| spec.strip_prefix("wasm:"))
+    {
+        match wind_pi_host::wasm::faces::load_tool_port(std::path::Path::new(path)) {
+            Ok(port) => registry.extend(
+                wind_pi_base::tools::port::PortTool::all(port)
+                    .into_iter()
+                    .map(|tool| Box::new(tool) as Box<dyn wind_pi_base::tools::Tool>)
+                    .collect(),
+            ),
+            Err(error) => warnings.push(format!("tool: {error}")),
+        }
     }
 
     if !config.no_tools && !config.tools.is_empty() {
@@ -82,6 +102,8 @@ pub async fn build_tools(config: &Config, trusted: bool) -> Result<Tools> {
 /// only receive the result.
 pub struct Assembled {
     pub store: Arc<dyn SessionStore>,
+    /// Typed plugin faces; built-ins and external plugins resolve the same way.
+    pub faces: Arc<wind_pi_kern::Registry>,
     pub session: Option<SessionManager>,
     pub tools: Arc<ToolRegistry>,
     /// Explicit-load plugin manager; empty until the user runs `/plusin load`.
@@ -120,8 +142,22 @@ pub async fn assemble(
     } else {
         0
     };
-    let store = session_store(config, &sessions_dir)?;
-    let notices: Vec<String> = (legacy_sessions > 0)
+    // A `store=wasm:<path>` plugin backs real sessions: load it once here so
+    // the session manager and the registry share one instance.
+    let preloaded_store = settings
+        .faces
+        .as_ref()
+        .and_then(|faces| faces.get("store"))
+        .and_then(|spec| spec.strip_prefix("wasm:"))
+        .map(|path| {
+            wind_pi_host::wasm::faces::load_store_port(std::path::Path::new(path))
+        })
+        .transpose()?;
+    let store: Arc<dyn SessionStore> = match &preloaded_store {
+        Some(port) => Arc::new(crate::store_bridge::PortSessionStore::new(port.clone())),
+        None => session_store(config, &sessions_dir)?,
+    };
+    let mut notices: Vec<String> = (legacy_sessions > 0)
         .then(|| {
             format!(
                 "{legacy_sessions} JSONL session(s) in {} are not in the database; \
@@ -142,7 +178,7 @@ pub async fn assemble(
         session.set_name(name)?;
     }
 
-    let built = build_tools(config, trusted).await?;
+    let built = build_tools(settings, config, trusted).await?;
     for warning in &built.warnings {
         eprintln!("wind-pi: warning: {warning}");
     }
@@ -155,6 +191,20 @@ pub async fn assemble(
         tools.clone(),
     )?);
     let provider = Arc::new(build_provider(settings, config)?);
+    let built_faces = crate::plugin_assembly::build_registry_with(
+        settings,
+        store.clone(),
+        provider.clone(),
+        settings.to_model(),
+        preloaded_store,
+    );
+    let faces = Arc::new(built_faces.registry);
+    notices.extend(built_faces.warnings);
+    // Install the renderer set before the interface draws anything: a
+    // `faces: {renderer: ...}` entry then outranks the built-ins.
+    if !wind_pi_ui::renderers::install(wind_pi_ui::renderers::with_faces(&faces)) {
+        notices.push("renderer: installed after the first frame; built-ins stay".to_string());
+    }
 
     let mut system_prompt = if let Some(custom) = &config.system_prompt {
         custom.clone()
@@ -183,7 +233,14 @@ pub async fn assemble(
         && let Some(objective) = config.prompt.clone()
     {
         let model = settings.to_model();
-        match planner::generate(provider.as_ref(), &model, &objective).await {
+        let generated = match crate::plugin_assembly::plan_via_face(faces.as_ref(), &objective).await {
+            Some(port_result) => port_result
+                .and_then(|text| planner::parse_plan(&text, &objective).map_err(|e| format!("{e:#}"))),
+            None => planner::generate(provider.as_ref(), &model, &objective)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        };
+        match generated {
             Ok(plan) => {
                 if let Some(session) = &mut session {
                     session.start_plan(&plan)?;
@@ -233,6 +290,7 @@ pub async fn assemble(
 
     Ok(Assembled {
         store,
+        faces,
         session,
         tools,
         plugins,

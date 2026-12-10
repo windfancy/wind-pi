@@ -32,7 +32,6 @@
 | 参数 | 取值 | 说明 | 可持久化 |
 |---|---|---|---|
 | `[prompt]` | 位置参数 | 有提示词则单次问答后退出，无则进 TUI | 否 |
-| `-p, --print` | — | 单次模式打印完整工具结果（配合提示词） | 否 |
 | `--mode` | `text` / `json` / `rpc` | 输出模式 | `mode` |
 | `-h, --help` | — | 帮助 | — |
 | `-V, --version` | — | 版本 | — |
@@ -68,7 +67,6 @@
 | `--prompt-template` | 文件/目录，可重复 | 额外模板 | `prompt-templates` |
 | `--no-skills` | — | 不发现技能 | `no-skills` |
 | `--no-prompt-templates` | — | 不发现模板 | `no-prompt-templates` |
-| `--no-themes` | — | 不加载主题文件 | `no-themes` |
 | `-nc, --no-context-files` | — | 不读 `AGENTS.md` / `CLAUDE.md` | `no-context-files` |
 | `--system-prompt` | 文本 | 覆盖系统提示词 | `system-prompt` |
 | `--append-system-prompt` | 文本，可重复 | 追加到系统提示词 | `append-system-prompt` |
@@ -107,7 +105,6 @@
 |---|---|---|---|
 | `-C, --cwd` | 目录 | 工作目录，优先级最高 | 否（用 `workdir` 键存默认值） |
 | `--verbose` | — | 单次模式打印完整工具结果 | `verbose` |
-| `--no-color` | — | 关闭 ANSI 颜色 | `color`（存 `false`） |
 
 ### 1.7 子命令
 
@@ -128,7 +125,7 @@
 
 ### 1.8 不持久化的参数（有意如此）
 
-`prompt`、`-C/--cwd`、`-c/--continue`、`--resume`、`--session`、`--name`、`--fork`、`-p/--print`、`--no-approve`、`--list-models`、`-h`、`-V`。理由：它们是"这一次运行"的选择，存进文件会让下次启动行为不可预测；工作目录的默认值由 `workdir` 键承担。
+`prompt`、`-C/--cwd`、`-c/--continue`、`--resume`、`--session`、`--name`、`--fork`、`--no-approve`、`--list-models`、`-h`、`-V`。理由：它们是"这一次运行"的选择，存进文件会让下次启动行为不可预测；工作目录的默认值由 `workdir` 键承担。
 
 ---
 
@@ -156,7 +153,7 @@
 | `reserve-tokens` | number | `16384` | 压缩预留窗口 | — |
 | `keep-recent` | number | `20000` | 压缩保留的近期 token | — |
 
-### 2.2 Tools & extensions（16 项）
+### 2.2 Tools & extensions（15 项）
 
 | 键 | 类型 | 默认 | 说明 | 对应参数 |
 |---|---|---|---|---|
@@ -171,7 +168,6 @@
 | `prompt-templates` | list | 空 | 额外模板路径 | `--prompt-template` |
 | `no-skills` | bool | 未设置 = 否 | 不发现技能 | `--no-skills` |
 | `no-prompt-templates` | bool | 未设置 = 否 | 不发现模板 | `--no-prompt-templates` |
-| `no-themes` | bool | 未设置 = 否 | 不加载主题 | `--no-themes` |
 | `system-prompt` | text | 空 | 覆盖系统提示词 | `--system-prompt` |
 | `append-system-prompt` | list | 空 | 追加段 | `--append-system-prompt` |
 | `no-context-files` | bool | 未设置 = 否 | 不读项目指令文件 | `-nc` |
@@ -202,13 +198,12 @@
 | `no-session` | bool | 未设置 = 否 | 不落盘 | `--no-session` |
 | `mode` | enum | 空 = `text` | `text` / `json` / `rpc` | `--mode` |
 
-### 2.5 Interface（4 项）
+### 2.5 Interface（3 项）
 
 | 键 | 类型 | 默认 | 说明 | 对应参数 |
 |---|---|---|---|---|
 | `theme` | text | 空 = `dark` | `dark` / `light` / `none` / 主题名 / JSON 路径 | `--theme` |
 | `font-size` | number | 空 | 传统 Windows 控制台字号（Windows Terminal 无效） | `--font-size` |
-| `color` | bool | 空 = 是 | `false` 等同 `--no-color` | `--no-color` |
 | `verbose` | bool | 未设置 = 否 | 打印完整工具结果 | `--verbose` |
 
 ### 2.6 键名别名（`config set` 也接受）
@@ -245,7 +240,6 @@
 | `WIND_PI_SHELL` | `shell` | |
 | `WIND_PI_COMPONENTS` | `components` | |
 | `WIND_PI_HOME` | 配置目录本身 | 优先级最高，直接决定所有派生路径 |
-| `NO_COLOR` | `color=false` | 跨工具约定，任意值即生效 |
 
 厂商专用 Key 变量（仅向导提示与读取用，不直接写入配置）：`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`、`ZHIPUAI_API_KEY`、`MOONSHOT_API_KEY`、`ARK_API_KEY`、`HUNYUAN_API_KEY`、`QIANFAN_API_KEY`、`SPARK_API_KEY`、`SILICONFLOW_API_KEY`、`MINIMAX_API_KEY`、`STEPFUN_API_KEY`。
 
@@ -279,7 +273,7 @@
 | `--components` | 组件目录（唯一来源） | — |
 | `<cwd>/Component`、`<cwd>/components` | 项目组件，仅信任时 | 项目信任 |
 | `<配置目录>/components` | 全局组件 | `no-components` |
-| `<cwd>/themes/<名>.json` 或 `--theme <path>` | 主题文件 | `no-themes` |
+| `<cwd>/themes/<名>.json` 或 `--theme <path>` | 主题文件 | — |
 | `<配置目录>/mcp.json` | 全局 MCP 服务 | `no-mcp` |
 | `<cwd>/.wind-pi/mcp.json` | 项目 MCP，仅信任时 | 同上 |
 | `<配置目录>/models.json` | 自定义模型与价格 | — |
@@ -298,7 +292,7 @@
 | `<cwd>/reports/<YYYY-MM-DD>/<组件 id>/`（`raw/`、`jobs/`、`audit.jsonl`、`kv/`、`kb.json`） | 组件产物与任务检查点 | 组件跑批时 |
 | `<cwd>/.wind-pi/sessions/` | 会话兜底目录（`<cwd>/sessions` 不可写时） | 见 `writable_sessions_dir` |
 | `/export <路径>` 指定的位置 | 会话导出为 JSONL 或 HTML | 手动执行 `/export` |
-| 标准输出 | 单次模式的回答（`--print` 含完整工具结果） | 每次带提示词的运行 |
+| 标准输出 | 单次模式的回答 | 每次带提示词的运行 |
 | `.write-probe-<pid>` | 可写性探测临时文件，立即删除 | 探测目录时 |
 
 `<cwd 转义>`：去掉开头斜杠后把 `\ / :` 全部换成 `-`，前后各加 `--`，例如 `D:\github\wind-pi` → `--D--github-wind-pi--`。

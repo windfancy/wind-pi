@@ -126,11 +126,11 @@ pub enum SettingKey {
     PromptTemplates,
     NoSkills,
     NoPromptTemplates,
-    NoThemes,
     SystemPrompt,
     AppendSystemPrompt,
     NoContextFiles,
     Shell,
+    Faces,
     // Scope & permission
     AllowHosts,
     AllowPrivate,
@@ -152,15 +152,14 @@ pub enum SettingKey {
     // Interface
     Theme,
     FontSize,
-    Color,
     Verbose,
 }
 
 /// Index just past each group's last key. Must match [`SettingKey::ALL`].
-const GROUP_ENDS: [usize; 5] = [17, 33, 44, 49, 53];
+const GROUP_ENDS: [usize; 5] = [17, 33, 44, 49, 52];
 
 impl SettingKey {
-    pub const ALL: [SettingKey; 53] = [
+    pub const ALL: [SettingKey; 52] = [
         SettingKey::Model,
         SettingKey::ModelProfile,
         SettingKey::Provider,
@@ -189,11 +188,11 @@ impl SettingKey {
         SettingKey::PromptTemplates,
         SettingKey::NoSkills,
         SettingKey::NoPromptTemplates,
-        SettingKey::NoThemes,
         SettingKey::SystemPrompt,
         SettingKey::AppendSystemPrompt,
         SettingKey::NoContextFiles,
         SettingKey::Shell,
+        SettingKey::Faces,
         SettingKey::AllowHosts,
         SettingKey::AllowPrivate,
         SettingKey::AllowAny,
@@ -212,7 +211,6 @@ impl SettingKey {
         SettingKey::Mode,
         SettingKey::Theme,
         SettingKey::FontSize,
-        SettingKey::Color,
         SettingKey::Verbose,
     ];
 
@@ -330,7 +328,7 @@ impl SettingKey {
             SettingKey::Components | SettingKey::ProxyFile | SettingKey::Workdir | SettingKey::SessionDir => {
                 Kind::Path
             }
-            SettingKey::ComponentLimits => Kind::List,
+            SettingKey::ComponentLimits | SettingKey::Faces => Kind::List,
             SettingKey::Tools
             | SettingKey::ExcludeTools
             | SettingKey::Skills
@@ -372,11 +370,11 @@ impl SettingKey {
             SettingKey::PromptTemplates => "Prompt templates",
             SettingKey::NoSkills => "No skills",
             SettingKey::NoPromptTemplates => "No templates",
-            SettingKey::NoThemes => "No themes",
             SettingKey::SystemPrompt => "System prompt",
             SettingKey::AppendSystemPrompt => "Append prompt",
             SettingKey::NoContextFiles => "No context files",
             SettingKey::Shell => "Shell",
+            SettingKey::Faces => "Plugin faces",
             SettingKey::AllowHosts => "Allow hosts",
             SettingKey::AllowPrivate => "Allow private",
             SettingKey::AllowAny => "Allow any",
@@ -397,7 +395,6 @@ impl SettingKey {
             SettingKey::Mode => "Mode",
             SettingKey::Theme => "Theme",
             SettingKey::FontSize => "Font size (px)",
-            SettingKey::Color => "Color",
             SettingKey::Verbose => "Verbose",
         }
     }
@@ -431,7 +428,6 @@ impl SettingKey {
             SettingKey::PromptTemplates => optional_list(&settings.prompt_templates),
             SettingKey::NoSkills => optional_flag(settings.no_skills),
             SettingKey::NoPromptTemplates => optional_flag(settings.no_prompt_templates),
-            SettingKey::NoThemes => optional_flag(settings.no_themes),
             SettingKey::SystemPrompt => settings.system_prompt.clone().unwrap_or_default(),
             SettingKey::AppendSystemPrompt => optional_list(&settings.append_system_prompt),
             SettingKey::NoContextFiles => optional_flag(settings.no_context_files),
@@ -446,6 +442,7 @@ impl SettingKey {
             SettingKey::Proxies => optional_list(&settings.proxies),
             SettingKey::ProxyFile => settings.proxy_file.clone().unwrap_or_default(),
             SettingKey::ComponentLimits => component_limits_text(settings),
+            SettingKey::Faces => faces_text(settings),
             SettingKey::Approve => optional_flag(settings.approve),
             SettingKey::Workdir => settings.workdir.clone().unwrap_or_default(),
             SettingKey::SessionDir => settings.session_dir.clone().unwrap_or_default(),
@@ -456,7 +453,6 @@ impl SettingKey {
             SettingKey::Mode => settings.mode.clone().unwrap_or_default(),
             SettingKey::Theme => settings.theme.clone().unwrap_or_default(),
             SettingKey::FontSize => optional_number(settings.font_size),
-            SettingKey::Color => optional_flag(settings.color),
             SettingKey::Verbose => optional_flag(settings.verbose),
         }
     }
@@ -563,7 +559,6 @@ impl SettingKey {
             }
             SettingKey::NoSkills => flag(&mut settings.no_skills, raw),
             SettingKey::NoPromptTemplates => flag(&mut settings.no_prompt_templates, raw),
-            SettingKey::NoThemes => flag(&mut settings.no_themes, raw),
             SettingKey::SystemPrompt => {
                 optional_text(&mut settings.system_prompt, raw);
                 Ok(())
@@ -604,6 +599,7 @@ impl SettingKey {
                 Ok(())
             }
             SettingKey::ComponentLimits => set_component_limits(settings, raw),
+            SettingKey::Faces => set_faces(settings, raw),
             SettingKey::Approve => flag(&mut settings.approve, raw),
             SettingKey::Workdir => {
                 optional_text(&mut settings.workdir, raw);
@@ -628,7 +624,6 @@ impl SettingKey {
                 settings.font_size = value.filter(|size| *size > 0);
                 Ok(())
             }
-            SettingKey::Color => flag(&mut settings.color, raw),
             SettingKey::Verbose => flag(&mut settings.verbose, raw),
         }
     }
@@ -774,6 +769,43 @@ fn set_component_limits(settings: &mut Settings, raw: &str) -> Result<()> {
     }
     settings.component_limits = Some(limits);
     Ok(())
+}
+
+/// `face=component-id`, comma/semicolon separated. Keys are kernel face names
+/// (`store`, `planner`, ...); values are plugin ids from the manifest.
+fn set_faces(settings: &mut Settings, raw: &str) -> Result<()> {
+    let entries = split_list(raw);
+    if entries.is_empty() {
+        settings.faces = None;
+        return Ok(());
+    }
+    let mut faces = BTreeMap::new();
+    for entry in entries {
+        let Some((face, id)) = entry.split_once('=') else {
+            bail!("face needs `face=component-id`: {entry}");
+        };
+        let (face, id) = (face.trim(), id.trim());
+        if face.is_empty() || id.is_empty() {
+            bail!("face needs a name and a component id: {entry}");
+        }
+        faces.insert(face.to_string(), id.to_string());
+    }
+    settings.faces = Some(faces);
+    Ok(())
+}
+
+fn faces_text(settings: &Settings) -> String {
+    settings
+        .faces
+        .as_ref()
+        .map(|faces| {
+            faces
+                .iter()
+                .map(|(face, id)| format!("{face}={id}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
 }
 
 fn parse_optional_number(part: Option<&str>, label: &str) -> Result<Option<usize>> {

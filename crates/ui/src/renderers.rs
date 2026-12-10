@@ -4,7 +4,7 @@
 //! interface maps the semantic colors to its theme. Replacing the markdown
 //! renderer (with a plugin's, or a newer built-in) does not touch the TUI.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
@@ -59,12 +59,12 @@ impl RendererPort for PlainRenderer {
 
 /// The renderer set: the highest priority match renders one target.
 pub struct Renderers {
-    renderers: Vec<Box<dyn RendererPort>>,
+    renderers: Vec<Arc<dyn RendererPort>>,
 }
 
 impl Renderers {
     /// Keeps the given renderers, highest priority first.
-    pub fn new(renderers: Vec<Box<dyn RendererPort>>) -> Self {
+    pub fn new(renderers: Vec<Arc<dyn RendererPort>>) -> Self {
         let mut renderers = renderers;
         renderers.sort_by_key(|renderer| std::cmp::Reverse(renderer.priority()));
         Self { renderers }
@@ -73,8 +73,8 @@ impl Renderers {
     /// The built-in set: markdown, then the plain fallback.
     pub fn builtin() -> Self {
         Self::new(vec![
-            Box::new(MarkdownRenderer),
-            Box::new(PlainRenderer),
+            Arc::new(MarkdownRenderer),
+            Arc::new(PlainRenderer),
         ])
     }
 
@@ -91,10 +91,41 @@ impl Renderers {
     }
 }
 
-/// The built-in set used by the interface.
+/// The process-wide set; assembly may install one before the first frame.
+static RENDERERS: OnceLock<Renderers> = OnceLock::new();
+
+/// The set the interface draws with: whatever assembly installed, else the
+/// built-ins.
 pub fn default_renderers() -> &'static Renderers {
-    static RENDERERS: OnceLock<Renderers> = OnceLock::new();
     RENDERERS.get_or_init(Renderers::builtin)
+}
+
+/// Replaces the set before the first frame.
+///
+/// Assembly calls this once the registry is built (`faces: {renderer: ...}`
+/// may add a plugin in front of the built-ins). Returns `false` when the set
+/// was already in use, which means something drew before assembly finished —
+/// the built-ins then stay for the process.
+pub fn install(set: Renderers) -> bool {
+    RENDERERS.set(set).is_ok()
+}
+
+/// The built-ins plus the `renderer` face from the registry, highest priority
+/// first. Called by assembly.
+pub fn with_faces(faces: &wind_pi_kern::Registry) -> Renderers {
+    let mut renderers: Vec<Arc<dyn RendererPort>> = vec![
+        Arc::new(MarkdownRenderer),
+        Arc::new(PlainRenderer),
+    ];
+    if let Some(face) = faces.resolve_typed_arc::<dyn RendererPort>("renderer") {
+        renderers.push(face);
+    }
+    Renderers::new(renderers)
+}
+
+/// The built-in set used by the interface.
+pub fn builtin() -> Renderers {
+    Renderers::builtin()
 }
 
 fn span(text: impl Into<String>, color: Option<&str>) -> Span {

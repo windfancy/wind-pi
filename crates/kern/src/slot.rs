@@ -4,7 +4,13 @@
 //! implements [`Extension::invoke`] once. The kernel never sees an encoding:
 //! `(kind, method)` is translated inside the carrier.
 
+use std::any::Any;
 use std::sync::Arc;
+
+/// Wraps a trait object so it can be stored as `Any` and downcast back by its
+/// trait type (not by the concrete implementation). Callers ask for
+/// `dyn BudgetPort`, never for `RuleBudget`.
+struct Typed<T: ?Sized + Send + Sync + 'static>(Arc<T>);
 
 /// The face a registration belongs to (`tool`, `provider`, ...).
 pub type Kind = &'static str;
@@ -39,6 +45,9 @@ pub struct Slot {
     /// The component's own handle for this face; the host only echoes it.
     pub handle: u32,
     owner: Arc<dyn Extension>,
+    /// Optional strongly-typed view of the same carrier, for kernel call sites
+    /// that want `&dyn BudgetPort` instead of a JSON payload.
+    typed: Option<Arc<dyn Any + Send + Sync>>,
     state: SlotState,
 }
 
@@ -56,8 +65,28 @@ impl Slot {
             priority,
             handle,
             owner,
+            typed: None,
             state: SlotState::Ready,
         }
+    }
+
+    /// Attaches a strongly-typed view. `T` is the trait object type shared by
+    /// built-in and external implementations (`dyn StorePort`, ...).
+    pub fn with_typed<T: ?Sized + Send + Sync + 'static>(mut self, port: Arc<T>) -> Self {
+        self.typed = Some(Arc::new(Typed(port)));
+        self
+    }
+
+    /// Borrows the typed view, if this slot carries one.
+    pub fn typed<T: ?Sized + Send + Sync + 'static>(&self) -> Option<&T> {
+        let holder = self.typed.as_ref()?.downcast_ref::<Typed<T>>()?;
+        Some(&holder.0)
+    }
+
+    /// Clones the `Arc` of the typed view, for call sites that spawn tasks.
+    pub fn typed_arc<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let holder = self.typed.as_ref()?.downcast_ref::<Typed<T>>()?;
+        Some(Arc::clone(&holder.0))
     }
 
     pub fn kind(&self) -> &str {
@@ -121,6 +150,22 @@ mod tests {
         let slot = slot(0);
         assert!(slot.is_ready());
         assert_eq!(slot.invoke("summary", "x").unwrap(), "tool/7/summary:x");
+    }
+
+    trait EchoPort: Send + Sync {
+        fn word(&self) -> &'static str;
+    }
+    struct EchoImpl;
+    impl EchoPort for EchoImpl {
+        fn word(&self) -> &'static str { "echo" }
+    }
+
+    #[test]
+    fn a_typed_view_is_borrowed_by_trait_type() {
+        let port: Arc<dyn EchoPort> = Arc::new(EchoImpl);
+        let slot = slot(0).with_typed(port);
+        assert_eq!(slot.typed::<dyn EchoPort>().unwrap().word(), "echo");
+        assert!(slot.typed::<dyn Extension>().is_none());
     }
 
     #[test]

@@ -120,7 +120,38 @@ pub struct Tried {
 }
 
 impl Tried {
-    fn claim(&mut self, adjust: Adjust) -> Reflect {
+    /// The claimed corrections as stable names, for crossing a plugin boundary.
+    pub fn claimed_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (name, adjust) in [
+            ("shorter", Adjust::Shorter),
+            ("continue", Adjust::Continue),
+            ("nudge", Adjust::Nudge),
+        ] {
+            if self.seen[adjust.slot()] {
+                names.push(name.to_string());
+            }
+        }
+        names
+    }
+
+    /// Rebuilds the "already claimed" set from names carried across a plugin
+    /// boundary. Unknown names are ignored so a newer plugin cannot inject a
+    /// correction this host does not know.
+    pub fn with_claimed(names: &[String]) -> Self {
+        let mut tried = Self::default();
+        for name in names {
+            match name.as_str() {
+                "shorter" => tried.claim(Adjust::Shorter),
+                "continue" => tried.claim(Adjust::Continue),
+                "nudge" => tried.claim(Adjust::Nudge),
+                _ => Reflect::Accept,
+            };
+        }
+        tried
+    }
+
+    pub fn claim(&mut self, adjust: Adjust) -> Reflect {
         let slot = &mut self.seen[adjust.slot()];
         if *slot {
             return Reflect::Accept;

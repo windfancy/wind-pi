@@ -39,6 +39,50 @@ pub async fn run_agent_loop<P: Provider>(
     result
 }
 
+/// Asks the reflector face (when present) or the built-in rule policy what to
+/// do after a turn without tool calls. Returns the note to inject on retry.
+fn reflect_note(
+    config: &AgentConfig,
+    message: &wind_pi_base::types::AssistantMessage,
+    tried: &mut Tried,
+) -> Option<String> {
+    if let Some(face) = &config.reflector_face {
+        use wind_pi_kern::ports::reflector::{TurnFacts as PortFacts, Verdict};
+        let claimed = tried.claimed_names();
+        let facts = PortFacts {
+            turn: 0,
+            stop_reason: message.stop_reason.as_str().to_string(),
+            has_content: !message.content.is_empty(),
+            tool_calls: 0,
+            tried: claimed,
+        };
+        return match face.after_turn(&facts) {
+            Verdict::Accept => None,
+            Verdict::Retry(note) => {
+                // Mirror the claim into the run-owned state so the same
+                // correction is not offered twice.
+                for adjust in [crate::reflect::Adjust::Shorter, crate::reflect::Adjust::Continue, crate::reflect::Adjust::Nudge] {
+                    if adjust.note() == note {
+                        tried.claim(adjust);
+                        break;
+                    }
+                }
+                Some(note)
+            }
+            Verdict::Abandon(_) => None,
+        };
+    }
+    let facts = TurnFacts {
+        stop_reason: message.stop_reason,
+        has_content: !message.content.is_empty(),
+        tool_calls: 0,
+    };
+    match config.reflector.after_turn(&facts, tried) {
+        Reflect::Retry(adjust) => Some(adjust.note().to_string()),
+        Reflect::Accept => None,
+    }
+}
+
 async fn run_loop<P: Provider>(
     provider: &P,
     model: &Model,
@@ -56,15 +100,40 @@ async fn run_loop<P: Provider>(
 
     let mut turn = 0usize;
     let mut budget = Budget::new(config.max_turns);
+    // Port state: the plugin is a pure policy, so this run owns the state.
+    let mut wound_down = false;
     // One correction of each kind per run: a repeated correction that already
     // failed only spends tokens.
     let mut reflections = Tried::default();
     // `name|arguments` to how often this run has made that exact call.
     let mut repeated: HashMap<String, usize> = HashMap::new();
     loop {
-        match budget.check(turn) {
+        let budget_state = wind_pi_kern::ports::budget::BudgetState {
+            turns: turn as u64,
+            max_turns: config.max_turns as u64,
+            used_tokens: 0,
+            budget_tokens: config.context_tokens as u64,
+            wound_down,
+        };
+        let decision = match &config.budget_face {
+            Some(face) => match face.check(&budget_state) {
+                wind_pi_kern::ports::budget::BudgetAction::Continue => Action::Continue,
+                wind_pi_kern::ports::budget::BudgetAction::WindDown(note) => {
+                    if note == WIND_DOWN_NOTE { Action::WindDown } else {
+                        push_note(&note, context, listener);
+                        Action::WindDown
+                    }
+                }
+                wind_pi_kern::ports::budget::BudgetAction::Stop(_) => Action::Stop,
+            },
+            None => budget.check(turn),
+        };
+        match decision {
             Action::Continue => {}
-            Action::WindDown => push_note(WIND_DOWN_NOTE, context, listener),
+            Action::WindDown => {
+                wound_down = true;
+                push_note(WIND_DOWN_NOTE, context, listener)
+            }
             Action::Stop => break Ok(()),
         }
         if config.cancel.is_cancelled() {
@@ -76,11 +145,26 @@ async fn run_loop<P: Provider>(
         // The final turn has no tools: the model has to answer, not start new
         // work. The request borrows the transcript only while the provider
         // builds its wire body; the returned stream owns its data.
-        let available_tools: &[wind_pi_base::types::ToolSpec] = if budget.tools_allowed() {
+        let tools_allowed = if config.budget_face.is_some() {
+            !wound_down
+        } else {
+            budget.tools_allowed()
+        };
+        let available_tools: &[wind_pi_base::types::ToolSpec] = if tools_allowed {
             &tool_specs
         } else {
             &[]
         };
+        if let Some(hooks) = &config.hook_registry
+            && let Some(hook) = hooks
+                .resolve_typed_arc::<dyn wind_pi_kern::ports::hook::HookPort>("hook")
+        {
+            use wind_pi_kern::ports::hook::{HookEvent, HookVerdict};
+            let payload = serde_json::json!({ "turn": turn, "messages": context.messages.len() }).to_string();
+            if let HookVerdict::Deny(reason) = hook.on_event(&HookEvent::BeforeRequest(payload)).await {
+                bail!("hook denied request: {reason}");
+            }
+        }
         let mut events =
             stream_with_retry(provider, model, config, context, available_tools).await?;
 
@@ -137,13 +221,8 @@ async fn run_loop<P: Provider>(
             });
             // A stream that broke after some text arrived can be continued
             // instead of losing that text and the turn with it.
-            let facts = TurnFacts {
-                stop_reason: message.stop_reason,
-                has_content: !message.content.is_empty(),
-                tool_calls: 0,
-            };
-            if let Reflect::Retry(adjust) = config.reflector.after_turn(&facts, &mut reflections) {
-                push_note(adjust.note(), context, listener);
+            if let Some(note) = reflect_note(config, &message, &mut reflections) {
+                push_note(&note, context, listener);
                 turn += 1;
                 continue;
             }
@@ -154,15 +233,23 @@ async fn run_loop<P: Provider>(
                 message: &message,
                 tool_results: &[],
             });
+            if let Some(hooks) = &config.hook_registry
+                && let Some(hook) = hooks
+                    .resolve_typed_arc::<dyn wind_pi_kern::ports::hook::HookPort>("hook")
+            {
+                use wind_pi_kern::ports::hook::{HookEvent, HookVerdict};
+                let payload = serde_json::json!({
+                    "turn": turn,
+                    "stop_reason": message.stop_reason.as_str(),
+                }).to_string();
+                if let HookVerdict::Deny(reason) = hook.on_event(&HookEvent::AfterTurn(payload)).await {
+                    bail!("hook ended the turn: {reason}");
+                }
+            }
             // An output limit that cut a reply made no tool call, so nothing is
             // fed back: the model has to be asked to try again shorter.
-            let facts = TurnFacts {
-                stop_reason: message.stop_reason,
-                has_content: !message.content.is_empty(),
-                tool_calls: 0,
-            };
-            if let Reflect::Retry(adjust) = config.reflector.after_turn(&facts, &mut reflections) {
-                push_note(adjust.note(), context, listener);
+            if let Some(note) = reflect_note(config, &message, &mut reflections) {
+                push_note(&note, context, listener);
                 turn += 1;
                 continue;
             }
@@ -747,6 +834,9 @@ mod tests {
             queue: crate::agent::MessageQueue::new(),
             compaction: wind_pi_base::compaction::CompactionSettings::default(),
             reflector: crate::agent::reflect::Reflector::None,
+            budget_face: None,
+            reflector_face: None,
+            hook_registry: None,
         }
     }
 

@@ -8,7 +8,6 @@ wind-pi [options] [prompt]
 
 - 有 `prompt`：一次性回答，答案写 stdout，工具进度写 stderr，然后退出。
 - 无 `prompt`：启动 TUI（需要交互式终端；非 TTY 会报错）。
-- `-p/--print` 保留为兼容别名；当前提供 prompt 即进入一次性模式。
 
 下面列出的每个行为参数都可以先存进 `config.json`（`wind-pi config set <参数名> <值>`），
 之后不带该参数启动也生效。命令行仍然最优先，所以临时改一项加个 flag 即可。
@@ -61,7 +60,6 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `--session-dir <dir>` | 会话目录（默认 `<cwd>/sessions`） |
 | `--store <backend>` | 会话后端：`sqlite`（默认，`<session_dir>/sessions.db`，WAL，多实例可同时写）或 `jsonl` |
 | `--reflector <mode>` | 一轮失败或提前结束后的重试策略：`rule`（默认）或 `none` |
-| `--watch-components` | 组件目录变动时热重载（仅 TUI，默认关闭） |
 | `--planner <mode>` | 先规划再执行：`static`（默认）或 `recursive`（一次请求生成计划并注入） |
 | `--fork <id\|path>` | 从已有会话复制出新会话 |
 | `--name <name>` | 设置会话名 |
@@ -94,7 +92,6 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `--prompt-template <path>` | 额外加载模板文件或目录 |
 | `--no-skills` | 不扫描 skills |
 | `--no-prompt-templates` | 不扫描 prompt templates |
-| `--no-themes` | 不加载主题文件 |
 | `--theme <name|path>` | 主题名或 JSON 路径 |
 | `--approve` | 信任当前项目并保存决定 |
 | `--no-approve` | 本次不信任当前项目 |
@@ -107,7 +104,6 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | --- | --- |
 | `-C, --cwd <dir>` | 工作目录（必须存在）；不给时用配置里的 `workdir`，再退到启动目录 |
 | `--verbose` | 一次性模式打印完整工具输出 |
-| `--no-color` | 禁用 ANSI 颜色（也受 `NO_COLOR` 影响） |
 | `-h, --help` | 帮助 |
 | `-V, --version` | 版本 |
 
@@ -204,7 +200,6 @@ wind-pi config setup
 | `WIND_PI_MODE` | 输出模式（`text`/`json`/`rpc`） |
 | `WIND_PI_SHELL` | bash 工具使用的 shell |
 | `WIND_PI_COMPONENTS` | wasm 组件目录 |
-| `NO_COLOR` | 禁用颜色 |
 | `GITHUB_TOKEN` / `GH_TOKEN` | `/share` 的 GitHub token |
 | `GITHUB_API_URL` | `/share` 的 API 地址覆盖 |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` | Bedrock |

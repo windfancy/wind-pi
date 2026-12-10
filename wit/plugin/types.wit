@@ -63,13 +63,16 @@ interface types {
   }
 
   record session-header {
+    kind: string,
+    version: u32,
     id: string,
+    timestamp: string,
     cwd: string,
-    title: string,
+    parent-session: option<string>,
   }
 
   record session-data {
-    id: string,
+    header: session-header,
     entries: list<string>,
     leaf: option<string>,
     version: u64,
@@ -78,6 +81,8 @@ interface types {
   record session-summary {
     id: string,
     label: string,
+    name: option<string>,
+    messages: u64,
     updated-at: u64,
   }
 
@@ -117,6 +122,9 @@ interface types {
   record turn-facts {
     turn: u64,
     stop-reason: string,
+    has-content: bool,
+    tool-calls: u64,
+    tried: list<string>,
   }
 
   variant verdict {
@@ -130,6 +138,7 @@ interface types {
     max-turns: u64,
     used-tokens: u64,
     budget-tokens: u64,
+    wound-down: bool,
   }
 
   variant budget-action {

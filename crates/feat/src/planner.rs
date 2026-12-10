@@ -66,7 +66,7 @@ pub async fn generate<P: Provider>(provider: &P, model: &Model, objective: &str)
     parse_plan(&text, objective)
 }
 
-const SYSTEM_PROMPT: &str = "\
+pub const SYSTEM_PROMPT: &str = "\
 You plan work for a coding agent. Reply with one JSON object and nothing else:
 
 {\"nodes\": [{\"id\": \"kebab-case\", \"title\": \"one line\", \"kind\": \"step\", \

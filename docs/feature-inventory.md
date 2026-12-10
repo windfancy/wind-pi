@@ -40,12 +40,12 @@
 | `0b52cce` | 组件编译缓存 | WASM-05 |
 | `b68f947` → `418ad62` | 装载期能力校验（已回退） | WASM-07 |
 | `112a675` | `/instances` + events + owner_token | MP-03/04 |
-| `eb3bd4b` | `--watch-components` | WASM-06、CFG-06 |
+| `eb3bd4b` | `--watch-components`（2026-12-10 已删除） | WASM-06、CFG-06 |
 | `2111b4f` / `4acb770` | 重构记录文档 | ENG-07 |
 | `77942bd` | `recursive-planner` | KERN-10 |
 | `64134ac` | 会话选择器可读标签 | SES-10 |
 | `08207b5` / `c46d877` | 0.2.0 发布 + README | ENG-09 |
-| 待提交 | 逐项销号：工具端口、渲染器面、契约快照、预算软着陆、基准、文件租约、接管、段落预算、技能召回、命令绑定、门禁策略、store 端口、context 面、装配集中、kern 骨架与 Gate/Assembly、TUI 切换登记；SES-12/13、WASM-08、WASM-10 不做 | ENG-11/12/13/14、KERN-11、TOOL-12/13、MP-06/07、CTX-06/07/08、UI-07、GATE-08、SES-14/15、CFG-09 |
+| 待提交 | 逐项销号：工具端口、渲染器面、契约快照、预算软着陆、基准、文件租约、接管、段落预算、技能召回、命令绑定、门禁策略、store 端口、context 面、装配集中、kern 骨架与 Gate/Assembly、TUI 切换登记；SES-12/13、WASM-08、WASM-10 不做 | ENG-11/12/13/14、KERN-11、TOOL-12/13、MP-06/07、CTX-06/07/08、UI-07、GATE-08、SES-14/15、CFG-09；删除 4 个无效开关（`--print`、`--watch-components`、`--no-themes`、`--no-color`） |
 
 ---
 
@@ -161,8 +161,8 @@
 | WASM-03 | job 调度器（批处理、checkpoint、runner、停止） | 现有 | 完成 | `wasm/jobs.rs` |
 | WASM-04 | MCP stdio 客户端（工具注册、reload、失败降级） | 现有 | 完成 | `mcp.rs` |
 | WASM-05 | 组件编译缓存（`<sha256>.cwasm`，3.0s → 0.24s） | 新增 | 完成 | `wasm/runtime.rs::compile_component` |
-| WASM-06 | `--watch-components` 热重载（TUI，默认关） | 新增 | 完成 | `wasm/watch.rs`、`tui/mod.rs` |
-| WASM-07 | 12 面插件机制（`wit/plugin/` + 端口 + 宿主） | 新增 | 完成 | S0 契约、S1 机制、S2 内置实现、装载器（ENG-27）、12 面绑定与适配器、示例组件与端到端测试均已落地；热替换与装载失败回落有真实组件测试。provider 的 `provider-start` resource 流不在宿主拉取，批量场景走 `provider-respond`（已实现并有测试） |
+| WASM-06 | `--watch-components` 热重载（TUI，默认关） | 去掉 | 完成 | 2026-12-10 删除开关、监听与重扫实现；插件变化由 `/plusin load\|unload` 显式触发 |
+| WASM-07 | 12 面插件机制（`wit/plugin/` + 端口 + 宿主） | 改动 | 完成 | 2026-12-10：7 个零实现面接入 typed Registry——`src/plugin_assembly.rs` 提供 Store/Budget/Reflector/Compactor/Planner/Hook/Command 的 builtin 适配器；`Slot::typed_arc` + `Registry::resolve_typed(_arc)` 支持按 trait 类型取回；`settings.faces` 配置面→插件 id；外挂替换与失败回退有测试。Compactor/Planner/Hook/Command 用 boxed future（WIT 保持同步）。**跨 wasm 面已打通 10/12**：`samples/{budget,reflector,context,command,hook,compactor,planner,store,renderer,tool}-plugin/` 用 wit-bindgen 生成各自 world，`crates/host/src/wasm/faces.rs` 多模块实例化并适配为对应 typed port；`faces: {<face>: "wasm:<path>"}` 可真实替换且失败回退，host 层 11 个测试 + 装配层 4 个测试覆盖。**tool 面已接生产**：组件工具经 `port::PortTool` 进入 `ToolRegistry`，风险档位由组件声明、门禁仍在内核。契约同时修正：`tool-risk`/`tool-summary`/`tool-concurrency-safe`/`tool-prompt-section` 补 `tool` 参数（一个组件可提供多个工具，原来无法区分）。Command 的 TUI 分发、Hook 的 ToolCall/ToolResult/BeforeCompact 三点、Compactor 的结构化 entry 写入仍走宿主原路径；provider/channel 两面的 wasm 适配未写（`channel.wit` 明确限定 builtin/proc 载体）。**store 与 renderer 已接生产路径**：`faces: {store: "wasm:<path>"}` 会经 `src/store_bridge.rs::PortSessionStore` 成为真实会话后端（单实例与 registry 共享）；`faces: {renderer: "wasm:<path>"}` 经 `renderers::install` 在首帧前注入，按 priority 排在 markdown 之前 |
 | WASM-08 | 组件依赖图与反依赖卸载 | 新增 | 不做 | `redesign.md` 已定不做：无消费者；现有 wt 契约无 `depends_on`，加字段会破坏已编译组件 |
 | WASM-09 | 组件签名验证 | 新增 | 不做 | 无信任锚；校验和只防撕裂 |
 | WASM-10 | 通用进程插件宿主（非 MCP） | 新增 | 不做 | MCP stdio 已承担进程插件角色；再建一套 JSON-RPC 宿主是重复能力，收益不足 |
@@ -206,7 +206,7 @@
 | CFG-03 | `--store` / `store` | 新增 | 完成 | 53 个键之一 |
 | CFG-04 | `--reflector` / `reflector` | 新增 | 完成 | `rule`（默认）/ `none` |
 | CFG-05 | `--planner` / `planner` | 新增 | 完成 | `static`（默认）/ `recursive` |
-| CFG-06 | `--watch-components` | 新增 | 完成 | 仅 CLI，不进 settings（按次开关） |
+| CFG-06 | `--watch-components` | 去掉 | 完成 | 2026-12-10 删除；不再接受该参数 |
 | CFG-07 | `components.toml` 装配层 | 新增 | 不做 | 已有 settings + CLI 两套入口 |
 | CFG-08 | `auth` 子命令、密钥掩码、`api_key_command` | 现有 | 完成 | `auth.rs`、`credentials.rs` |
 | CFG-09 | 插件清单与装配（`components.toml` 的替代：`Assembly`） | 新增 | 完成 | `assembly.rs::Assembled`/`assemble`：store/session/tools/provider/resources/memory/prompt 唯一构造点 |
@@ -242,7 +242,7 @@
 | WASM-13 | 插件仓库同步与全量重建（windtoolkit-wit） | 新增 | 完成 | 同步 `wit/wt` 命名；15 个插件按当前契约重建到 `dist/components`；wind-pi `testdata` 更新 7 个组件并通过 wasm 冒烟；描述与 risk 字段对齐（cve/banner/outdated/robots/headers/tmpl.kb），风险门测试改用 medium 工具 |
 | ENG-16 | provider 拉取式适配器（async 推送 → 同步批量拉取） | 新增 | 完成 | `ai/pull.rs`：异步借用式适配器，事件保真（工具调用增量、stop/usage），环已接线（AIP-12） |
 | UI-11 | CLI 三通道走 `ChannelPort`（text/json/rpc） | 新增 | 完成 | `channel.rs::LineChannel`：text 的 delta 不换行、json/rpc 逐行；输出与原来逐字节一致 |
-| UI-12 | TUI 通道的事件编解码（`RenderEvent` + `TuiChannel`） | 新增 | 完成 | `tui/channel.rs`：12 类渲染事件 JSON 往返，审批/提问按 Gate 通道直连；待接入 ChannelListener（UI-09） |
+| UI-12 | TUI 通道的事件编解码（`RenderEvent` + `TuiChannel`） | 新增 | 完成 | `tui/channel.rs`：渲染事件 JSON 往返，审批/提问按 Gate 通道直连；`ChannelListener` 已在 `tui/mod.rs` 接入（UI-09） |
 
 ---
 
@@ -251,9 +251,9 @@
 | 状态 | 数量 |
 | --- | --- |
 | 现有（行为未变） | 56 |
-| 新增 | 79 |
-| 改动 | 4 |
-| 去掉 | 1 |
+| 新增 | 76 |
+| 改动 | 5 |
+| 去掉 | 3 |
 
 | 进度 | 数量 |
 | --- | --- |

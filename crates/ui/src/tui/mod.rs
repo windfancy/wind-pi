@@ -55,6 +55,8 @@ pub struct TuiSession {
     pub plugins: Arc<wind_pi_host::wasm::PluginManager>,
     pub provider: Arc<AnyProvider>,
     pub store: Arc<dyn wind_pi_base::session::SessionStore>,
+    /// Typed plugin faces resolved once at assembly time.
+    pub faces: Arc<wind_pi_kern::Registry>,
     /// Warnings produced before the interface starts, shown as notices.
     pub notices: Vec<String>,
     pub session: Option<SessionManager>,
@@ -76,6 +78,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         plugins,
         provider,
         store,
+        faces,
         notices,
         session,
         system_prompt,
@@ -107,6 +110,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         context: Arc::new(Mutex::new(AgentContext { messages })),
         session: session.clone(),
         store: store.clone(),
+        faces: faces.clone(),
         reflector: config.reflector,
         planner: config.planner,
         ui_tx,
@@ -1027,12 +1031,8 @@ pub async fn run(input: TuiSession) -> Result<()> {
                 }
             }
             ui_event = ui_rx.recv() => {
-                match ui_event {
-                    Some(UiEvent::ComponentsChanged) => {
-                        reload_components(&mut app, &session_state, &config, trusted);
-                    }
-                    Some(ui_event) => app.handle_ui_event(ui_event),
-                    None => {}
+                if let Some(ui_event) = ui_event {
+                    app.handle_ui_event(ui_event);
                 }
             }
             // The elapsed-time readout is the only thing that changes without
@@ -1648,45 +1648,6 @@ fn spawn_memory_extraction(
     });
 }
 
-/// Everything an agent task needs; the transcript is shared across runs.
-/// Reloads the component tools after a watched directory changed.
-///
-/// Only the component tools are replaced: the built-ins and MCP servers are
-/// untouched, and a call already running keeps its `Arc`, so nothing is torn
-/// down mid-call.
-fn reload_components(
-    app: &mut App,
-    session_state: &Session,
-    config: &wind_pi_base::config::Config,
-    trusted: bool,
-) {
-    let previous: Vec<String> = app
-        .components
-        .iter()
-        .flat_map(|component| component.tools.iter().map(|tool| tool.name.clone()))
-        .collect();
-    let (next_tools, reports) = wind_pi_host::assembly::load_components(config, trusted);
-    let next: Vec<String> = next_tools
-        .iter()
-        .map(|tool| tool.name().to_string())
-        .collect();
-    let plan = wind_pi_host::wasm::watch::plan_reload(&previous, &next);
-    let Some(summary) = plan.summary() else {
-        debug_assert!(previous.is_empty() && next.is_empty());
-        return;
-    };
-    for name in &plan.removed {
-        session_state.tools.remove(name);
-    }
-    for tool in next_tools {
-        let name = tool.name().to_string();
-        session_state.tools.remove(&name);
-        session_state.tools.push(tool);
-    }
-    app.components = reports;
-    app.push_notice(format!("components changed: {summary}"));
-}
-
 /// One line per process that recently wrote through this store.
 fn render_instances(rows: &[wind_pi_base::session::store::InstanceRow]) -> String {
     let now = std::time::SystemTime::now()
@@ -1781,6 +1742,7 @@ struct Session {
     context: Arc<Mutex<AgentContext>>,
     session: Option<Arc<StdMutex<SessionManager>>>,
     store: Arc<dyn wind_pi_base::session::SessionStore>,
+    faces: Arc<wind_pi_kern::Registry>,
     reflector: wind_pi_feat::agent::reflect::Reflector,
     planner: wind_pi_feat::agent::planner::Planner,
     ui_tx: UnboundedSender<UiEvent>,
@@ -1821,6 +1783,13 @@ impl Session {
             queue: app.queue.clone(),
             compaction: app.settings.compaction.clone(),
             reflector: self.reflector,
+            budget_face: self
+                .faces
+                .resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
+            reflector_face: self
+                .faces
+                .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
+            hook_registry: Some(self.faces.clone()),
         };
         app.cancel = Some(agent_config.cancel.clone());
         let model = app.settings.to_model();
