@@ -2,7 +2,7 @@
 
 用 Rust 写的极简编码智能体。在终端里对话，模型自己读文件、改代码、跑命令；会话可恢复、可分叉、可导出。
 
-**0.2.0** · MIT · Rust 1.92+ · Windows / Linux / macOS
+**0.3.0** · MIT · Rust 1.92+ · Windows / Linux / macOS
 
 - **一个循环**：流式输出 + 工具调用，助手消息里的 tool call 与 tool result 严格一一对应。
 - **八个内置工具**（Windows 上另有 `powershell`）：`read` `write` `edit` `grep` `find` `ls` `bash` `ask_question`，同批调用并发执行；同一文件的写入先过进程内锁，再过跨进程文件租约（`.<name>.wind-pi.lock`），两个实例也不会交错读改写。
