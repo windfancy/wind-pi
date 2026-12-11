@@ -61,6 +61,9 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `--store <backend>` | 会话后端：`sqlite`（默认，`<session_dir>/sessions.db`，WAL，多实例可同时写）或 `jsonl` |
 | `--reflector <mode>` | 一轮失败或提前结束后的重试策略：`rule`（默认）或 `none` |
 | `--planner <mode>` | 先规划再执行：`static`（默认）或 `recursive`（一次请求生成计划并注入） |
+| `--planner-analyze` | 规划前先做一次目标分析，产出「完成定义」；`--goal` 会自动开启 |
+| `--goal` | goal 模式：以完成定义为准，未达成则带反馈重规划（自动要求 `recursive` + 分析） |
+| `--max-revisions <n>` | goal 模式的重规划轮数上限（默认 2） |
 | `--fork <id\|path>` | 从已有会话复制出新会话 |
 | `--name <name>` | 设置会话名 |
 

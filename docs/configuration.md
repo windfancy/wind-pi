@@ -182,6 +182,9 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 | `store` | `jsonl`/`sqlite` | `sqlite` | `--store` |
 | `reflector` | `rule`/`none` | `rule` | `--reflector` |
 | `planner` | `static`/`recursive` | `static` | `--planner` |
+| `planner_analyze` | bool | false | `--planner-analyze`；`goal_enabled` 时自动为 true |
+| `goal_enabled` | bool | false | `--goal`（需 `planner=recursive`，否则自动关闭） |
+| `max_revisions` | int | 2 | `--max-revisions` |
 | `no_session` | bool | false | `--no-session` |
 | `mode` | `text`/`json`/`rpc` | `text` | `--mode` |
 

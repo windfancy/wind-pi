@@ -6,7 +6,24 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
 ### Added
+
+- Goal mode (`/goal`, `--goal`): the agent runs until the objective is met
+  rather than until the plan runs out. A structured analysis produces the
+  definition of done as criteria, each bound to an objective acceptance
+  (a command's exit code or an artifact); a `PlanDriver` advances plan nodes
+  at turn boundaries, `GoalLoop` runs those checks and writes the evidence
+  onto each criterion, and an unmet objective triggers a replan with feedback
+  (bounded by `max_revisions`). Judgement uses only objective evidence, so a
+  model's claim of completion never counts; prose-only criteria fail honestly
+  as unreachable instead of looping. Report-only criteria (Deferred/Manual)
+  are never self-certified. The `/goal` command toggles the mode and turns on
+  the recursive planner and the analysis pass it depends on.
+
+- `--planner-analyze`: an analysis pass before decomposition that states the
+  objective, constraints, risks and the definition of done.
 
 - Cross-process file leases for `edit` and `write`: a lock file next to the
   target (`.<name>.wind-pi.lock`) names its owner, a dead pid is taken over

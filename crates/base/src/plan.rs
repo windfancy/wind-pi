@@ -97,6 +97,17 @@ pub struct VerifyEvidence {
     pub elapsed_ms: u64,
 }
 
+/// One done-condition the analyzer proposed, with the objective check that
+/// proves it. `acceptance` is optional in the reply: a condition the model can
+/// only state in prose falls back to `Deferred` and cannot self-certify.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CriterionSpec {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<Acceptance>,
+}
+
 /// Structured goal analysis produced before decomposition, so that "what
 /// counts as done" exists before any step is planned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -106,9 +117,14 @@ pub struct ObjectiveAnalysis {
     #[serde(default)]
     pub constraints: Vec<String>,
     #[serde(default)]
+    #[serde(alias = "criteria_prose")]
     pub definition_of_done: Vec<String>,
     #[serde(default)]
     pub risks: Vec<String>,
+    /// Done-conditions bound to an objective check. When non-empty these drive
+    /// goal judgement; `definition_of_done` stays as human-readable prose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<CriterionSpec>,
 }
 
 /// One criterion derived from `definition_of_done` and bound to evidence.

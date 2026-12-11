@@ -146,10 +146,14 @@ wind-pi --session <id>  # 指定会话
 | 会话 | `/new` `/clone` `/resume` `/session` `/name [name]` `/fork [id]` `/tree` `/tree-summary <id>` `/compact` `/export [path]` `/import <path>` `/share` |
 | 模型与界面 | `/model [id]` `/models [text]` `/thinking [level]` `/theme [name]` `/scoped-models [patterns]` `/config`（`/settings`） `/hotkeys` `/copy` `/clear` |
 | 工具与扩展 | `/tools [on|off|names]` `/components` `/mcp` `/mcp reload` `/skills` `/trust [on|off]` `/reload` |
-| 计划与实例 | `/plan` `/instances` |
+| 计划与实例 | `/plan` `/goal [on\|off\|status]` `/instances` |
 | 其他 | `/help` `/cd <dir>` `/exit`（`/quit`） |
 
 `/export <path.html>` 导出带样式的 HTML，`.jsonl` 导出原始会话；`/share` 把当前会话传成私有 GitHub gist（需要 `GITHUB_TOKEN` 或 `GH_TOKEN` 带 gist 权限）。
+
+### goal 模式
+
+`/goal on`（或启动时加 `--goal`）让智能体以目标为终点、而不是以计划跑完为终点：先分析目标得出「完成定义」，再拆成步骤；每个步骤按依赖推进，检查点用可执行的验收命令或产物核验；全部跑完后逐条核对完成定义，未达成则带着反馈重新规划，最多 `max_revisions` 轮。判定只认客观证据（命令退出码、产物存在），模型自称完成不算数；判据若只有文字、无法客观验收，会直接报告「不可达」而不是空转。`/goal status` 查看当前状态，`/goal off` 退回普通模式。
 
 ### 输入语法
 
@@ -196,7 +200,7 @@ wind-pi --session <id>  # 指定会话
 | 工具 | `tools` `exclude_tools` `no_tools` `no_builtin_tools` `components` `no_components` `no_mcp` `skills` `prompt_templates` `no_skills` `no_prompt_templates` `system_prompt` `append_system_prompt` `no_context_files` `shell` `faces` | `tools`/`exclude_tools` 被 `-t`/`-xt` 替换，其余列表追加；`faces` 形如 `store=builtin.sqlite,budget=builtin.budget` |
 | 权限 | `allow_hosts` `allow_private` `allow_any` `allow_risk` `allow_dirs` `listen_any` `net_probe` `proxies` `proxy_file` `component_limits` `approve` | `--allow-host` / `--allow-dir` / `--proxy` 追加到配置列表 |
 | 会话 | `workdir` `session_dir` `store` `no_session` `mode` | `workdir` 是 `-C/--cwd` 的默认值；`store` 选 `sqlite`（默认）或 `jsonl` |
-| 策略 | `reflector` `planner` | 轮末反思（`rule`/`none`）与规划（`static`/`recursive`） |
+| 策略 | `reflector` `planner` `planner_analyze` `goal_enabled` `max_revisions` | 轮末反思（`rule`/`none`）、规划（`static`/`recursive`）；`goal_enabled` 开启 goal 模式（自动要求 `recursive` 与 `planner_analyze`），`max_revisions` 限制重规划轮数（默认 2） |
 | 界面 | `theme` `font_size` `verbose` | 颜色由主题决定（`theme: none` 关闭） |
 
 完整字段、类型与默认值见 [docs/configuration.md](docs/configuration.md#settingsjson)，或运行 `wind-pi config keys`。

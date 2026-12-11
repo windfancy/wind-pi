@@ -29,7 +29,8 @@ const COMMANDS: &[&str] = &[
     "/hotkeys", "/copy", "/resume", "/reload", "/fork", "/scoped-models",
     "/compact", "/session", "/name", "/new", "/clone", "/export", "/import",
     "/tree", "/tree-summary", "/share", "/clear", "/quit", "/exit", "/skills", "/mcp",
-    "/tools", "/components", "/plusin", "/plan", "/instances", "/cd", "/trust", "/remember", "/memory",
+    "/tools", "/components", "/plusin", "/plan", "/goal", "/instances", "/cd", "/trust",
+    "/remember", "/memory",
 ];
 
 const THINKING_LEVELS: [&str; 7] = [
@@ -69,6 +70,7 @@ Commands:
   /plusin load <dir>  load a plugin subdirectory
   /plusin unload <id> unload a loaded plugin
   /plan    show the plan this session is following, if any
+  /goal [on|off|status]  run until the objective is met, re-planning on failure
   /instances  other wind-pi processes writing to this database
   /mcp reload  reconnect MCP servers
   /trust [on|off]  show, grant, or revoke project trust
@@ -985,6 +987,11 @@ impl App {
             }
             "/tools" => return Action::ListTools,
             "/plan" => return Action::ShowPlan,
+            "/goal" => {
+                let next = !self.settings.goal_enabled.unwrap_or(false);
+                self.set_goal_mode(next);
+                return Action::None;
+            }
             "/instances" => return Action::ListInstances,
             "/memory" => {
                 let mut lines = vec!["Memory:".to_string()];
@@ -1098,6 +1105,26 @@ impl App {
                 return Action::None;
             }
             return Action::Plugin(arg.to_string());
+        }
+        if let Some(rest) = text.strip_prefix("/goal ") {
+            return match rest.trim() {
+                "on" => {
+                    self.set_goal_mode(true);
+                    Action::None
+                }
+                "off" => {
+                    self.set_goal_mode(false);
+                    Action::None
+                }
+                "status" | "" => {
+                    self.push_notice(self.goal_status_line());
+                    Action::None
+                }
+                _ => {
+                    self.push_notice("usage: /goal [on|off|status]".to_string());
+                    Action::None
+                }
+            };
         }
         if let Some(rest) = text.strip_prefix("/session ") {
             return match rest.trim() {
@@ -1938,6 +1965,7 @@ impl App {
         match command {
             "/thinking" => THINKING_LEVELS.iter().map(|level| level.to_string()).collect(),
             "/session" => vec!["list".to_string(), "continue".to_string()],
+            "/goal" => vec!["on".to_string(), "off".to_string(), "status".to_string()],
             "/theme" => Theme::names().iter().map(|name| name.to_string()).collect(),
             "/model" => {
                 // 已配置模型优先：`/model <name>` 才是日常要打的那个。
@@ -2110,6 +2138,46 @@ impl App {
             self.settings_open = true;
             self.settings_field = 7;
         }
+    }
+
+    /// One line describing the current goal-mode state, for `/goal status`.
+    fn goal_status_line(&self) -> String {
+        let on = self.settings.goal_enabled.unwrap_or(false);
+        let planner = self.settings.planner.as_deref().unwrap_or("static");
+        let analyze = self.settings.planner_analyze.unwrap_or(false);
+        if on {
+            format!("goal mode: on (planner: {planner}, analysis: {analyze})")
+        } else {
+            format!("goal mode: off (use /goal on to enable; planner: {planner})")
+        }
+    }
+
+    /// Turns goal mode on or off and reports the resulting state.
+    ///
+    /// Goal mode needs a recursive planner and an analysis pass (the analysis
+    /// is what produces the definition of done). Enabling it turns both on, so
+    /// `/goal` alone is enough; turning it off leaves the other two as they are.
+    fn set_goal_mode(&mut self, enabled: bool) {
+        if enabled {
+            if self.settings.planner.as_deref() != Some("recursive") {
+                self.settings.planner = Some("recursive".to_string());
+            }
+            self.settings.planner_analyze = Some(true);
+        }
+        self.settings.goal_enabled = Some(enabled);
+        let saved = self
+            .settings
+            .save_to(&self.settings_path)
+            .map(|()| format!("saved to {}", self.settings_path.display()))
+            .unwrap_or_else(|error| format!("not saved: {error:#}"));
+        let state = if enabled {
+            "on (recursive planner + analysis)"
+        } else {
+            "off"
+        };
+        self.items
+            .push(Item::Notice(format!("goal mode {state}; {saved}")));
+        self.mark_dirty();
     }
 
     /// Validates the draft, writes the config file, and applies it to new runs.
@@ -2928,6 +2996,30 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn goal_command_toggles_and_implies_planner_settings() {
+        let mut app = new_app();
+        assert_eq!(app.settings.goal_enabled, None);
+        app.submit("/goal on".to_string());
+        assert_eq!(app.settings.goal_enabled, Some(true));
+        // Enabling goal must also enable what it depends on.
+        assert_eq!(app.settings.planner.as_deref(), Some("recursive"));
+        assert_eq!(app.settings.planner_analyze, Some(true));
+        app.submit("/goal off".to_string());
+        assert_eq!(app.settings.goal_enabled, Some(false));
+        // Turning goal off leaves the planner settings alone.
+        assert_eq!(app.settings.planner.as_deref(), Some("recursive"));
+    }
+
+    #[test]
+    fn bare_goal_command_toggles() {
+        let mut app = new_app();
+        app.submit("/goal".to_string());
+        assert_eq!(app.settings.goal_enabled, Some(true));
+        app.submit("/goal".to_string());
+        assert_eq!(app.settings.goal_enabled, Some(false));
     }
 
     #[test]

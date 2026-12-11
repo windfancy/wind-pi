@@ -121,7 +121,7 @@
 | SES-09 | 导入导出（JSONL/HTML/Markdown）、`/share` gist | 现有 | 完成 | `session/mod.rs`、`share.rs` |
 | SES-10 | 会话选择器显示可读标签（非 UUID） | 新增 | 完成 | `SessionSummary.label`、`tui/ui.rs` |
 | SES-11 | 计划 entry（`plan_created`/`plan_node_changed`/`plan_replaced`） | 新增 | 完成 | `SESSION_VERSION` 4 |
-| SES-12 | 计划节点自动推进 | 新增 | 不做 | 计划是「可审阅的指引」，不驱动环；按轮自动勾选会与模型实际进度错位，推进应由 planner/replan 显式表达 |
+| SES-12 | 计划节点自动推进 | 新增 | 完成 | 2026-12-11 撤销「不做」：goal 模式下由 `PlanDriver` 在 turn 边界依据客观验收证据推进（非盲勾）；配套 `plan_verdict`/`plan_goal_outcome` entry。原「不做」理由是「按轮盲勾会与实际进度错位」——现改为按检查点证据推进，理由不再成立 |
 | SES-13 | 计划表 SQLite 投影（`plans`/`plan_nodes`） | 新增 | 不做 | entry 即权威，无按节点查询需求；投影是第二份状态 |
 | SES-14 | store 改为 `store` 插件面 | 新增 | 完成 | `session/store.rs` 端口 + SQLite/JSONL 两实现 + `wit/plugin/store.wit`；WASM 载体见 WASM-07 |
 | SES-15 | TUI 切换会话时释放旧登记并登记新会话 | 新增 | 完成 | `tui/mod.rs::replace_session`：`/new`、`/resume`、`/import`、`/clone`、`/fork` 全覆盖 |
@@ -288,5 +288,5 @@
 | CFG-07 | 不做 | 2026-12-07 | 已有 settings + CLI，装配点唯一即可 |
 | WASM-10 | 不做 | 2026-12-07 | MCP stdio 已承担进程插件角色，另建进程宿主是重复能力 |
 | WASM-08 | 不做 | 2026-12-07 | 无消费者；现有 wt 契约无 depends_on，加字段会破坏已编译组件 |
-| SES-12 | 不做 | 2026-12-07 | 计划是审阅用指引；按轮自动勾选会与模型实际进度错位，推进应由 planner/replan 显式表达 |
+| SES-12 | 撤销不做 | 2026-12-11 | goal 模式需要按证据推进节点；见 §4 SES-12 与 `docs/plan-execution-implementation.md` |
 | SES-13 | 不做 | 2026-12-07 | entry 即权威；`plans` 投影是第二份会漂移的状态 |

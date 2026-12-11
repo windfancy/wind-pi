@@ -1,6 +1,8 @@
 # 计划驱动执行、量化验收与 goal 模式闭环 —— 实施方案
 
-> 状态：**P0–P5 已实施并通过验证**（2026-12-11）。`cargo check/test --workspace --all-targets`、`cargo clippy --all-targets -- -D warnings`、`cargo build --release` 全绿。本文描述设计，实际改动见 git diff。
+> 状态：**P0–P5 已实施、修复断链并通过端到端验证**（2026-12-11）。
+> 关键修复：目标判据 `goal_criteria[].verdict` 现由 `GoalLoop::verify_criteria` 在判定前统一跑验收写入（此前恒为 None，goal 永远到不了 Achieved）；`analyze` 改为产出结构化 `criteria`（各带可执行 acceptance）；`parse_plan` 不携带 analysis，故 `GoalLoop` 保存 analysis 供 replan 重建判据；prose-only 判据快速报 Unreachable 而非空转。
+> 验证：`cargo check/test --workspace --all-targets`、`cargo clippy --all-targets -- -D warnings`、`cargo build --release` 全绿；e2e 测试 `a_goal_run_reaches_achieved_end_to_end` 与 `verify_criteria_fills_objective_evidence_then_achieves` 证明 goal 真正走到 `Achieved`。
 > 依据：对 `crates/base/src/plan.rs`、`crates/feat/src/planner.rs`、`crates/feat/src/agent/run.rs`、
 > `crates/feat/src/{budget,reflect}.rs`、`crates/kern/src/ports/*`、`crates/base/src/session/*`、
 > `src/assembly.rs`、`src/cli.rs`、`crates/ui/src/tui/mod.rs` 的代码审查。

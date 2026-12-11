@@ -119,8 +119,9 @@ pub fn assemble(
 
     let verifier: Arc<dyn VerifierPort> = Arc::new(ToolVerifier::new(tools, tool_context));
 
-    let driver = PlanDriver::new(driver_port.clone(), verifier);
-    let mut goal_loop = GoalLoop::new(planner, driver_port, max_revisions, goal_enabled);
+    let driver = PlanDriver::new(driver_port.clone(), verifier.clone());
+    let mut goal_loop =
+        GoalLoop::new(planner, driver_port, verifier, max_revisions, goal_enabled);
     if let Some(plan) = driver.plan().cloned() {
         goal_loop.seed(&plan);
     }

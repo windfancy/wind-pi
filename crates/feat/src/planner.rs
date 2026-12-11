@@ -83,10 +83,17 @@ pub async fn generate<P: Provider>(provider: &P, model: &Model, objective: &str)
 
 const ANALYSIS_PROMPT: &str = "\
 You analyze objectives before a coding agent starts work. Reply with one JSON object and nothing else:
-{\"restated\":\"...\",\"constraints\":[\"...\"],\"definition_of_done\":[\"...\"],\"risks\":[\"...\"]}
+{\"restated\":\"...\",\"constraints\":[\"...\"],\"definition_of_done\":[\"...\"],\"risks\":[\"...\"],\
+\"criteria\":[{\"text\":\"...\",\"acceptance\":{\"kind\":\"command\",\"command\":\"cargo test\",\"expect_exit\":0}}]}
 Rules:
 - `restated` is one sentence stating the goal.
-- `definition_of_done` lists observable, testable conditions — each must be verifiable objectively.
+- `definition_of_done` lists observable, testable conditions in prose.
+- `criteria` mirrors those conditions but binds each to an OBJECTIVE check that a \
+coding agent can run to prove it: an `acceptance` of \
+{\"kind\":\"command\",\"command\":\"<shell>\"} (add `expect_exit`, \
+`stdout_contains`), or {\"kind\":\"artifact\",\"path\":\"<file>\"} (add `min_bytes`). \
+Prefer a real command over prose; if a condition cannot be checked by a command or \
+artifact, omit that criterion.
 - `constraints` and `risks` are short lists; use empty arrays when none apply.
 - No prose, no markdown.";
 
@@ -119,6 +126,9 @@ Rules:
 - `id` is unique, kebab-case, and mentions what the step does.
 - `depends_on` lists ids of earlier steps; omit it when the order is enough.
 - `kind` is `step`, `approval` (only for an irreversible action a human must allow) or `check`.
+- A `check` node MUST carry `acceptance`, an object that proves it: \
+{\"kind\":\"command\",\"command\":\"cargo test\",\"expect_exit\":0} or \
+{\"kind\":\"artifact\",\"path\":\"dist/app\"}. Without it the plan is rejected.
 - `tool_hint` is a tool name when the step clearly needs one; omit it otherwise.
 - No prose, no markdown.";
 

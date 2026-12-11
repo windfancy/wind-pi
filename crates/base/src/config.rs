@@ -609,6 +609,17 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         tool_entries.push(format!("-{name}"));
     }
 
+    // Goal mode without a definition of done can never be achieved: the
+    // analysis is what produces the criteria. Make the dependency explicit
+    // instead of letting a `--goal` run silently fail as unreachable.
+    if goal_enabled {
+        if planner != crate::modes::Planner::Recursive {
+            goal_enabled = false;
+        } else {
+            planner_analyze = true;
+        }
+    }
+
     Ok(Invocation::Run(Box::new(Config {
         overrides,
         cwd,

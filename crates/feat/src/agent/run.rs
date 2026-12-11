@@ -410,7 +410,12 @@ async fn run_loop<P: Provider>(
                         let mut goal = goal.lock().await;
                         if goal.enabled() {
                             let plan = driver.lock().await.plan().cloned();
-                            if let Some(plan) = plan {
+                            if let Some(mut plan) = plan {
+                                // The missing link: run the objective checks
+                                // for each criterion and write evidence onto
+                                // `goal_criteria[].verdict`, which is exactly
+                                // what goal judgement reads.
+                                goal.verify_criteria(&mut plan).await;
                                 let spent = !budget.tools_allowed();
                                 match goal.evaluate(&plan, spent) {
                                     crate::goal_loop::GoalDecision::Finish { outcome } => {
@@ -421,15 +426,7 @@ async fn run_loop<P: Provider>(
                                     }
                                     crate::goal_loop::GoalDecision::Replan { feedback } => {
                                         let reason = feedback.unmet.join(", ");
-                                        let replanned = goal
-                                            .replan(&feedback, |mut plan| {
-                                                if let Some(analysis) = &plan.analysis {
-                                                    plan.goal_criteria =
-                                                        crate::goal_loop::criteria_from(analysis);
-                                                }
-                                                plan
-                                            })
-                                            .await;
+                                        let replanned = goal.replan(&feedback).await;
                                         match replanned {
                                             Ok(new_plan) => {
                                                 listener.on_event(AgentEvent::PlanReplanned {
@@ -1639,6 +1636,17 @@ mod tests {
     struct PlanPort {
         plan: Mutex<Option<wind_pi_base::plan::Plan>>,
         records: Mutex<Vec<String>>,
+        outcome: Mutex<Option<wind_pi_base::plan::GoalOutcome>>,
+    }
+
+    impl PlanPort {
+        fn new(plan: wind_pi_base::plan::Plan) -> Self {
+            Self {
+                plan: Mutex::new(Some(plan)),
+                records: Mutex::new(Vec::new()),
+                outcome: Mutex::new(None),
+            }
+        }
     }
 
     impl crate::plan_driver::PlanDriverPort for PlanPort {
@@ -1651,7 +1659,10 @@ mod tests {
             Ok(())
         }
         fn record_verdict(&self, _v: &wind_pi_base::plan::PlanVerdict) -> Result<(), String> { Ok(()) }
-        fn record_goal_outcome(&self, _o: &wind_pi_base::plan::GoalOutcome) -> Result<(), String> { Ok(()) }
+        fn record_goal_outcome(&self, outcome: &wind_pi_base::plan::GoalOutcome) -> Result<(), String> {
+            *self.outcome.lock().unwrap() = Some(outcome.clone());
+            Ok(())
+        }
     }
 
     struct NoVerify;
@@ -1674,10 +1685,7 @@ mod tests {
             tool_hint: None, blocked: None, result: None, acceptance: None, verdict: None,
             started_at_ms: None, finished_at_ms: None,
         };
-        let port = Arc::new(PlanPort {
-            plan: Mutex::new(Some(Plan::new("o", vec![node]))),
-            records: Mutex::new(Vec::new()),
-        });
+        let port = Arc::new(PlanPort::new(Plan::new("o", vec![node])));
         let driver = crate::plan_driver::PlanDriver::new(port.clone(), Arc::new(NoVerify));
         let dir = unique_dir("plan-loop");
         std::fs::write(dir.join("note.txt"), "file contents").unwrap();
@@ -1696,6 +1704,56 @@ mod tests {
         assert_eq!(
             port.plan.lock().unwrap().as_ref().unwrap().node("a").unwrap().status,
             NodeStatus::Done
+        );
+    }
+
+    #[tokio::test]
+    async fn a_goal_run_reaches_achieved_end_to_end() {
+        use wind_pi_base::plan::{
+            Acceptance, GoalCriterion, NodeKind, NodeStatus, Plan, PlanNode,
+        };
+        // One step plus one objective criterion whose acceptance the (always
+        // passing) verifier can prove. Before the fix, goal_criteria[].verdict
+        // was never written, so this could only end at Unreachable.
+        let node = PlanNode {
+            id: "a".into(), title: "Do a".into(), kind: NodeKind::Step,
+            status: NodeStatus::Pending, attempt: 0, max_attempts: 2, depends_on: Vec::new(),
+            tool_hint: None, blocked: None, result: None, acceptance: None, verdict: None,
+            started_at_ms: None, finished_at_ms: None,
+        };
+        let plan = Plan::new("o", vec![node]).with_criterion(GoalCriterion {
+            id: "done-1".into(),
+            text: "artifact exists".into(),
+            acceptance: Acceptance::Artifact { path: "out".into(), min_bytes: None },
+            is_required: true,
+            verdict: None,
+        });
+        let port = Arc::new(PlanPort::new(plan));
+        let driver = crate::plan_driver::PlanDriver::new(port.clone(), Arc::new(NoVerify));
+        let goal = crate::goal_loop::GoalLoop::new(
+            Arc::new(crate::planning::NoPlanner),
+            port.clone(),
+            Arc::new(NoVerify),
+            2,
+            true,
+        );
+        let dir = unique_dir("goal-achieved");
+        std::fs::write(dir.join("note.txt"), "file contents").unwrap();
+        let mut config = config(&dir, 10);
+        config.plan_driver = Some(Arc::new(tokio::sync::Mutex::new(driver)));
+        config.goal_loop = Some(Arc::new(tokio::sync::Mutex::new(goal)));
+        let provider = ScriptedProvider::new(vec![read_call("note.txt")]);
+        let tools = ToolRegistry::new(vec![Box::new(ReadTool)]);
+        let mut context = AgentContext::new();
+        let mut listener = Recorder::default();
+        run_agent_loop(&provider, &test_model(), &tools, &config, &mut context, &mut listener)
+            .await
+            .expect("goal run completes");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            *port.outcome.lock().unwrap(),
+            Some(wind_pi_base::plan::GoalOutcome::Achieved),
+            "the goal must actually be reached"
         );
     }
 

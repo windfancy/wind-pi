@@ -1,34 +1,33 @@
-# wind-pi 0.2.0
+# wind-pi 0.3.0
 
-首个打 tag 的版本（0.1.0 只作为开发期版本号存在过）。用 Rust 写的极简编码智能体：
-单二进制、无运行时依赖、启动不联网。
+计划不再只是「可审阅的指引」——这一版把它接成了一个闭环：**以目标为终点，而不是以计划跑完为终点**。
 
 ## 这一版的重点
 
-- **会话存储可插**：`SessionStore` 端口，默认 SQLite（`<session_dir>/sessions.db`），
-  `--store jsonl` 保留一文件一会话。多实例靠版本号 CAS 而不是文件锁：撞版本时
-  自动分叉到对方叶并提示，不会阻塞、不会覆盖别人的分支。`/instances` 列出最近
-  5 分钟内写过库的进程。旧 JSONL 目录用 `wind-pi sessions import` 迁移（幂等）。
-- **风险门一致**：此前只有 WASM 组件看 `--allow-risk`，`bash`/`write`/`edit` 与
-  MCP 工具完全绕过。现在内置、组件、MCP 三类工具在同一个 `Gate` 判定。
-  默认 `--allow-risk medium` 下行为不变；`--allow-risk low` 才拦写操作与命令执行。
-- **环有反思**：流中断但有内容时续写，输出被截断且无工具调用时请求更短的答案，
-  同一工具调用重复两次时提示「没有进展」。每种纠正每轮最多一次，`--reflector none`
-  恢复旧行为。
-- **计划可持久化**：`plan_created` / `plan_node_changed` / `plan_replaced` 三种
-  session entry，重放即重建，`--resume` 能恢复「第 3 步在等审批」。`--planner
-  recursive` 用一次请求生成计划并注入；`/plan` 展示。
-- **组件更快更能改**：编译产物按内容 SHA-256 缓存，7 个组件从 3.0 秒降到 0.24 秒；
-  `--watch-components` 在 TUI 里热重载组件（默认关闭）。
-- **装配集中**：工具/组件/MCP/provider 的构建只在 `src/assembly.rs`，
-  注册表按名字索引并对声明做缓存，分层由 `tests/architecture.rs` 守着。
+- **goal 模式**：`/goal`（或启动时 `--goal`）。先用一次分析把目标变成「完成定义」，
+  再拆成带依赖的步骤；执行时由 `PlanDriver` 在 turn 边界推进节点，检查点用**可执行的
+  验收**（命令退出码、产物存在）核验；全部跑完后 `GoalLoop` 逐条核对完成定义，
+  未达成则带着「哪些判据没过、试过什么」重新规划，最多 `max_revisions` 轮。
+  - **只认客观证据**：模型声称完成不算数，判据必须是命令或产物；只有文字、无法验收
+    的判据会直接报「不可达」，不空转。
+  - **`/goal` 一步到位**：开启时自动设为 `recursive` 规划并打开分析；
+    `/goal status` 看状态，`/goal off` 退回普通模式。
+  - 一次性模式（无审批通道）不启用 goal，避免「需要人工裁决却无人裁决」时挂起。
+
+- **`--planner-analyze`**：分解之前先分析目标，产出目标、约束、风险与完成定义。
+
+- **计划驱动的持久化**：新增 `plan_analysis` / `plan_verdict` / `plan_goal_outcome`
+  三类 session entry 与节点 verdict 增量，重放即重建；`/plan` 展示量化结论
+  （完成率、检查通过率）。
+
+- **显性化的配置**：`goal_enabled` / `planner_analyze` / `max_revisions` 进 settings，
+  与 `--goal` / `--planner-analyze` / `--max-revisions` 同名同义。
 
 ## 兼容性
 
-- 会话格式升到 v4（新增计划条目）。旧会话可以直接打开：没有计划条目就是「没有计划」。
-- 默认会话后端从 JSONL 改为 SQLite。首次在仍有 JSONL 的目录启动会提示迁移。
-- `--allow-risk low` 的语义变了：现在真的会拦住 `bash` / `write` / `edit`。
-- 新增 `--store`、`--reflector`、`--planner`、`--watch-components` 与对应 settings 键。
+- 会话格式向后兼容：新 entry 带 `serde(default)`，旧会话可直接打开重放。
+- 未开启 goal 时行为与 0.2.0 一致；`--planner recursive` 仍可用。
+- `--mode json` / `--mode rpc` 的行格式与退出码不变。
 
 ## 安装
 
@@ -38,7 +37,13 @@
 
 ```text
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --workspace --all-targets
+cargo build --release
 ```
 
-`--mode json` 与 `--mode rpc` 的行为、退出码、JSON 行格式没有变化。
+端到端测试 `a_goal_run_reaches_achieved_end_to_end` 断言 goal 真正走到 `Achieved`
+（而非仅编译通过）；`goal_contract.rs` 守着分析与判据的 JSON 契约。
+
+---
+
+上一版（0.2.0）的重点见 [CHANGELOG.md](CHANGELOG.md)。

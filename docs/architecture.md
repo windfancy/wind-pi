@@ -39,7 +39,7 @@
 | `src/config.rs` | CLI 解析、参数覆盖 | `Config`、`Overrides`、`Mode`、`SessionChoice` |
 | `crates/kern/src/` | 内核层：12 面端口 trait（根包 re-export）、`Slot`/`Registry`/`Bus`；不含 IO 与业务类型 | `ports`、`Slot`、`Registry`、`Bus` |
 | `crates/base/src/` | 基础层：消息/事件/风险/计划/provider trait/压缩/会话域与后端/工具/输入/文件租约 | `types`、`event`、`risk`、`plan`、`provider`、`compaction`、`session`、`tools`、`input`、`lock` |
-| `crates/feat/src/` | 功能层：预算、轮末反思、计划器、提示词段落仲裁 | `budget`、`reflect`、`planner`、`prompt` |
+| `crates/feat/src/` | 功能层：预算、轮末反思、计划器、计划驱动执行、验收、goal 闭环、提示词段落仲裁 | `budget`、`reflect`、`planner`、`plan_driver`、`verifier`、`goal_loop`、`planning`、`prompt` |
 | `crates/ui/src/` | UI 层：内置通道（text/json/rpc）、渲染器注册表、TUI、键位 | `channel`、`renderers`、`tui`、`keybindings` |
 | `crates/host/src/` | 宿主层：WASM 组件宿主（含 WIT 契约）、MCP stdio、组件装载 | `wasm`、`mcp`、`assembly` |
 | `src/settings.rs` | 全局/项目配置、环境变量、设置草稿 | `Settings`、`SettingsDraft`、`CompactionSettings` |
@@ -71,6 +71,10 @@
 | `src/agent/budget.rs` | 轮预算：到上限后收尾一轮（无工具），然后结束 | `Budget`、`Action` |
 | `src/ports/*.rs` | 12 个插件面的端口 trait 与自有 record；与 `wit/plugin/` 由契约快照测试对齐 | `ToolPort`、`ProviderPort`、`StorePort` 等 |
 | `src/agent/plan.rs` | 计划节点与七态，纯领域（持久化在 session entry） | `Plan`、`PlanNode`、`NodeStatus` |
+| `crates/feat/src/plan_driver.rs` | 计划推进：turn 边界推进节点，经注入端口持久化 | `PlanDriver`、`PlanDriverPort`、`DelegatePlanDriver` |
+| `crates/feat/src/verifier.rs` | 客观验收：按判据跑命令/查产物，走工具风险门 | `VerifierPort`、`ToolVerifier` |
+| `crates/feat/src/goal_loop.rs` | goal 闭环：跑判据、写证据、未达成带反馈重规划 | `GoalLoop`、`GoalDecision`、`criteria_from` |
+| `crates/feat/src/planning.rs` | 一次性装配 driver/verifier/goal 栈 | `assemble`、`PlanningStack`、`NoPlanner` |
 | `src/agent/summary.rs` | 工具调用一行摘要 | `summarize_call` |
 | `src/tools/mod.rs` | Tool trait、注册表（名字索引 + 声明缓存）、文件锁、原子写 | `Tool`、`ToolRegistry`、`ToolOutput` |
 | `src/tools/gate.rs` | 风险门：内置/WASM/MCP 工具的唯一判定点；策略可换 | `Gate`、`Admission`、`RiskPolicy` |

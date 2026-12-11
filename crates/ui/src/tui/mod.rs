@@ -112,7 +112,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         store: store.clone(),
         faces: faces.clone(),
         reflector: config.reflector,
-        planner: config.planner,
+        startup_planner: config.planner,
         ui_tx,
     };
     let initial_font = settings.font_size;
@@ -1744,7 +1744,10 @@ struct Session {
     store: Arc<dyn wind_pi_base::session::SessionStore>,
     faces: Arc<wind_pi_kern::Registry>,
     reflector: wind_pi_feat::agent::reflect::Reflector,
-    planner: wind_pi_feat::agent::planner::Planner,
+    /// The planner resolved at startup (from config, including `--planner`).
+    /// Settings set mid-run (via `/goal`) take precedence; this is the fallback
+    /// when the config file leaves `planner` unset.
+    startup_planner: wind_pi_feat::agent::planner::Planner,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
@@ -1776,21 +1779,29 @@ impl Session {
         let planner_face = self
             .faces
             .resolve_typed_arc::<dyn wind_pi_kern::ports::planner::PlannerPort>("planner");
+        // Goal mode needs the analysis to produce criteria; force it on so a
+        // `--goal` run cannot silently fail as unreachable. Computed before the
+        // stack is assembled so both the assembly and the planning pass agree.
+        // Settings set mid-run (`/goal on` -> planner=recursive) take
+        // precedence; when the config file leaves `planner` unset, fall back to
+        // the value resolved at startup (which honours `--planner`).
+        let planning_on = match app.settings.planner.as_deref() {
+            Some("recursive") => true,
+            Some(_) => false,
+            None => self.startup_planner == wind_pi_feat::agent::planner::Planner::Recursive,
+        };
+        let goal_enabled = planning_on && app.settings.goal_enabled.unwrap_or(false);
+        let planner_analyze = app.settings.planner_analyze.unwrap_or(false) || goal_enabled;
         let planning = wind_pi_feat::planning::assemble(
             self.session.clone(),
             self.tools.clone(),
             wind_pi_base::tools::ToolContext::new(self.cwd.clone()),
             planner_face.unwrap_or_else(|| Arc::new(wind_pi_feat::planning::NoPlanner) as Arc<dyn wind_pi_kern::ports::planner::PlannerPort>),
             app.settings.max_revisions.unwrap_or(2),
-            self.planner == wind_pi_feat::agent::planner::Planner::Recursive && app.settings.goal_enabled.unwrap_or(false),
+            goal_enabled,
         );
-        let planning_on = self.planner == wind_pi_feat::agent::planner::Planner::Recursive;
         let plan_driver = if planning_on { Some(planning.driver) } else { None };
-        let goal_loop = if planning_on && app.settings.goal_enabled.unwrap_or(false) {
-            Some(planning.goal_loop)
-        } else {
-            None
-        };
+        let goal_loop = if goal_enabled { Some(planning.goal_loop) } else { None };
         let mut agent_config = AgentConfig {
             system_prompt: self.system_prompt.clone(),
             max_turns: app.settings.max_turns,
@@ -1817,10 +1828,14 @@ impl Session {
         let model = app.settings.to_model();
         let compaction = app.settings.compaction.clone();
         let context_window = app.settings.context_budget();
-        let goal_enabled = app.settings.goal_enabled.unwrap_or(false);
-        let planner_analyze = app.settings.planner_analyze.unwrap_or(false);
+        // `goal_enabled` and `planner_analyze` were normalised before the
+        // planning stack was assembled.
 
-        let planner = self.planner;
+        let planner = if planning_on {
+            wind_pi_feat::agent::planner::Planner::Recursive
+        } else {
+            wind_pi_feat::agent::planner::Planner::Static
+        };
         let provider = self.provider.clone();
         let tools = self.tools.clone();
         let context = self.context.clone();
