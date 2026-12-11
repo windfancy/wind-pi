@@ -22,7 +22,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{BlockedPayload, NodeStatus, Plan};
+use crate::plan::{
+    BlockedPayload, GoalOutcome, NodeStatus, ObjectiveAnalysis, Plan, PlanVerdict,
+};
 use crate::types::Message;
 
 /// First line of a session file; metadata only, not part of the entry tree.
@@ -99,11 +101,25 @@ pub enum EntryData {
         blocked: Option<BlockedPayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict: Option<crate::plan::VerifyEvidence>,
     },
     /// A replanned snapshot, replacing everything before it.
     PlanReplaced {
         plan: Plan,
         reason: String,
+    },
+    /// Structured goal analysis produced before decomposition.
+    PlanAnalysis {
+        analysis: ObjectiveAnalysis,
+    },
+    /// Quantified summary of a finished plan run.
+    PlanVerdict {
+        verdict: PlanVerdict,
+    },
+    /// Why the goal run stopped; `Achieved` means every required criterion passed.
+    PlanGoalOutcome {
+        outcome: GoalOutcome,
     },
 }
 

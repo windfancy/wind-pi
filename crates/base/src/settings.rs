@@ -160,6 +160,14 @@ pub struct Settings {
     pub reflector: Option<String>,
     /// Planning pass before the loop (`--planner`): `static` or `recursive`.
     pub planner: Option<String>,
+    /// Run a structured analysis pass before decomposition (`--planner-analyze`).
+    pub planner_analyze: Option<bool>,
+    /// Execute objective acceptance checks (`--plan-verify`).
+    pub plan_verify: Option<bool>,
+    /// Enable the goal loop: re-plan when the objective is not met (`--goal`).
+    pub goal_enabled: Option<bool>,
+    /// Maximum plan revisions before the goal run stops (`--max-revisions`).
+    pub max_revisions: Option<u32>,
     pub no_session: Option<bool>,
     /// `text` / `json` / `rpc` (`--mode`).
     pub mode: Option<String>,
@@ -231,6 +239,10 @@ impl Default for Settings {
             store: None,
             reflector: None,
             planner: None,
+            planner_analyze: None,
+            plan_verify: None,
+            goal_enabled: None,
+            max_revisions: None,
             no_session: None,
             mode: None,
             verbose: None,

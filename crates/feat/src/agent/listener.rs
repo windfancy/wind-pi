@@ -19,6 +19,12 @@ pub trait AgentListener: Send {
             AgentEvent::ToolExecutionStart { call } => self.on_tool_start(call),
             AgentEvent::ToolExecutionEnd { call, output } => self.on_tool_end(call, output),
             AgentEvent::TurnEnd { message, .. } => self.on_assistant_message(message),
+            AgentEvent::PlanStep { id, title, done } => self.on_plan_step(id, title, done),
+            AgentEvent::PlanVerdict { verdict } => self.on_plan_verdict(verdict),
+            AgentEvent::PlanReplanned { revision, reason } => {
+                self.on_plan_replanned(revision, reason)
+            }
+            AgentEvent::GoalOutcome { outcome } => self.on_goal_outcome(outcome),
             AgentEvent::AgentStart
             | AgentEvent::MessageStart { .. }
             | AgentEvent::AgentEnd => {}
@@ -40,4 +46,16 @@ pub trait AgentListener: Send {
     fn on_tool_start(&mut self, _call: &ToolCall) {}
 
     fn on_tool_end(&mut self, _call: &ToolCall, _output: &ToolOutput) {}
+
+    /// A plan step changed state.
+    fn on_plan_step(&mut self, _id: &str, _title: &str, _done: bool) {}
+
+    /// A quantified verdict for the run is available.
+    fn on_plan_verdict(&mut self, _verdict: &wind_pi_base::plan::PlanVerdict) {}
+
+    /// The plan was replaced after a replan.
+    fn on_plan_replanned(&mut self, _revision: u32, _reason: &str) {}
+
+    /// The goal run reached a terminal outcome.
+    fn on_goal_outcome(&mut self, _outcome: &wind_pi_base::plan::GoalOutcome) {}
 }

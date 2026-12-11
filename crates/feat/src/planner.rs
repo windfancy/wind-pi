@@ -29,6 +29,8 @@ struct PlannedNode {
     tool_hint: Option<String>,
     #[serde(default)]
     depends_on: Vec<String>,
+    #[serde(default)]
+    acceptance: Option<wind_pi_base::plan::Acceptance>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,19 +39,17 @@ struct PlannedPlan {
     nodes: Vec<PlannedNode>,
 }
 
-/// Asks the model for a plan and validates it.
-pub async fn generate<P: Provider>(provider: &P, model: &Model, objective: &str) -> Result<Plan> {
+/// One planning request: send a single user message with no tools and collect
+/// the assistant text. Shared by plan generation and goal analysis.
+async fn ask<P: Provider>(provider: &P, model: &Model, system: &str, user: String) -> Result<String> {
     let request_messages = vec![Message::User {
-        content: format!(
-            "Objective:\n{objective}\n\nBreak it into the ordered steps one coding agent will \
-             take. Reply with JSON only, no prose and no code fences."
-        ),
+        content: user,
         images: Vec::new(),
         timestamp: now_millis(),
     }];
     let tools = Vec::new();
     let request = ChatRequest {
-        system_prompt: SYSTEM_PROMPT,
+        system_prompt: system,
         messages: &request_messages,
         tools: &tools,
     };
@@ -63,7 +63,49 @@ pub async fn generate<P: Provider>(provider: &P, model: &Model, objective: &str)
             _ => {}
         }
     }
+    Ok(text)
+}
+
+/// Asks the model for a plan and validates it.
+pub async fn generate<P: Provider>(provider: &P, model: &Model, objective: &str) -> Result<Plan> {
+    let text = ask(
+        provider,
+        model,
+        SYSTEM_PROMPT,
+        format!(
+            "Objective:\n{objective}\n\nBreak it into the ordered steps one coding agent will \
+             take. Reply with JSON only, no prose and no code fences."
+        ),
+    )
+    .await?;
     parse_plan(&text, objective)
+}
+
+const ANALYSIS_PROMPT: &str = "\
+You analyze objectives before a coding agent starts work. Reply with one JSON object and nothing else:
+{\"restated\":\"...\",\"constraints\":[\"...\"],\"definition_of_done\":[\"...\"],\"risks\":[\"...\"]}
+Rules:
+- `restated` is one sentence stating the goal.
+- `definition_of_done` lists observable, testable conditions — each must be verifiable objectively.
+- `constraints` and `risks` are short lists; use empty arrays when none apply.
+- No prose, no markdown.";
+
+/// Stage 1 of goal mode: turn the objective into a structured analysis whose
+/// `definition_of_done` becomes the plan's verification criteria.
+pub async fn analyze<P: Provider>(
+    provider: &P,
+    model: &Model,
+    objective: &str,
+) -> Result<wind_pi_base::plan::ObjectiveAnalysis> {
+    let text = ask(
+        provider,
+        model,
+        ANALYSIS_PROMPT,
+        format!("Objective:\n{objective}\n\nAnalyze it. Reply with JSON only."),
+    )
+    .await?;
+    let json = extract_json(&text).context("the analyzer did not return a JSON object")?;
+    serde_json::from_str(json).context("the analyzer returned malformed JSON")
 }
 
 pub const SYSTEM_PROMPT: &str = "\
@@ -116,6 +158,11 @@ fn validate(planned: PlannedPlan, objective: &str) -> Result<Plan> {
         if !ids.insert(node.id.as_str()) {
             bail!("duplicate step id: {}", node.id);
         }
+        // A check node with no way to verify it is only a label. Reject it
+        // rather than letting the run report success on an unproven step.
+        if node.kind.as_deref() == Some("check") && node.acceptance.is_none() {
+            bail!("check step {} has no acceptance", node.id);
+        }
     }
     for node in &planned.nodes {
         for dependency in &node.depends_on {
@@ -146,6 +193,10 @@ fn validate(planned: PlannedPlan, objective: &str) -> Result<Plan> {
             tool_hint: node.tool_hint,
             blocked: None,
             result: None,
+            acceptance: node.acceptance,
+            verdict: None,
+            started_at_ms: None,
+            finished_at_ms: None,
         })
         .collect();
     Ok(Plan::new(objective, nodes))

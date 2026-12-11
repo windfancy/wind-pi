@@ -34,6 +34,9 @@ Sessions:
       --store <backend>       Session store: sqlite (default) or jsonl
       --reflector <mode>      Retry after a broken turn: rule (default) or none
   --planner <mode>        Plan the objective first: static (default) or recursive
+  --planner-analyze       Analyze the objective (definition of done) before planning
+  --goal                  Re-plan until the objective is met (needs recursive + analyze)
+  --max-revisions <n>     Maximum re-plan rounds before stopping (default 2)
   --fork <id|path>        Copy a session into a new one
   --name <name>           Name the session
 
@@ -221,6 +224,12 @@ pub struct Config {
     pub reflector: crate::modes::Reflector,
     /// Whether a planning request runs before the loop (`--planner`).
     pub planner: crate::modes::Planner,
+    /// Run a structured analysis pass before decomposition (`--planner-analyze`).
+    pub planner_analyze: bool,
+    /// Enable the goal loop (`--goal`).
+    pub goal_enabled: bool,
+    /// Maximum plan revisions (`--max-revisions`).
+    pub max_revisions: u32,
     pub session_name: Option<String>,
     pub fork: Option<String>,
     /// Tool filter from `--tools` and `--exclude-tools`.
@@ -347,6 +356,9 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         .as_deref()
         .and_then(crate::modes::Planner::parse)
         .unwrap_or(crate::modes::Planner::Static);
+    let mut planner_analyze = settings.planner_analyze.unwrap_or(false);
+    let mut goal_enabled = settings.goal_enabled.unwrap_or(false);
+    let mut max_revisions = settings.max_revisions.unwrap_or(2);
     let mut session_name = None;
     let mut fork = None;
     let mut mode = settings
@@ -498,6 +510,13 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
                     anyhow::anyhow!("unknown planner: {value}. Use static or recursive.")
                 })?;
             }
+            "--planner-analyze" => planner_analyze = true,
+            "--no-planner-analyze" => planner_analyze = false,
+            "--goal" => goal_enabled = true,
+            "--no-goal" => goal_enabled = false,
+            "--max-revisions" => {
+                max_revisions = next_value(&mut args, &arg)?.parse::<u32>()?;
+            }
             "--name" => session_name = Some(next_value(&mut args, &arg)?),
             "--fork" => fork = Some(next_value(&mut args, &arg)?),
             "--mode" => mode = parse_mode(&next_value(&mut args, &arg)?)?,
@@ -602,6 +621,9 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         store,
         reflector,
         planner,
+        planner_analyze,
+        goal_enabled,
+        max_revisions,
         session_name,
         fork,
         tools: ToolSelection::classify(tool_entries),

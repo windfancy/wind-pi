@@ -341,8 +341,12 @@ pub fn entry_kind(data: &EntryData) -> &'static str {
         EntryData::BranchSummary { .. } => "branch",
         EntryData::Label { .. } => "label",
         EntryData::SessionInfo { .. } => "session",
-        EntryData::PlanCreated { .. } | EntryData::PlanNodeChanged { .. } => "plan",
-        EntryData::PlanReplaced { .. } => "plan",
+        EntryData::PlanCreated { .. }
+        | EntryData::PlanNodeChanged { .. }
+        | EntryData::PlanReplaced { .. }
+        | EntryData::PlanAnalysis { .. }
+        | EntryData::PlanVerdict { .. }
+        | EntryData::PlanGoalOutcome { .. } => "plan",
     }
 }
 
@@ -377,6 +381,17 @@ pub fn entry_summary(data: &EntryData) -> String {
         }
         EntryData::PlanReplaced { plan, reason } => {
             format!("replanned ({}): {}", reason, plan.objective)
+        }
+        EntryData::PlanAnalysis { analysis } => {
+            format!("analysis: {} done criteria", analysis.definition_of_done.len())
+        }
+        EntryData::PlanVerdict { verdict } => format!(
+            "verdict: {:.0}% complete, {:.0}% checks passed",
+            verdict.completion_rate() * 100.0,
+            verdict.pass_rate() * 100.0
+        ),
+        EntryData::PlanGoalOutcome { outcome } => {
+            format!("goal: {}", serde_json::to_string(outcome).unwrap_or_default())
         }
     }
 }

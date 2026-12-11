@@ -1771,6 +1771,26 @@ impl Session {
                 }
             }
         });
+        // Plan-driven execution stack, assembled from this session's host
+        // handles. Disabled when the planner is static — zero extra work.
+        let planner_face = self
+            .faces
+            .resolve_typed_arc::<dyn wind_pi_kern::ports::planner::PlannerPort>("planner");
+        let planning = wind_pi_feat::planning::assemble(
+            self.session.clone(),
+            self.tools.clone(),
+            wind_pi_base::tools::ToolContext::new(self.cwd.clone()),
+            planner_face.unwrap_or_else(|| Arc::new(wind_pi_feat::planning::NoPlanner) as Arc<dyn wind_pi_kern::ports::planner::PlannerPort>),
+            app.settings.max_revisions.unwrap_or(2),
+            self.planner == wind_pi_feat::agent::planner::Planner::Recursive && app.settings.goal_enabled.unwrap_or(false),
+        );
+        let planning_on = self.planner == wind_pi_feat::agent::planner::Planner::Recursive;
+        let plan_driver = if planning_on { Some(planning.driver) } else { None };
+        let goal_loop = if planning_on && app.settings.goal_enabled.unwrap_or(false) {
+            Some(planning.goal_loop)
+        } else {
+            None
+        };
         let mut agent_config = AgentConfig {
             system_prompt: self.system_prompt.clone(),
             max_turns: app.settings.max_turns,
@@ -1790,11 +1810,15 @@ impl Session {
                 .faces
                 .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
             hook_registry: Some(self.faces.clone()),
+            plan_driver: plan_driver.clone(),
+            goal_loop: goal_loop.clone(),
         };
         app.cancel = Some(agent_config.cancel.clone());
         let model = app.settings.to_model();
         let compaction = app.settings.compaction.clone();
         let context_window = app.settings.context_budget();
+        let goal_enabled = app.settings.goal_enabled.unwrap_or(false);
+        let planner_analyze = app.settings.planner_analyze.unwrap_or(false);
 
         let planner = self.planner;
         let provider = self.provider.clone();
@@ -1851,12 +1875,41 @@ impl Session {
                             .push_str(&wind_pi_feat::agent::planner::outline(&plan));
                     }
                     None => {
-                        match wind_pi_feat::agent::planner::generate(&*provider, &model, &input).await {
+                        let planner_result = async {
+                            let mut plan = wind_pi_feat::agent::planner::generate(&*provider, &model, &input).await?;
+                            // Goal mode needs a definition of done before any
+                            // step runs, so analyze first and derive criteria.
+                            if goal_enabled
+                                && planner_analyze
+                                && let Ok(analysis) =
+                                    wind_pi_feat::agent::planner::analyze(&*provider, &model, &input).await
+                            {
+                                plan.goal_criteria =
+                                    wind_pi_feat::goal_loop::criteria_from(&analysis);
+                                plan.analysis = Some(analysis.clone());
+                                if let Some(session) = &session
+                                    && let Ok(mut manager) = session.lock()
+                                {
+                                    let _ = manager.record_plan_analysis(&analysis);
+                                }
+                            }
+                            Ok::<_, anyhow::Error>(plan)
+                        }
+                        .await;
+                        match planner_result {
                             Ok(plan) => {
                                 if let Some(session) = &session
                                     && let Ok(mut manager) = session.lock()
                                 {
                                     let _ = manager.start_plan(&plan);
+                                }
+                                // The stack was assembled before the plan
+                                // existed; hand it the fresh plan now.
+                                if let Some(driver) = &plan_driver {
+                                    driver.lock().await.adopt(plan.clone());
+                                }
+                                if let Some(goal) = &goal_loop {
+                                    goal.lock().await.seed(&plan);
                                 }
                                 agent_config.system_prompt.push_str("
 
@@ -2217,6 +2270,36 @@ impl AgentListener for ChannelListener {
             cache_read: message.usage.cache_read,
             cache_write: message.usage.cache_write,
             has_tool_calls: !message.tool_calls().is_empty(),
+        });
+    }
+
+    fn on_plan_step(&mut self, id: &str, title: &str, done: bool) {
+        let mark = if done { "done" } else { "now" };
+        self.send(RenderEvent::Notice {
+            text: format!("plan [{mark}] {id}: {title}"),
+        });
+    }
+
+    fn on_plan_verdict(&mut self, verdict: &wind_pi_base::plan::PlanVerdict) {
+        self.send(RenderEvent::Notice {
+            text: format!(
+                "plan verdict: {:.0}% steps, {:.0}% checks passed, {} tokens",
+                verdict.completion_rate() * 100.0,
+                verdict.pass_rate() * 100.0,
+                verdict.tokens
+            ),
+        });
+    }
+
+    fn on_plan_replanned(&mut self, revision: u32, reason: &str) {
+        self.send(RenderEvent::Notice {
+            text: format!("plan replanned (revision {revision}): {reason}"),
+        });
+    }
+
+    fn on_goal_outcome(&mut self, outcome: &wind_pi_base::plan::GoalOutcome) {
+        self.send(RenderEvent::Notice {
+            text: format!("goal: {}", serde_json::to_string(outcome).unwrap_or_default()),
         });
     }
 }

@@ -142,6 +142,17 @@ async fn run_loop<P: Provider>(
         inject(&config.queue.take_steering(), context, listener);
         listener.on_event(AgentEvent::TurnStart { turn });
 
+        // Plan-driven execution: inject the current step as a note. Skipped in
+        // the wind-down turn — the model has no tools left to do the work.
+        if let Some(driver) = &config.plan_driver
+            && !wound_down
+        {
+            let note = driver.lock().await.begin_turn();
+            if !note.is_empty() {
+                push_note(&note, context, listener);
+            }
+        }
+
         // The final turn has no tools: the model has to answer, not start new
         // work. The request borrows the transcript only while the provider
         // builds its wire body; the returned stream owns its data.
@@ -363,6 +374,104 @@ async fn run_loop<P: Provider>(
             message: &message,
             tool_results: &turn_results,
         });
+
+        // Plan-driven execution: advance the running node with this turn's
+        // facts. When every node settled, ask the goal loop to judge the
+        // objective before ending the run.
+        if let Some(driver) = &config.plan_driver {
+            let tool_errors = turn_results
+                .iter()
+                .filter(|result| matches!(result, Message::ToolResult { is_error: true, .. }))
+                .count();
+            let text = message.text();
+            let outcome = crate::plan_driver::TurnOutcome {
+                turn,
+                stop_reason: message.stop_reason,
+                tool_calls: tool_calls.len(),
+                tool_errors,
+                assistant_text: &text,
+                used_tokens: message.usage.total(),
+                elapsed_ms: 0,
+            };
+            let decision = driver.lock().await.end_turn(outcome).await?;
+            match decision {
+                crate::plan_driver::DriverDecision::Continue => {}
+                crate::plan_driver::DriverDecision::NeedApproval { node_id, tool, risk } => {
+                    push_note(
+                        &format!("Plan step '{node_id}' needs approval for {tool} ({risk})."),
+                        context,
+                        listener,
+                    );
+                }
+                crate::plan_driver::DriverDecision::AllDone { verdict } => {
+                    listener.on_event(AgentEvent::PlanVerdict { verdict: &verdict });
+                    let mut handled = false;
+                    if let Some(goal) = &config.goal_loop {
+                        let mut goal = goal.lock().await;
+                        if goal.enabled() {
+                            let plan = driver.lock().await.plan().cloned();
+                            if let Some(plan) = plan {
+                                let spent = !budget.tools_allowed();
+                                match goal.evaluate(&plan, spent) {
+                                    crate::goal_loop::GoalDecision::Finish { outcome } => {
+                                        goal.persist(&outcome);
+                                        listener.on_event(AgentEvent::GoalOutcome { outcome: &outcome });
+                                        drop(goal);
+                                        return Ok(());
+                                    }
+                                    crate::goal_loop::GoalDecision::Replan { feedback } => {
+                                        let reason = feedback.unmet.join(", ");
+                                        let replanned = goal
+                                            .replan(&feedback, |mut plan| {
+                                                if let Some(analysis) = &plan.analysis {
+                                                    plan.goal_criteria =
+                                                        crate::goal_loop::criteria_from(analysis);
+                                                }
+                                                plan
+                                            })
+                                            .await;
+                                        match replanned {
+                                            Ok(new_plan) => {
+                                                listener.on_event(AgentEvent::PlanReplanned {
+                                                    revision: new_plan.revision,
+                                                    reason: &reason,
+                                                });
+                                                goal.seed(&new_plan);
+                                                drop(goal);
+                                                driver.lock().await.adopt(new_plan);
+                                                push_note(
+                                                    "The goal is not met yet. A new plan follows; continue from the current state.",
+                                                    context,
+                                                    listener,
+                                                );
+                                                turn += 1;
+                                                handled = true;
+                                            }
+                                            Err(error) => {
+                                                push_note(
+                                                    &format!("Replanning failed: {error}; stopping."),
+                                                    context,
+                                                    listener,
+                                                );
+                                                drop(goal);
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
+                                    crate::goal_loop::GoalDecision::Continue => {}
+                                }
+                            }
+                        }
+                    }
+                    if !handled {
+                        return Ok(());
+                    }
+                    if handled {
+                        continue;
+                    }
+                }
+            }
+        }
         // The model cannot see how often it has already made a call, so the
         // count lives here; the note is injected at most once per run.
         for call in &tool_calls {
@@ -731,7 +840,7 @@ fn build_tool_call(pending: PendingToolCall, arguments: String) -> ToolCall {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::mpsc::unbounded_channel;
@@ -837,6 +946,8 @@ mod tests {
             budget_face: None,
             reflector_face: None,
             hook_registry: None,
+            plan_driver: None,
+            goal_loop: None,
         }
     }
 
@@ -1523,6 +1634,69 @@ mod tests {
         assert!(is_context_overflow("input is too long for the model"));
         assert!(!is_context_overflow("invalid api key"));
         assert!(!is_context_overflow("connection reset by peer"));
+    }
+
+    struct PlanPort {
+        plan: Mutex<Option<wind_pi_base::plan::Plan>>,
+        records: Mutex<Vec<String>>,
+    }
+
+    impl crate::plan_driver::PlanDriverPort for PlanPort {
+        fn snapshot(&self) -> Option<Result<wind_pi_base::plan::Plan, String>> {
+            self.plan.lock().unwrap().clone().map(Ok)
+        }
+        fn record(&self, plan: &wind_pi_base::plan::Plan, node_id: &str) -> Result<(), String> {
+            *self.plan.lock().unwrap() = Some(plan.clone());
+            self.records.lock().unwrap().push(node_id.to_string());
+            Ok(())
+        }
+        fn record_verdict(&self, _v: &wind_pi_base::plan::PlanVerdict) -> Result<(), String> { Ok(()) }
+        fn record_goal_outcome(&self, _o: &wind_pi_base::plan::GoalOutcome) -> Result<(), String> { Ok(()) }
+    }
+
+    struct NoVerify;
+    impl crate::verifier::VerifierPort for NoVerify {
+        fn verify<'a>(&'a self, _a: &'a wind_pi_base::plan::Acceptance) -> crate::verifier::VerifyFuture<'a> {
+            Box::pin(async {
+                Ok(wind_pi_base::plan::VerifyEvidence {
+                    passed: true, detail: String::new(), exit_code: Some(0), elapsed_ms: 0,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_loop_drives_a_plan_to_completion() {
+        use wind_pi_base::plan::{NodeKind, NodeStatus, Plan, PlanNode};
+        let node = PlanNode {
+            id: "a".into(), title: "Do a".into(), kind: NodeKind::Step,
+            status: NodeStatus::Pending, attempt: 0, max_attempts: 2, depends_on: Vec::new(),
+            tool_hint: None, blocked: None, result: None, acceptance: None, verdict: None,
+            started_at_ms: None, finished_at_ms: None,
+        };
+        let port = Arc::new(PlanPort {
+            plan: Mutex::new(Some(Plan::new("o", vec![node]))),
+            records: Mutex::new(Vec::new()),
+        });
+        let driver = crate::plan_driver::PlanDriver::new(port.clone(), Arc::new(NoVerify));
+        let dir = unique_dir("plan-loop");
+        std::fs::write(dir.join("note.txt"), "file contents").unwrap();
+        let mut config = config(&dir, 10);
+        config.plan_driver = Some(Arc::new(tokio::sync::Mutex::new(driver)));
+        let provider = ScriptedProvider::new(vec![read_call("note.txt")]);
+        let tools = ToolRegistry::new(vec![Box::new(ReadTool)]);
+        let mut context = AgentContext::new();
+        let mut listener = Recorder::default();
+        run_agent_loop(&provider, &test_model(), &tools, &config, &mut context, &mut listener)
+            .await
+            .expect("run completes");
+        let _ = std::fs::remove_dir_all(&dir);
+        let records = port.records.lock().unwrap().clone();
+        assert!(records.contains(&"a".to_string()), "node started and completed: {records:?}");
+        assert_eq!(
+            port.plan.lock().unwrap().as_ref().unwrap().node("a").unwrap().status,
+            NodeStatus::Done
+        );
     }
 
     #[test]

@@ -69,4 +69,11 @@ pub struct AgentConfig {
     pub reflector_face: Option<std::sync::Arc<dyn wind_pi_kern::ports::reflector::ReflectorPort>>,
     /// Hook faces, consulted at key points in the loop when assembled.
     pub hook_registry: Option<std::sync::Arc<wind_pi_kern::Registry>>,
+    /// Optional plan driver. When present the loop advances plan nodes at turn
+    /// boundaries; Mutex keeps AgentConfig cloneable while the driver owns
+    /// mutable plan state.
+    pub plan_driver: Option<std::sync::Arc<tokio::sync::Mutex<crate::plan_driver::PlanDriver>>>,
+    /// Optional goal loop. When present and enabled, an all-done plan is
+    /// judged against the definition of done before the run ends.
+    pub goal_loop: Option<std::sync::Arc<tokio::sync::Mutex<crate::goal_loop::GoalLoop>>>,
 }

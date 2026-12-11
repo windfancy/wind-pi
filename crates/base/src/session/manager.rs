@@ -450,6 +450,7 @@ impl SessionManager {
                     attempt,
                     blocked,
                     result,
+                    verdict,
                 } => {
                     if let Some(current) = plan.as_mut()
                         && let Some(target) = current.node_mut(node)
@@ -458,8 +459,18 @@ impl SessionManager {
                         target.attempt = *attempt;
                         target.blocked = blocked.clone();
                         target.result = result.clone();
+                        target.verdict = verdict.clone();
                         current.settle();
                     }
+                }
+                EntryData::PlanAnalysis { analysis } => {
+                    if let Some(current) = plan.as_mut() {
+                        current.analysis = Some(analysis.clone());
+                    }
+                }
+                EntryData::PlanVerdict { .. } | EntryData::PlanGoalOutcome { .. } => {
+                    // Quantified summary and terminal outcome are read through
+                    // their own accessors; they do not change node states.
                 }
                 _ => {}
             }
@@ -485,6 +496,47 @@ impl SessionManager {
             attempt: node.attempt,
             blocked: node.blocked.clone(),
             result: node.result.clone(),
+            verdict: node.verdict.clone(),
+        })
+    }
+
+    /// Records the structured goal analysis produced before decomposition.
+    pub fn record_plan_analysis(
+        &mut self,
+        analysis: &crate::plan::ObjectiveAnalysis,
+    ) -> Result<()> {
+        self.append(EntryData::PlanAnalysis {
+            analysis: analysis.clone(),
+        })
+    }
+
+    /// Records a quantified summary of a finished plan run.
+    pub fn record_verdict(&mut self, verdict: &crate::plan::PlanVerdict) -> Result<()> {
+        self.append(EntryData::PlanVerdict {
+            verdict: verdict.clone(),
+        })
+    }
+
+    /// Records why the goal run stopped.
+    pub fn record_goal_outcome(&mut self, outcome: &crate::plan::GoalOutcome) -> Result<()> {
+        self.append(EntryData::PlanGoalOutcome {
+            outcome: outcome.clone(),
+        })
+    }
+
+    /// The latest terminal goal outcome on the active branch, if any.
+    pub fn goal_outcome(&self) -> Option<crate::plan::GoalOutcome> {
+        self.branch().into_iter().rev().find_map(|entry| match &entry.data {
+            EntryData::PlanGoalOutcome { outcome } => Some(outcome.clone()),
+            _ => None,
+        })
+    }
+
+    /// The latest quantified verdict on the active branch, if any.
+    pub fn plan_verdict(&self) -> Option<crate::plan::PlanVerdict> {
+        self.branch().into_iter().rev().find_map(|entry| match &entry.data {
+            EntryData::PlanVerdict { verdict } => Some(verdict.clone()),
+            _ => None,
         })
     }
 
@@ -725,6 +777,16 @@ impl SessionManager {
                         ..
                     } => format!("plan: {node} -> {} (attempt {attempt})", status.as_str()),
                     EntryData::PlanReplaced { reason, .. } => format!("plan: replanned ({reason})"),
+                    EntryData::PlanAnalysis { analysis } => {
+                        format!("plan: analysis ({} done criteria)", analysis.definition_of_done.len())
+                    }
+                    EntryData::PlanVerdict { verdict } => format!(
+                        "plan: verdict ({:.0}% complete)",
+                        verdict.completion_rate() * 100.0
+                    ),
+                    EntryData::PlanGoalOutcome { outcome } => {
+                        format!("goal: {}", serde_json::to_string(outcome).unwrap_or_default())
+                    }
                 };
                 format!("{}  {detail}", entry.id)
             })
@@ -1421,6 +1483,10 @@ mod plan_entry_tests {
             tool_hint: None,
             blocked: None,
             result: None,
+            acceptance: None,
+            verdict: None,
+            started_at_ms: None,
+            finished_at_ms: None,
         }
     }
 

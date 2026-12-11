@@ -33,5 +33,22 @@ pub enum AgentEvent<'a> {
         message: &'a AssistantMessage,
         tool_results: &'a [Message],
     },
+    /// A plan step started or finished; the id and title are enough for the
+    /// UI to render progress without owning the plan.
+    PlanStep {
+        id: &'a str,
+        title: &'a str,
+        done: bool,
+    },
+    PlanVerdict {
+        verdict: &'a wind_pi_base::plan::PlanVerdict,
+    },
+    PlanReplanned {
+        revision: u32,
+        reason: &'a str,
+    },
+    GoalOutcome {
+        outcome: &'a wind_pi_base::plan::GoalOutcome,
+    },
     AgentEnd,
 }

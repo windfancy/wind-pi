@@ -67,6 +67,10 @@
   "store": null,
   "reflector": null,
   "planner": null,
+  "planner_analyze": null,
+  "plan_verify": null,
+  "goal_enabled": null,
+  "max_revisions": null,
   "no_session": null,
   "mode": null,
   "verbose": null

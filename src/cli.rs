@@ -230,6 +230,8 @@ async fn run_once(
         reflector_face: faces
             .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
         hook_registry: Some(faces.clone()),
+        plan_driver: None,
+        goal_loop: None,
     };
     let mut context = AgentContext::new();
     context.messages = messages;
@@ -394,6 +396,8 @@ async fn run_json(
         reflector_face: faces
             .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
         hook_registry: Some(faces.clone()),
+        plan_driver: None,
+        goal_loop: None,
     };
     if settings.compaction.enabled
         && let Err(error) = crate::compaction::maybe_compact(
@@ -559,6 +563,8 @@ async fn run_rpc(
             reflector_face: faces
                 .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
             hook_registry: Some(faces.clone()),
+        plan_driver: None,
+        goal_loop: None,
                 };
                 let provider = provider.clone();
                 let tools = tools.clone();
@@ -742,6 +748,18 @@ fn event_json(event: &AgentEvent<'_>) -> Option<Value> {
                 "toolResults": tool_results,
             }))
         }
+        AgentEvent::PlanStep { id, title, done } => Some(json!({
+            "type": "plan_step", "id": id, "title": title, "done": done,
+        })),
+        AgentEvent::PlanVerdict { verdict } => Some(json!({
+            "type": "plan_verdict", "verdict": verdict,
+        })),
+        AgentEvent::PlanReplanned { revision, reason } => Some(json!({
+            "type": "plan_replanned", "revision": revision, "reason": reason,
+        })),
+        AgentEvent::GoalOutcome { outcome } => Some(json!({
+            "type": "goal_outcome", "outcome": outcome,
+        })),
         AgentEvent::AgentEnd => Some(json!({ "type": "agent_end" })),
     }
 }
