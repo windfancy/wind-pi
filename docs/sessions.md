@@ -13,7 +13,7 @@
 - `<YYYY-MM-DD>_<HH-MM-SS>`：创建时刻的本机本地时间（文件头的时间戳仍是 UTC ISO 8601，跟随时区无关）。
 - `<session_id8>`：UUID v4，文件名里取前 8 位十六进制。
 - 默认 `<session_dir>` 为 `<cwd>/sessions`（工作目录下），可用 `--session-dir` 覆盖；`<cwd>/sessions` 不可写时回退到 `<cwd>/.wind-pi/sessions`。
-- 所有项目的会话平铺在同一个目录里，不再按 `cwd` 分子目录；归属哪个项目看 header 的 `cwd`，列表、`--continue`、`--session <id>` 都按它过滤。
+- 所有项目的会话平铺在同一个目录里，不再按 `cwd` 分子目录；归属哪个项目看 header 的 `cwd`，列表与 `/session <id>` 都按它过滤。
 
 会话通过 `SessionStore` 端口（`src/session/store.rs`）持久化。默认后端是
 `SqliteStore`（`--store sqlite`）；`JsonlStore` 是文件后端，就是上一节
@@ -34,8 +34,8 @@
 ```
 
 - 默认后端；`--store jsonl` 或 `store = "jsonl"` 切回文件后端，`--session-dir` 指向库（或目录）所在位置。
-- 从旧的 JSONL 目录迁移：`wind-pi sessions import [--from <dir>] [--into <db>]`，
-  幂等（已有 id 跳过），`--dry-run` 只报告；首次在还有 JSONL 的目录启动会提醒。
+- 旧 JSONL 目录不迁移也能读：用 `--store jsonl` 直接指过去，无需任何导入命令。
+  在还有 JSONL 文件、而库为空的目录里首次启动，会在 stderr（TUI 里是 notice）提醒这一点。
 - WAL + `BEGIN IMMEDIATE`：多个实例可以同时追加同一会话；每次写是毫秒级短事务，
   等待上限 5 秒（`busy_timeout`），超时返回 busy，不会无限等待。
 - `sessions.version` 是乐观并发令牌：拿旧版本号写会得到 `Diverged`（带对方 leaf），
@@ -46,9 +46,9 @@
 - 库内多项目共享一个文件，按 `cwd` 列过滤；列表里的消息数是近似值（`message_count`）。
 - 网络盘（SMB/NFS）上 WAL 不可靠，那种场景用 `--store jsonl`。
 - 每次写入同时留一行 `events`（实例 id、会话、时间），`sessions.owner_token` 记最后一次写者；
-  `/instances` 据此列出最近 5 分钟内写过库的进程。旧库在打开时自动补上这一列和这张表。
+  `/session instances` 据此列出最近 5 分钟内写过库的进程。旧库在打开时自动补上这一列和这张表。
 - 打开会话时写一条 `session_announce`（关闭写 `session_release`）。别的实例要打开同一会话时
-  先写 `takeover_request` 并等 2 秒：持有者接受则继续，拒绝或超时才分叉。TUI 每 5 秒应答一次，
+  可以写 `takeover_request` 并等 2 秒：持有者接受则继续，拒绝或超时才分叉。TUI 每 5 秒应答一次，
   接受只是撤回登记——之后在本实例继续写会触发 `Diverged`，照样分叉，不会丢工作。
   schema v3 给 `events` 补了 `payload` 列，旧库打开时自动迁移。
 
@@ -94,7 +94,7 @@ TUI 的 `/tree` 打开交互式树：`*` 标记活动分支，输入过滤 id/�
 | `plan_node_changed` | `node`, `status`, `attempt`, `blocked`, `result` | 一个节点的状态变化（增量） |
 | `plan_replaced` | `plan`, `reason` | 重规划后的新快照，覆盖之前的 |
 
-计划由 `--planner recursive` 生成（一次请求），以 entry 为权威：重放条目就能重建当前计划，所以 `--resume` 恢复的是
+计划由 `--planner recursive` 生成（一次请求），以 entry 为权威：重放条目就能重建当前计划，所以重新打开一个会话恢复的是
 “node 3 在等审批”，而不是根据 transcript 猜。`blocked` 里保存完整载荷
 （工具名、风险、参数、问题文本），否则重启后审批面板无法重建。崩溃留下的
 `running` 节点在加载时回退为 `ready` 重跑。
@@ -127,7 +127,9 @@ content block：
 
 - 读取 header 与全部 entry；`messages()` 只返回活动分支上的消息，跳过 system（system prompt 单独取最新一条）。
 - 系统提示词：会话中有非空 system message 则复用；否则用当前构建的提示词并写入一条 system message。
-- `--continue` 取当前目录最近的会话；`--session <id|path>` 打开指定会话；`--fork` 复制树到新会话；`--no-session` 不持久化。
+- 每次运行都新建会话（`--no-session` 则不持久化）。继续/选择/切换/改名/克隆会话都在 TUI 的 `/session` 里：
+  `/session continue`、`/session resume`、`/session <id>`、`/session rename`、`/session clone`；
+  命令行上的 `-c/--continue`、`--resume`、`--session`、`--fork`、`--name` 已删除。
 
 ## 压缩
 
@@ -179,14 +181,14 @@ Files modified: src/c.rs
 
 | 操作 | 说明 |
 | --- | --- |
-| `/import <path>` | 读取外部会话，复制 entry 到当前会话目录并打开 |
-| `/export [path]` | 默认导出 JSONL；`.html` 生成独立 HTML；当前目录默认文件名 `wind-pi-session-<id>.jsonl` |
-| `/clone` | 复制当前会话为新文件（fork 自身） |
-| `/share` | 上传为 secret GitHub gist（`GITHUB_TOKEN`/`GH_TOKEN`），返回 URL |
-| `/new` | 新建会话（`--no-session` 时仅清空上下文） |
-| `/name <name>` | 设置会话名（`session_info` entry） |
+| `/session import <path>` | 读取外部会话，复制 entry 到当前会话目录并打开 |
+| `/session export [path]` | 默认导出 JSONL；`.html` 生成独立 HTML；当前目录默认文件名 `wind-pi-session-<id>.jsonl` |
+| `/session clone` | 复制当前会话为新文件（fork 自身） |
+| `/session share` | 上传为 secret GitHub gist（`GITHUB_TOKEN`/`GH_TOKEN`），返回 URL |
+| `/session new` | 新建会话（`--no-session` 时仅清空上下文） |
+| `/session rename <name>` | 设置会话名（`session_info` entry） |
 
-会话选择器（`--resume`）：输入过滤（名称/ID/路径），`Ctrl+D` 删除，`Ctrl+R` 重命名，`Enter` 打开，`Esc` 清空过滤/关闭。
+会话选择器（`/session resume`）：输入过滤（名称/ID/路径），`Ctrl+D` 删除，`Ctrl+R` 重命名，`Enter` 打开，`Esc` 清空过滤/关闭。
 
 ## 事件（JSON 模式）
 

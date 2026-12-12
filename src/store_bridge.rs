@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use wind_pi_base::session::store::{InstanceRow as BaseInstance, SessionId, SessionStore};
 use wind_pi_base::session::{
     SessionData as BaseData, SessionEntry, SessionHeader as BaseHeader,
     SessionSummary as BaseSummary, StoreError as BaseError,
 };
-use wind_pi_base::session::store::{InstanceRow as BaseInstance, SessionId, SessionStore};
 use wind_pi_kern::ports::store::{
     InstanceRow as KernInstance, SessionHeader as KernHeader, SessionSummary as KernSummary,
     StoreError as KernError, StorePort,
@@ -117,7 +117,10 @@ impl SessionStore for PortSessionStore {
     }
 
     fn list(&self, cwd: &str) -> Result<Vec<BaseSummary>> {
-        let rows: Vec<KernSummary> = self.port.list(cwd).map_err(|error| to_base_error(cwd, error))?;
+        let rows: Vec<KernSummary> = self
+            .port
+            .list(cwd)
+            .map_err(|error| to_base_error(cwd, error))?;
         Ok(rows
             .into_iter()
             .map(|row| BaseSummary {
@@ -153,15 +156,16 @@ impl SessionStore for PortSessionStore {
         match matches.len() {
             1 => Ok(matches[0].id.clone()),
             0 => Err(BaseError::NotFound(reference.to_string()).into()),
-            _ => Err(BaseError::Corrupt(format!(
-                "session reference `{reference}` is ambiguous"
-            ))
-            .into()),
+            _ => Err(
+                BaseError::Corrupt(format!("session reference `{reference}` is ambiguous")).into(),
+            ),
         }
     }
 
     fn delete(&self, id: &SessionId) -> Result<()> {
-        self.port.delete(id.as_str()).map_err(|error| to_base_error(id, error))
+        self.port
+            .delete(id.as_str())
+            .map_err(|error| to_base_error(id, error))
     }
 
     fn location(&self, _id: &SessionId) -> Option<PathBuf> {
@@ -213,10 +217,10 @@ impl SessionStore for PortSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use wind_pi_kern::ports::store::{
         SessionData as KernData, SessionHeader as KernHeader, SessionSummary as KernSummary,
     };
-    use std::sync::Mutex;
 
     /// A store face held in memory, so the bridge can be tested without wasm.
     #[derive(Default)]
@@ -383,7 +387,10 @@ mod tests {
         assert_eq!(lines.count(), 2);
 
         assert!(matches!(
-            store.append(&sid("s1"), &entry("e3"), 0).unwrap_err().downcast_ref::<BaseError>(),
+            store
+                .append(&sid("s1"), &entry("e3"), 0)
+                .unwrap_err()
+                .downcast_ref::<BaseError>(),
             Some(BaseError::Diverged { .. })
         ));
     }
@@ -394,7 +401,9 @@ mod tests {
         let store = PortSessionStore::new(port);
         store.create(&header()).expect("create");
         store.append(&sid("s1"), &entry("e1"), 0).expect("append");
-        let error = store.append(&sid("s1"), &entry("e2"), 0).expect_err("stale");
+        let error = store
+            .append(&sid("s1"), &entry("e2"), 0)
+            .expect_err("stale");
         assert!(matches!(
             error.downcast_ref::<BaseError>(),
             Some(BaseError::Diverged { .. })

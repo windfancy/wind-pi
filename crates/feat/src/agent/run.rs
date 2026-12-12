@@ -10,16 +10,16 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::budget::{Action, Budget, WIND_DOWN_NOTE};
 use crate::agent::events::AgentEvent;
 use crate::agent::reflect::{Reflect, ReflectPolicy, Tried, TurnFacts};
-use wind_pi_base::compaction::estimate_tokens;
 use crate::agent::{AgentConfig, AgentContext, AgentListener};
-use wind_pi_base::provider::Provider;
+use wind_pi_base::compaction::estimate_tokens;
 use wind_pi_base::event::AssistantEvent;
+use wind_pi_base::provider::Provider;
 use wind_pi_base::pull::PullProvider;
+use wind_pi_base::tools::{ToolContext, ToolOutput, ToolRegistry};
 use wind_pi_base::types::{
     AssistantMessage, Content, Message, Model, StopReason, ToolCall, Usage, now_millis,
 };
 use wind_pi_kern::ports::provider::{ProviderPort, ProviderRequest};
-use wind_pi_base::tools::{ToolContext, ToolOutput, ToolRegistry};
 
 /// Runs turns until the model stops calling tools.
 ///
@@ -61,7 +61,11 @@ fn reflect_note(
             Verdict::Retry(note) => {
                 // Mirror the claim into the run-owned state so the same
                 // correction is not offered twice.
-                for adjust in [crate::reflect::Adjust::Shorter, crate::reflect::Adjust::Continue, crate::reflect::Adjust::Nudge] {
+                for adjust in [
+                    crate::reflect::Adjust::Shorter,
+                    crate::reflect::Adjust::Continue,
+                    crate::reflect::Adjust::Nudge,
+                ] {
                     if adjust.note() == note {
                         tried.claim(adjust);
                         break;
@@ -119,7 +123,9 @@ async fn run_loop<P: Provider>(
             Some(face) => match face.check(&budget_state) {
                 wind_pi_kern::ports::budget::BudgetAction::Continue => Action::Continue,
                 wind_pi_kern::ports::budget::BudgetAction::WindDown(note) => {
-                    if note == WIND_DOWN_NOTE { Action::WindDown } else {
+                    if note == WIND_DOWN_NOTE {
+                        Action::WindDown
+                    } else {
                         push_note(&note, context, listener);
                         Action::WindDown
                     }
@@ -161,18 +167,18 @@ async fn run_loop<P: Provider>(
         } else {
             budget.tools_allowed()
         };
-        let available_tools: &[wind_pi_base::types::ToolSpec] = if tools_allowed {
-            &tool_specs
-        } else {
-            &[]
-        };
+        let available_tools: &[wind_pi_base::types::ToolSpec] =
+            if tools_allowed { &tool_specs } else { &[] };
         if let Some(hooks) = &config.hook_registry
-            && let Some(hook) = hooks
-                .resolve_typed_arc::<dyn wind_pi_kern::ports::hook::HookPort>("hook")
+            && let Some(hook) =
+                hooks.resolve_typed_arc::<dyn wind_pi_kern::ports::hook::HookPort>("hook")
         {
             use wind_pi_kern::ports::hook::{HookEvent, HookVerdict};
-            let payload = serde_json::json!({ "turn": turn, "messages": context.messages.len() }).to_string();
-            if let HookVerdict::Deny(reason) = hook.on_event(&HookEvent::BeforeRequest(payload)).await {
+            let payload =
+                serde_json::json!({ "turn": turn, "messages": context.messages.len() }).to_string();
+            if let HookVerdict::Deny(reason) =
+                hook.on_event(&HookEvent::BeforeRequest(payload)).await
+            {
                 bail!("hook denied request: {reason}");
             }
         }
@@ -245,15 +251,18 @@ async fn run_loop<P: Provider>(
                 tool_results: &[],
             });
             if let Some(hooks) = &config.hook_registry
-                && let Some(hook) = hooks
-                    .resolve_typed_arc::<dyn wind_pi_kern::ports::hook::HookPort>("hook")
+                && let Some(hook) =
+                    hooks.resolve_typed_arc::<dyn wind_pi_kern::ports::hook::HookPort>("hook")
             {
                 use wind_pi_kern::ports::hook::{HookEvent, HookVerdict};
                 let payload = serde_json::json!({
                     "turn": turn,
                     "stop_reason": message.stop_reason.as_str(),
-                }).to_string();
-                if let HookVerdict::Deny(reason) = hook.on_event(&HookEvent::AfterTurn(payload)).await {
+                })
+                .to_string();
+                if let HookVerdict::Deny(reason) =
+                    hook.on_event(&HookEvent::AfterTurn(payload)).await
+                {
                     bail!("hook ended the turn: {reason}");
                 }
             }
@@ -283,9 +292,8 @@ async fn run_loop<P: Provider>(
         if !budget.tools_allowed() {
             let mut turn_results = Vec::new();
             for call in &tool_calls {
-                let output = ToolOutput::error(
-                    "the turn budget is spent; no tool runs in the final turn",
-                );
+                let output =
+                    ToolOutput::error("the turn budget is spent; no tool runs in the final turn");
                 listener.on_event(AgentEvent::ToolExecutionEnd {
                     call,
                     output: &output,
@@ -396,7 +404,11 @@ async fn run_loop<P: Provider>(
             let decision = driver.lock().await.end_turn(outcome).await?;
             match decision {
                 crate::plan_driver::DriverDecision::Continue => {}
-                crate::plan_driver::DriverDecision::NeedApproval { node_id, tool, risk } => {
+                crate::plan_driver::DriverDecision::NeedApproval {
+                    node_id,
+                    tool,
+                    risk,
+                } => {
                     push_note(
                         &format!("Plan step '{node_id}' needs approval for {tool} ({risk})."),
                         context,
@@ -420,7 +432,9 @@ async fn run_loop<P: Provider>(
                                 match goal.evaluate(&plan, spent) {
                                     crate::goal_loop::GoalDecision::Finish { outcome } => {
                                         goal.persist(&outcome);
-                                        listener.on_event(AgentEvent::GoalOutcome { outcome: &outcome });
+                                        listener.on_event(AgentEvent::GoalOutcome {
+                                            outcome: &outcome,
+                                        });
                                         drop(goal);
                                         return Ok(());
                                     }
@@ -446,7 +460,9 @@ async fn run_loop<P: Provider>(
                                             }
                                             Err(error) => {
                                                 push_note(
-                                                    &format!("Replanning failed: {error}; stopping."),
+                                                    &format!(
+                                                        "Replanning failed: {error}; stopping."
+                                                    ),
                                                     context,
                                                     listener,
                                                 );
@@ -494,8 +510,8 @@ async fn execute_tools(
     // state, so it runs alone and never next to another call; everything else
     // still overlaps. Results come back in the provider's order either way, so
     // the transcript does not depend on which group a call fell into.
-    let (exclusive, parallel): (Vec<usize>, Vec<usize>) = (0..calls.len())
-        .partition(|index| !tools.concurrency_safe(&calls[*index].name));
+    let (exclusive, parallel): (Vec<usize>, Vec<usize>) =
+        (0..calls.len()).partition(|index| !tools.concurrency_safe(&calls[*index].name));
     let batch = async {
         let mut results: Vec<Option<ToolOutput>> = (0..calls.len()).map(|_| None).collect();
         let outputs = join_all(
@@ -544,7 +560,14 @@ async fn stream_with_retry<P: Provider>(
     // process plugin later, with the same stream handling either way.
     let port = PullProvider::new(provider, model.clone());
     let start = request_start(&context.messages, config.context_tokens);
-    match open_port_stream(&port, &config.system_prompt, &context.messages[start..], tools).await {
+    match open_port_stream(
+        &port,
+        &config.system_prompt,
+        &context.messages[start..],
+        tools,
+    )
+    .await
+    {
         Ok(events) => Ok(events),
         Err(error) if is_context_overflow(&error.to_string()) => {
             wind_pi_base::compaction::compact_now(
@@ -845,10 +868,10 @@ mod tests {
 
     use super::*;
     use wind_pi_base::provider::ChatRequest;
-    use wind_pi_base::types::ToolSpec;
     use wind_pi_base::tools::read::ReadTool;
     use wind_pi_base::tools::write::WriteTool;
     use wind_pi_base::tools::{Tool, ToolFuture};
+    use wind_pi_base::types::ToolSpec;
 
     /// A provider that replays scripted event batches, one batch per request.
     struct ScriptedProvider {
@@ -1306,7 +1329,10 @@ mod tests {
 
         // Nothing arrived but the call itself, so nothing is kept at all.
         assert!(context.messages.is_empty(), "empty turns are not appended");
-        assert!(listener.tool_calls.is_empty(), "the call was never executed");
+        assert!(
+            listener.tool_calls.is_empty(),
+            "the call was never executed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1331,7 +1357,11 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(error.to_string().contains("before the response was complete"));
+        assert!(
+            error
+                .to_string()
+                .contains("before the response was complete")
+        );
         let Message::Assistant(message) = &context.messages[0] else {
             panic!("expected an assistant message");
         };
@@ -1444,7 +1474,11 @@ mod tests {
 
         // The first request advertises the tool; the final turn does not.
         assert_eq!(
-            provider.request_tools.lock().expect("request lock").as_slice(),
+            provider
+                .request_tools
+                .lock()
+                .expect("request lock")
+                .as_slice(),
             [1, 0]
         );
         let notes: Vec<&str> = context
@@ -1489,7 +1523,9 @@ mod tests {
         assert!(!listener.tool_results[0].is_error);
         assert!(listener.tool_results[1].is_error);
         assert!(
-            listener.tool_results[1].text.contains("turn budget is spent"),
+            listener.tool_results[1]
+                .text
+                .contains("turn budget is spent"),
             "{}",
             listener.tool_results[1].text
         );
@@ -1534,7 +1570,10 @@ mod tests {
         .await
         .unwrap();
 
-        let Message::ToolResult { content, is_error, .. } = &context.messages[1] else {
+        let Message::ToolResult {
+            content, is_error, ..
+        } = &context.messages[1]
+        else {
             panic!("expected a tool result");
         };
         assert!(is_error);
@@ -1658,8 +1697,13 @@ mod tests {
             self.records.lock().unwrap().push(node_id.to_string());
             Ok(())
         }
-        fn record_verdict(&self, _v: &wind_pi_base::plan::PlanVerdict) -> Result<(), String> { Ok(()) }
-        fn record_goal_outcome(&self, outcome: &wind_pi_base::plan::GoalOutcome) -> Result<(), String> {
+        fn record_verdict(&self, _v: &wind_pi_base::plan::PlanVerdict) -> Result<(), String> {
+            Ok(())
+        }
+        fn record_goal_outcome(
+            &self,
+            outcome: &wind_pi_base::plan::GoalOutcome,
+        ) -> Result<(), String> {
             *self.outcome.lock().unwrap() = Some(outcome.clone());
             Ok(())
         }
@@ -1667,10 +1711,16 @@ mod tests {
 
     struct NoVerify;
     impl crate::verifier::VerifierPort for NoVerify {
-        fn verify<'a>(&'a self, _a: &'a wind_pi_base::plan::Acceptance) -> crate::verifier::VerifyFuture<'a> {
+        fn verify<'a>(
+            &'a self,
+            _a: &'a wind_pi_base::plan::Acceptance,
+        ) -> crate::verifier::VerifyFuture<'a> {
             Box::pin(async {
                 Ok(wind_pi_base::plan::VerifyEvidence {
-                    passed: true, detail: String::new(), exit_code: Some(0), elapsed_ms: 0,
+                    passed: true,
+                    detail: String::new(),
+                    exit_code: Some(0),
+                    elapsed_ms: 0,
                 })
             })
         }
@@ -1680,10 +1730,20 @@ mod tests {
     async fn the_loop_drives_a_plan_to_completion() {
         use wind_pi_base::plan::{NodeKind, NodeStatus, Plan, PlanNode};
         let node = PlanNode {
-            id: "a".into(), title: "Do a".into(), kind: NodeKind::Step,
-            status: NodeStatus::Pending, attempt: 0, max_attempts: 2, depends_on: Vec::new(),
-            tool_hint: None, blocked: None, result: None, acceptance: None, verdict: None,
-            started_at_ms: None, finished_at_ms: None,
+            id: "a".into(),
+            title: "Do a".into(),
+            kind: NodeKind::Step,
+            status: NodeStatus::Pending,
+            attempt: 0,
+            max_attempts: 2,
+            depends_on: Vec::new(),
+            tool_hint: None,
+            blocked: None,
+            result: None,
+            acceptance: None,
+            verdict: None,
+            started_at_ms: None,
+            finished_at_ms: None,
         };
         let port = Arc::new(PlanPort::new(Plan::new("o", vec![node])));
         let driver = crate::plan_driver::PlanDriver::new(port.clone(), Arc::new(NoVerify));
@@ -1695,36 +1755,64 @@ mod tests {
         let tools = ToolRegistry::new(vec![Box::new(ReadTool)]);
         let mut context = AgentContext::new();
         let mut listener = Recorder::default();
-        run_agent_loop(&provider, &test_model(), &tools, &config, &mut context, &mut listener)
-            .await
-            .expect("run completes");
+        run_agent_loop(
+            &provider,
+            &test_model(),
+            &tools,
+            &config,
+            &mut context,
+            &mut listener,
+        )
+        .await
+        .expect("run completes");
         let _ = std::fs::remove_dir_all(&dir);
         let records = port.records.lock().unwrap().clone();
-        assert!(records.contains(&"a".to_string()), "node started and completed: {records:?}");
+        assert!(
+            records.contains(&"a".to_string()),
+            "node started and completed: {records:?}"
+        );
         assert_eq!(
-            port.plan.lock().unwrap().as_ref().unwrap().node("a").unwrap().status,
+            port.plan
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .node("a")
+                .unwrap()
+                .status,
             NodeStatus::Done
         );
     }
 
     #[tokio::test]
     async fn a_goal_run_reaches_achieved_end_to_end() {
-        use wind_pi_base::plan::{
-            Acceptance, GoalCriterion, NodeKind, NodeStatus, Plan, PlanNode,
-        };
+        use wind_pi_base::plan::{Acceptance, GoalCriterion, NodeKind, NodeStatus, Plan, PlanNode};
         // One step plus one objective criterion whose acceptance the (always
         // passing) verifier can prove. Before the fix, goal_criteria[].verdict
         // was never written, so this could only end at Unreachable.
         let node = PlanNode {
-            id: "a".into(), title: "Do a".into(), kind: NodeKind::Step,
-            status: NodeStatus::Pending, attempt: 0, max_attempts: 2, depends_on: Vec::new(),
-            tool_hint: None, blocked: None, result: None, acceptance: None, verdict: None,
-            started_at_ms: None, finished_at_ms: None,
+            id: "a".into(),
+            title: "Do a".into(),
+            kind: NodeKind::Step,
+            status: NodeStatus::Pending,
+            attempt: 0,
+            max_attempts: 2,
+            depends_on: Vec::new(),
+            tool_hint: None,
+            blocked: None,
+            result: None,
+            acceptance: None,
+            verdict: None,
+            started_at_ms: None,
+            finished_at_ms: None,
         };
         let plan = Plan::new("o", vec![node]).with_criterion(GoalCriterion {
             id: "done-1".into(),
             text: "artifact exists".into(),
-            acceptance: Acceptance::Artifact { path: "out".into(), min_bytes: None },
+            acceptance: Acceptance::Artifact {
+                path: "out".into(),
+                min_bytes: None,
+            },
             is_required: true,
             verdict: None,
         });
@@ -1746,9 +1834,16 @@ mod tests {
         let tools = ToolRegistry::new(vec![Box::new(ReadTool)]);
         let mut context = AgentContext::new();
         let mut listener = Recorder::default();
-        run_agent_loop(&provider, &test_model(), &tools, &config, &mut context, &mut listener)
-            .await
-            .expect("goal run completes");
+        run_agent_loop(
+            &provider,
+            &test_model(),
+            &tools,
+            &config,
+            &mut context,
+            &mut listener,
+        )
+        .await
+        .expect("goal run completes");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             *port.outcome.lock().unwrap(),

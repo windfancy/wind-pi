@@ -23,7 +23,7 @@ use super::{SessionEntry, SessionHeader, SessionSummary};
 /// Seconds a writer waits for another process's transaction.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long an instance stays visible in `/instances` after its last write.
+/// How long an instance stays visible in `/session instances` after its last write.
 const INSTANCE_TTL_MS: i64 = 5 * 60 * 1000;
 
 /// The schema this build writes and expects.
@@ -43,7 +43,9 @@ impl SqliteStore {
         // leave one of them holding a stale `-shm` view, which SQLite then
         // reports as "attempt to write a readonly database" on the next write.
         static OPENING: Mutex<()> = Mutex::new(());
-        let _opening = OPENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _opening = OPENING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // SQLite's Windows VFS refuses a path that mixes separators
         // (`D:/work\sessions.db`, which is exactly what `session_dir.join`
         // produces when `--session-dir` uses forward slashes). Rebuilding the
@@ -53,7 +55,10 @@ impl SqliteStore {
         for component in source.components() {
             path.push(component);
         }
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
@@ -84,7 +89,7 @@ impl SqliteStore {
         &self.path
     }
 
-    /// This process's id in the `events` table, for `/instances`.
+    /// This process's id in the `events` table, for `/session instances`.
     pub fn instance(&self) -> &str {
         &self.instance
     }
@@ -355,7 +360,11 @@ impl SessionStore for SqliteStore {
                 entry.id,
                 now,
                 self.instance,
-                if is_counted_message(&entry.data) { 1 } else { 0 }
+                if is_counted_message(&entry.data) {
+                    1
+                } else {
+                    0
+                }
             ],
         )?;
         record_event(&tx, id, &self.instance, "append", now, None)?;
@@ -562,10 +571,7 @@ impl SessionStore for SqliteStore {
         Ok(kind.map(|kind| kind == "takeover_accept"))
     }
 
-    fn pending_takeover(
-        &self,
-        id: &SessionId,
-    ) -> Result<Option<super::store::TakeoverRequest>> {
+    fn pending_takeover(&self, id: &SessionId) -> Result<Option<super::store::TakeoverRequest>> {
         let conn = self.connection();
         let row: Option<(i64, String)> = conn
             .query_row(
@@ -832,7 +838,9 @@ mod tests {
         let writer = SqliteStore::open(&db).unwrap();
         let id = writer.create(&header("abc-3", "/work")).unwrap();
         let stale_version = writer.load(&id).unwrap().version;
-        writer.append(&id, &entry("e1", None), stale_version).unwrap();
+        writer
+            .append(&id, &entry("e1", None), stale_version)
+            .unwrap();
 
         let error = writer
             .append(&id, &entry("e2", Some("e1")), stale_version)
@@ -948,8 +956,11 @@ mod tests {
         let loaded = SqliteStore::open(&db).unwrap().load(&id).unwrap();
         assert_eq!(loaded.entries.len(), 100);
         assert_eq!(loaded.version, 100);
-        let unique: std::collections::HashSet<&str> =
-            loaded.entries.iter().map(|entry| entry.id.as_str()).collect();
+        let unique: std::collections::HashSet<&str> = loaded
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
         assert_eq!(unique.len(), 100);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -963,7 +974,7 @@ mod tests {
     }
 }
 
-/// `/instances` is only meaningful when several processes share one database.
+/// `/session instances` is only meaningful when several processes share one database.
 #[cfg(test)]
 mod instance_tests {
     use super::*;

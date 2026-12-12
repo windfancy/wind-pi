@@ -23,15 +23,17 @@ pub enum Group {
     Tools,
     Scope,
     Session,
+    Memory,
     Interface,
 }
 
 impl Group {
-    pub const ALL: [Group; 5] = [
+    pub const ALL: [Group; 6] = [
         Group::Model,
         Group::Tools,
         Group::Scope,
         Group::Session,
+        Group::Memory,
         Group::Interface,
     ];
 
@@ -41,6 +43,7 @@ impl Group {
             Group::Tools => "Tools & extensions",
             Group::Scope => "Scope & permission",
             Group::Session => "Session & output",
+            Group::Memory => "Memory",
             Group::Interface => "Interface",
         }
     }
@@ -85,13 +88,14 @@ impl Kind {
     }
 }
 
-pub const THINKING_LEVELS: [&str; 7] =
-    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub const RISK_LEVELS: [&str; 5] = ["none", "low", "medium", "high", "critical"];
 pub const MODES: [&str; 3] = ["text", "json", "rpc"];
 pub const STORE_BACKENDS: [&str; 2] = ["jsonl", "sqlite"];
 pub const REFLECTORS: [&str; 2] = ["rule", "none"];
 pub const PLANNERS: [&str; 2] = ["static", "recursive"];
+/// When the layered memory evaluator runs: per finished task, per turn, or not.
+pub const EVAL_MODES: [&str; 3] = ["off", "task", "turn"];
 
 /// Every configurable value, in group order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +153,18 @@ pub enum SettingKey {
     Store,
     NoSession,
     Mode,
+    // Memory
+    MemoryEnabled,
+    MemoryAutoWrite,
+    MemoryInjectDaily,
+    MemoryEvalMode,
+    MemoryEvalEveryTurns,
+    MemoryInjectTokens,
+    MemoryLongTermTokens,
+    MemorySessionTokens,
+    MemoryDailyTokens,
+    MemoryDaysToInject,
+    MemoryInjectChars,
     // Interface
     Theme,
     FontSize,
@@ -156,10 +172,10 @@ pub enum SettingKey {
 }
 
 /// Index just past each group's last key. Must match [`SettingKey::ALL`].
-const GROUP_ENDS: [usize; 5] = [17, 33, 44, 49, 52];
+const GROUP_ENDS: [usize; 6] = [17, 33, 44, 49, 60, 63];
 
 impl SettingKey {
-    pub const ALL: [SettingKey; 52] = [
+    pub const ALL: [SettingKey; 63] = [
         SettingKey::Model,
         SettingKey::ModelProfile,
         SettingKey::Provider,
@@ -209,6 +225,17 @@ impl SettingKey {
         SettingKey::Store,
         SettingKey::NoSession,
         SettingKey::Mode,
+        SettingKey::MemoryEnabled,
+        SettingKey::MemoryAutoWrite,
+        SettingKey::MemoryInjectDaily,
+        SettingKey::MemoryEvalMode,
+        SettingKey::MemoryEvalEveryTurns,
+        SettingKey::MemoryInjectTokens,
+        SettingKey::MemoryLongTermTokens,
+        SettingKey::MemorySessionTokens,
+        SettingKey::MemoryDailyTokens,
+        SettingKey::MemoryDaysToInject,
+        SettingKey::MemoryInjectChars,
         SettingKey::Theme,
         SettingKey::FontSize,
         SettingKey::Verbose,
@@ -228,6 +255,7 @@ impl SettingKey {
             Some(1) => Group::Tools,
             Some(2) => Group::Scope,
             Some(3) => Group::Session,
+            Some(4) => Group::Memory,
             _ => Group::Interface,
         }
     }
@@ -266,7 +294,10 @@ impl SettingKey {
         for (index, ch) in debug.char_indices() {
             if ch.is_ascii_uppercase() {
                 let previous = debug[..index].chars().next_back();
-                if index > 0 && previous.is_some_and(|prev| prev.is_ascii_lowercase() || prev.is_ascii_digit()) {
+                if index > 0
+                    && previous
+                        .is_some_and(|prev| prev.is_ascii_lowercase() || prev.is_ascii_digit())
+                {
                     id.push('-');
                 }
                 id.extend(ch.to_lowercase());
@@ -318,16 +349,25 @@ impl SettingKey {
             | SettingKey::MaxTurns
             | SettingKey::ReserveTokens
             | SettingKey::KeepRecent
+            | SettingKey::MemoryEvalEveryTurns
+            | SettingKey::MemoryInjectTokens
+            | SettingKey::MemoryLongTermTokens
+            | SettingKey::MemorySessionTokens
+            | SettingKey::MemoryDailyTokens
+            | SettingKey::MemoryDaysToInject
+            | SettingKey::MemoryInjectChars
             | SettingKey::FontSize => Kind::Number,
             SettingKey::Thinking => Kind::Enum(&THINKING_LEVELS),
             SettingKey::AllowRisk => Kind::Enum(&RISK_LEVELS),
             SettingKey::Mode => Kind::Enum(&MODES),
+            SettingKey::MemoryEvalMode => Kind::Enum(&EVAL_MODES),
             SettingKey::Store => Kind::Enum(&STORE_BACKENDS),
             SettingKey::Reflector => Kind::Enum(&REFLECTORS),
             SettingKey::Planner => Kind::Enum(&PLANNERS),
-            SettingKey::Components | SettingKey::ProxyFile | SettingKey::Workdir | SettingKey::SessionDir => {
-                Kind::Path
-            }
+            SettingKey::Components
+            | SettingKey::ProxyFile
+            | SettingKey::Workdir
+            | SettingKey::SessionDir => Kind::Path,
             SettingKey::ComponentLimits | SettingKey::Faces => Kind::List,
             SettingKey::Tools
             | SettingKey::ExcludeTools
@@ -393,6 +433,17 @@ impl SettingKey {
             SettingKey::Store => "Session store",
             SettingKey::NoSession => "No session",
             SettingKey::Mode => "Mode",
+            SettingKey::MemoryEnabled => "Memory",
+            SettingKey::MemoryAutoWrite => "Auto L1/L2",
+            SettingKey::MemoryInjectDaily => "Inject daily",
+            SettingKey::MemoryEvalMode => "Eval mode",
+            SettingKey::MemoryEvalEveryTurns => "Eval turns",
+            SettingKey::MemoryInjectTokens => "Inject tokens",
+            SettingKey::MemoryLongTermTokens => "Long-term tok",
+            SettingKey::MemorySessionTokens => "Session tokens",
+            SettingKey::MemoryDailyTokens => "Daily tokens",
+            SettingKey::MemoryDaysToInject => "Days inject",
+            SettingKey::MemoryInjectChars => "Inject chars",
             SettingKey::Theme => "Theme",
             SettingKey::FontSize => "Font size (px)",
             SettingKey::Verbose => "Verbose",
@@ -451,6 +502,20 @@ impl SettingKey {
             SettingKey::Planner => settings.planner.clone().unwrap_or_default(),
             SettingKey::NoSession => optional_flag(settings.no_session),
             SettingKey::Mode => settings.mode.clone().unwrap_or_default(),
+            SettingKey::MemoryEnabled => settings.memory.enabled.to_string(),
+            SettingKey::MemoryAutoWrite => settings.memory.auto_write_session_daily.to_string(),
+            SettingKey::MemoryInjectDaily => settings.memory.inject_daily.to_string(),
+            SettingKey::MemoryEvalMode => settings.memory.eval_mode.clone(),
+            SettingKey::MemoryEvalEveryTurns => settings.memory.eval_every_turns.to_string(),
+            // Both names read and write one budget; `long-term-tokens` is the
+            // canonical spelling and `inject-tokens` the older one.
+            SettingKey::MemoryInjectTokens | SettingKey::MemoryLongTermTokens => {
+                optional_number(settings.memory.long_term_setting())
+            }
+            SettingKey::MemorySessionTokens => settings.memory.session_tokens.to_string(),
+            SettingKey::MemoryDailyTokens => settings.memory.daily_tokens.to_string(),
+            SettingKey::MemoryDaysToInject => settings.memory.days_to_inject.to_string(),
+            SettingKey::MemoryInjectChars => settings.memory.inject_chars.to_string(),
             SettingKey::Theme => settings.theme.clone().unwrap_or_default(),
             SettingKey::FontSize => optional_number(settings.font_size),
             SettingKey::Verbose => optional_flag(settings.verbose),
@@ -504,7 +569,9 @@ impl SettingKey {
             SettingKey::Thinking => {
                 optional_choice(&mut settings.thinking, raw, &THINKING_LEVELS, "thinking")
             }
-            SettingKey::ContextTokens => number(&mut settings.context_tokens, raw, "context tokens"),
+            SettingKey::ContextTokens => {
+                number(&mut settings.context_tokens, raw, "context tokens")
+            }
             SettingKey::MaxTurns => {
                 let mut value: Option<usize> = Some(settings.max_turns);
                 number(&mut value, raw, "max turns")?;
@@ -609,11 +676,70 @@ impl SettingKey {
                 optional_text(&mut settings.session_dir, raw);
                 Ok(())
             }
-            SettingKey::Store => optional_choice(&mut settings.store, raw, &STORE_BACKENDS, "store"),
-            SettingKey::Reflector => optional_choice(&mut settings.reflector, raw, &REFLECTORS, "reflector"),
-            SettingKey::Planner => optional_choice(&mut settings.planner, raw, &PLANNERS, "planner"),
+            SettingKey::Store => {
+                optional_choice(&mut settings.store, raw, &STORE_BACKENDS, "store")
+            }
+            SettingKey::Reflector => {
+                optional_choice(&mut settings.reflector, raw, &REFLECTORS, "reflector")
+            }
+            SettingKey::Planner => {
+                optional_choice(&mut settings.planner, raw, &PLANNERS, "planner")
+            }
             SettingKey::NoSession => flag(&mut settings.no_session, raw),
             SettingKey::Mode => optional_choice(&mut settings.mode, raw, &MODES, "mode"),
+            SettingKey::MemoryEnabled => memory_flag(&mut settings.memory.enabled, raw, false),
+            SettingKey::MemoryAutoWrite => {
+                memory_flag(&mut settings.memory.auto_write_session_daily, raw, true)
+            }
+            SettingKey::MemoryInjectDaily => {
+                memory_flag(&mut settings.memory.inject_daily, raw, true)
+            }
+            SettingKey::MemoryEvalMode => {
+                let mut value = Some(settings.memory.eval_mode.clone());
+                optional_choice(&mut value, raw, &EVAL_MODES, "eval mode")?;
+                settings.memory.eval_mode = value.unwrap_or_else(super::default_eval_mode);
+                Ok(())
+            }
+            SettingKey::MemoryEvalEveryTurns => {
+                let mut value = Some(settings.memory.eval_every_turns);
+                number(&mut value, raw, "eval turns")?;
+                settings.memory.eval_every_turns = value.unwrap_or_else(super::default_eval_every_turns);
+                Ok(())
+            }
+            SettingKey::MemoryInjectTokens | SettingKey::MemoryLongTermTokens => {
+                let mut value = settings.memory.long_term_setting();
+                number(&mut value, raw, "long-term tokens")?;
+                settings.memory.set_long_term_setting(value);
+                Ok(())
+            }
+            SettingKey::MemorySessionTokens => {
+                let mut value = Some(settings.memory.session_tokens);
+                number(&mut value, raw, "session tokens")?;
+                settings.memory.session_tokens = value.unwrap_or_else(super::default_session_tokens);
+                Ok(())
+            }
+            SettingKey::MemoryDailyTokens => {
+                let mut value = Some(settings.memory.daily_tokens);
+                number(&mut value, raw, "daily tokens")?;
+                settings.memory.daily_tokens = value.unwrap_or_else(super::default_daily_tokens);
+                Ok(())
+            }
+            SettingKey::MemoryDaysToInject => {
+                let mut value = Some(settings.memory.days_to_inject);
+                number(&mut value, raw, "days to inject")?;
+                settings.memory.days_to_inject = value.unwrap_or_else(super::default_days_to_inject);
+                Ok(())
+            }
+            SettingKey::MemoryInjectChars => {
+                let mut value = Some(settings.memory.inject_chars);
+                number(&mut value, raw, "inject chars")?;
+                settings.memory.inject_chars = value.unwrap_or(super::DEFAULT_INJECT_CHARS);
+                // The character budget only takes effect when no token budget
+                // is set, so writing it clears the two that outrank it.
+                settings.memory.inject_tokens = None;
+                settings.memory.long_term_tokens = None;
+                Ok(())
+            }
             SettingKey::Theme => {
                 optional_text(&mut settings.theme, raw);
                 Ok(())
@@ -665,7 +791,10 @@ fn set_profile(settings: &mut Settings, raw: &str) -> Result<()> {
 }
 
 fn optional_list(value: &Option<Vec<String>>) -> String {
-    value.as_ref().map(|items| items.join(",")).unwrap_or_default()
+    value
+        .as_ref()
+        .map(|items| items.join(","))
+        .unwrap_or_default()
 }
 
 fn optional_flag(value: Option<bool>) -> String {
@@ -692,6 +821,17 @@ fn flag(target: &mut Option<bool>, raw: &str) -> Result<()> {
         "" => None,
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),
+        _ => bail!("{raw}: expected true or false"),
+    };
+    Ok(())
+}
+
+/// A plain `bool` (no "unset" state): an empty value restores `default`.
+fn memory_flag(target: &mut bool, raw: &str, default: bool) -> Result<()> {
+    *target = match raw.trim().to_ascii_lowercase().as_str() {
+        "" => default,
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
         _ => bail!("{raw}: expected true or false"),
     };
     Ok(())
@@ -827,8 +967,14 @@ fn component_limits_text(settings: &Settings) -> String {
         .map(|(id, limit)| {
             format!(
                 "{id}:{}:{}",
-                limit.instances.map(|value| value.to_string()).unwrap_or_default(),
-                limit.memory_mb.map(|value| value.to_string()).unwrap_or_default()
+                limit
+                    .instances
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                limit
+                    .memory_mb
+                    .map(|value| value.to_string())
+                    .unwrap_or_default()
             )
         })
         .collect::<Vec<_>>()
@@ -880,9 +1026,110 @@ mod tests {
                 "10.0.0.0/8".to_string()
             ])
         );
-        assert_eq!(SettingKey::AllowHosts.get(&settings), "example.com,*.internal,10.0.0.0/8");
+        assert_eq!(
+            SettingKey::AllowHosts.get(&settings),
+            "example.com,*.internal,10.0.0.0/8"
+        );
         SettingKey::AllowHosts.set(&mut settings, "").unwrap();
         assert_eq!(settings.allow_hosts, None);
+    }
+
+    #[test]
+    fn memory_keys_round_trip_and_keep_their_defaults() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            SettingKey::MemoryEvalMode.get(&settings),
+            settings.memory.eval_mode
+        );
+        SettingKey::MemoryEvalMode
+            .set(&mut settings, "turn")
+            .unwrap();
+        assert_eq!(settings.memory.eval_mode, "turn");
+        SettingKey::MemoryEvalMode.set(&mut settings, "sometimes").unwrap_err();
+        // An empty value restores the default instead of clearing a `bool`.
+        SettingKey::MemoryEvalMode.set(&mut settings, "").unwrap();
+        assert_eq!(settings.memory.eval_mode, Settings::default().memory.eval_mode);
+
+        SettingKey::MemoryEvalEveryTurns
+            .set(&mut settings, "5")
+            .unwrap();
+        assert_eq!(settings.memory.eval_every_turns, 5);
+        SettingKey::MemorySessionTokens
+            .set(&mut settings, "700")
+            .unwrap();
+        assert_eq!(settings.memory.session_tokens, 700);
+        assert_eq!(SettingKey::MemorySessionTokens.get(&settings), "700");
+        SettingKey::MemoryDailyTokens.set(&mut settings, "900").unwrap();
+        assert_eq!(settings.memory.daily_tokens, 900);
+        SettingKey::MemoryDaysToInject.set(&mut settings, "4").unwrap();
+        assert_eq!(settings.memory.days_to_inject, 4);
+        // The long-term budget has an "unset" state.
+        SettingKey::MemoryLongTermTokens
+            .set(&mut settings, "1200")
+            .unwrap();
+        assert_eq!(settings.memory.long_term_tokens, Some(1200));
+        SettingKey::MemoryLongTermTokens.set(&mut settings, "").unwrap();
+        assert_eq!(settings.memory.long_term_tokens, None);
+
+        // One budget, two names: either key writes both spellings, and either
+        // key reads the number back, so setting one cannot leave the other
+        // silently in charge.
+        SettingKey::MemoryInjectTokens.set(&mut settings, "1500").unwrap();
+        assert_eq!(settings.memory.long_term_tokens, Some(1500));
+        assert_eq!(settings.memory.inject_tokens, Some(1500));
+        assert_eq!(SettingKey::MemoryLongTermTokens.get(&settings), "1500");
+        assert_eq!(settings.memory.budget_tokens(), 1500);
+        SettingKey::MemoryLongTermTokens.set(&mut settings, "2000").unwrap();
+        assert_eq!(SettingKey::MemoryInjectTokens.get(&settings), "2000");
+        SettingKey::MemoryInjectTokens.set(&mut settings, "").unwrap();
+        assert_eq!(settings.memory.long_term_setting(), None);
+
+        // The legacy character budget is settable too, and writing it clears
+        // the two token budgets that outrank it — otherwise the row would
+        // accept a number that changes nothing.
+        SettingKey::MemoryInjectChars.set(&mut settings, "8000").unwrap();
+        assert_eq!(settings.memory.inject_chars, 8000);
+        assert_eq!(settings.memory.inject_tokens, None);
+        assert_eq!(settings.memory.long_term_tokens, None);
+        assert_eq!(settings.memory.budget_tokens(), 2000);
+        assert_eq!(SettingKey::MemoryInjectChars.get(&settings), "8000");
+        SettingKey::MemoryInjectTokens.set(&mut settings, "1200").unwrap();
+        assert_eq!(settings.memory.budget_tokens(), 1200);
+
+        SettingKey::MemoryEnabled.set(&mut settings, "on").unwrap();
+        assert!(settings.memory.enabled);
+        asserting_bool_defaults(&mut settings);
+    }
+
+    fn asserting_bool_defaults(settings: &mut Settings) {
+        let defaults = Settings::default().memory;
+        SettingKey::MemoryEnabled.set(settings, "").unwrap();
+        assert_eq!(settings.memory.enabled, defaults.enabled);
+        SettingKey::MemoryAutoWrite.set(settings, "no").unwrap();
+        assert!(!settings.memory.auto_write_session_daily);
+        SettingKey::MemoryAutoWrite.set(settings, "").unwrap();
+        assert_eq!(
+            settings.memory.auto_write_session_daily,
+            defaults.auto_write_session_daily
+        );
+        SettingKey::MemoryInjectDaily.set(settings, "no").unwrap();
+        assert!(!settings.memory.inject_daily);
+        SettingKey::MemoryInjectDaily.set(settings, "").unwrap();
+        assert_eq!(settings.memory.inject_daily, defaults.inject_daily);
+    }
+
+    #[test]
+    fn memory_is_its_own_panel_page() {
+        let keys = SettingKey::in_group(Group::Memory);
+        assert_eq!(keys.len(), 11);
+        assert!(keys.contains(&SettingKey::MemoryEnabled));
+        assert!(keys.contains(&SettingKey::MemoryInjectDaily));
+        assert!(keys.contains(&SettingKey::MemorySessionTokens));
+        // The extractor is the evaluator now, so there is exactly one switch
+        // for "ask the model what to remember".
+        assert!(SettingKey::parse("memory-extract").is_none());
+        assert_eq!(SettingKey::MemoryEnabled.group(), Group::Memory);
+        assert_eq!(Group::Memory.title(), "Memory");
     }
 
     #[test]
@@ -913,7 +1160,11 @@ mod tests {
             SettingKey::ComponentLimits.get(&settings),
             "wt.cve::512,wt.recon::,wt.sqlmap:2:256"
         );
-        assert!(SettingKey::ComponentLimits.set(&mut settings, "wt.x:1:2:3").is_err());
+        assert!(
+            SettingKey::ComponentLimits
+                .set(&mut settings, "wt.x:1:2:3")
+                .is_err()
+        );
     }
 
     #[test]

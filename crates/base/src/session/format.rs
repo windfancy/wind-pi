@@ -13,10 +13,7 @@ use crate::types::{Message, now_millis};
 /// Prefix of a compaction summary message.
 pub const SUMMARY_PREFIX: &str = "Summary of earlier conversation:";
 
-pub fn branch_of<'a>(
-    entries: &'a [SessionEntry],
-    leaf: Option<&str>,
-) -> Vec<&'a SessionEntry> {
+pub fn branch_of<'a>(entries: &'a [SessionEntry], leaf: Option<&str>) -> Vec<&'a SessionEntry> {
     let by_id: HashMap<&str, &SessionEntry> = entries
         .iter()
         .map(|entry| (entry.id.as_str(), entry))
@@ -175,8 +172,22 @@ pub fn session_id() -> String {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
     )
 }
 
@@ -217,10 +228,7 @@ pub fn local_parts() -> Option<(i64, u32, u32, u32, u32, u32)> {
 /// Local wall clock elsewhere.
 #[cfg(unix)]
 pub fn local_parts() -> Option<(i64, u32, u32, u32, u32, u32)> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs() as libc::time_t;
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as libc::time_t;
     let mut time: libc::tm = unsafe { std::mem::zeroed() };
     let result = unsafe { libc::localtime_r(&seconds, &mut time) };
     if result.is_null() {
@@ -285,7 +293,10 @@ pub fn iso_to_ms(text: &str) -> Option<i64> {
     let seconds_part = time_parts.next()?;
     let (second, millis): (i64, i64) = match seconds_part.split_once('.') {
         Some((second, fraction)) => {
-            let millis = format!("{fraction:0<3}").chars().take(3).collect::<String>();
+            let millis = format!("{fraction:0<3}")
+                .chars()
+                .take(3)
+                .collect::<String>();
             (second.parse().ok()?, millis.parse().ok()?)
         }
         None => (seconds_part.parse().ok()?, 0),
@@ -316,11 +327,7 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
-    let month_prime = if month > 2 {
-        month - 3
-    } else {
-        month + 9
-    } as i64;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 } as i64;
     let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
@@ -383,7 +390,10 @@ pub fn entry_summary(data: &EntryData) -> String {
             format!("replanned ({}): {}", reason, plan.objective)
         }
         EntryData::PlanAnalysis { analysis } => {
-            format!("analysis: {} done criteria", analysis.definition_of_done.len())
+            format!(
+                "analysis: {} done criteria",
+                analysis.definition_of_done.len()
+            )
         }
         EntryData::PlanVerdict { verdict } => format!(
             "verdict: {:.0}% complete, {:.0}% checks passed",
@@ -391,7 +401,10 @@ pub fn entry_summary(data: &EntryData) -> String {
             verdict.pass_rate() * 100.0
         ),
         EntryData::PlanGoalOutcome { outcome } => {
-            format!("goal: {}", serde_json::to_string(outcome).unwrap_or_default())
+            format!(
+                "goal: {}",
+                serde_json::to_string(outcome).unwrap_or_default()
+            )
         }
     }
 }

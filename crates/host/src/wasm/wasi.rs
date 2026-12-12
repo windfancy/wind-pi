@@ -103,15 +103,18 @@ impl io::poll::Host for HostState {
 
 impl random::random::Host for HostState {
     fn get_random_bytes(&mut self, len: u64) -> Result<Vec<u8>, wasmtime::Error> {
-        let n = usize::try_from(len).map_err(|_| wasmtime::Error::msg("random length too large"))?;
+        let n =
+            usize::try_from(len).map_err(|_| wasmtime::Error::msg("random length too large"))?;
         let mut buf = vec![0u8; n];
-        getrandom::getrandom(&mut buf).map_err(|e| wasmtime::Error::msg(format!("getrandom: {e}")))?;
+        getrandom::getrandom(&mut buf)
+            .map_err(|e| wasmtime::Error::msg(format!("getrandom: {e}")))?;
         Ok(buf)
     }
 
     fn get_random_u64(&mut self) -> Result<u64, wasmtime::Error> {
         let mut buf = [0u8; 8];
-        getrandom::getrandom(&mut buf).map_err(|e| wasmtime::Error::msg(format!("getrandom: {e}")))?;
+        getrandom::getrandom(&mut buf)
+            .map_err(|e| wasmtime::Error::msg(format!("getrandom: {e}")))?;
         Ok(u64::from_le_bytes(buf))
     }
 }
@@ -152,7 +155,9 @@ impl cli::exit::Host for HostState {
     }
 
     fn exit_with_code(&mut self, code: u8) -> Result<(), wasmtime::Error> {
-        Err(wasmtime::Error::msg(format!("组件调用了 wasi:cli/exit-with-code({code})")))
+        Err(wasmtime::Error::msg(format!(
+            "组件调用了 wasi:cli/exit-with-code({code})"
+        )))
     }
 }
 
@@ -191,25 +196,19 @@ impl cli::terminal_output::HostTerminalOutput for HostState {
 }
 
 impl cli::terminal_stdin::Host for HostState {
-    fn get_terminal_stdin(
-        &mut self,
-    ) -> Result<Option<Resource<TerminalInput>>, wasmtime::Error> {
+    fn get_terminal_stdin(&mut self) -> Result<Option<Resource<TerminalInput>>, wasmtime::Error> {
         Ok(None)
     }
 }
 
 impl cli::terminal_stdout::Host for HostState {
-    fn get_terminal_stdout(
-        &mut self,
-    ) -> Result<Option<Resource<TerminalOutput>>, wasmtime::Error> {
+    fn get_terminal_stdout(&mut self) -> Result<Option<Resource<TerminalOutput>>, wasmtime::Error> {
         Ok(None)
     }
 }
 
 impl cli::terminal_stderr::Host for HostState {
-    fn get_terminal_stderr(
-        &mut self,
-    ) -> Result<Option<Resource<TerminalOutput>>, wasmtime::Error> {
+    fn get_terminal_stderr(&mut self) -> Result<Option<Resource<TerminalOutput>>, wasmtime::Error> {
         Ok(None)
     }
 }

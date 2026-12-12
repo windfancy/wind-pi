@@ -57,12 +57,14 @@ pub async fn run_turn(
             })
         })
         .collect();
-    let mut stream = provider.start(&ProviderRequest {
-        model: request.model.clone(),
-        messages: request.messages.clone(),
-        system_prompt: String::new(),
-        tools: tool_list.to_string(),
-    }).await?;
+    let mut stream = provider
+        .start(&ProviderRequest {
+            model: request.model.clone(),
+            messages: request.messages.clone(),
+            system_prompt: String::new(),
+            tools: tool_list.to_string(),
+        })
+        .await?;
 
     let mut outcome = TurnOutcome::default();
     let mut calls = Vec::new();
@@ -87,13 +89,15 @@ pub async fn run_turn(
         let arguments = call.arguments.clone();
         let tier = Tier(tools.risk(&call.name) as u8);
         let reply = match gate.admit(&call.name, tier, &arguments) {
-            Admission::Allow => tools
-                .call(&ToolCall {
-                    id: call.id.clone(),
-                    arguments,
-                    arguments_error: None,
-                })
-                .await?,
+            Admission::Allow => {
+                tools
+                    .call(&ToolCall {
+                        id: call.id.clone(),
+                        arguments,
+                        arguments_error: None,
+                    })
+                    .await?
+            }
             Admission::Deny { reason, .. } => ToolReply {
                 content: reason,
                 is_error: true,
@@ -164,7 +168,10 @@ mod tests {
         fn models(&self, _base_url: &str) -> Vec<crate::ports::provider::ModelInfo> {
             Vec::new()
         }
-        fn start<'a>(&'a self, _request: &'a ProviderRequest) -> crate::ports::provider::StartFuture<'a> {
+        fn start<'a>(
+            &'a self,
+            _request: &'a ProviderRequest,
+        ) -> crate::ports::provider::StartFuture<'a> {
             Box::pin(async move {
                 let batches = std::mem::take(&mut *self.batches.lock().expect("script lock"));
                 Ok(Box::new(ScriptedStream { batches }) as Box<dyn ChunkStream>)
@@ -225,8 +232,7 @@ mod tests {
         }
         fn call<'a>(&'a self, call: &'a ToolCall) -> ToolFuture<'a> {
             Box::pin(async move {
-                self.calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(ToolReply {
                     content: format!("echo:{}", call.arguments),
                     is_error: false,
@@ -290,7 +296,9 @@ mod tests {
         let provider = Scripted::new(vec![text("hello")]);
         let tools = FakeTool::default();
         let grants = NoGrants;
-        let outcome = run_turn(&provider, &tools, &gate(&grants, None), &request()).await.unwrap();
+        let outcome = run_turn(&provider, &tools, &gate(&grants, None), &request())
+            .await
+            .unwrap();
         assert_eq!(outcome.text, "hello");
         assert!(outcome.tools.is_empty());
         assert_eq!(tools.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -301,7 +309,9 @@ mod tests {
         let provider = Scripted::new(vec![tool_call("call_1", "echo")]);
         let tools = FakeTool::default();
         let grants = NoGrants;
-        let outcome = run_turn(&provider, &tools, &gate(&grants, None), &request()).await.unwrap();
+        let outcome = run_turn(&provider, &tools, &gate(&grants, None), &request())
+            .await
+            .unwrap();
         assert_eq!(tools.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(outcome.tools.len(), 1);
         assert_eq!(outcome.tools[0].call_id, "call_1");
@@ -316,8 +326,14 @@ mod tests {
         let grants = NoGrants;
         let policy = Ceiling { limit: 0 };
         let gate = Gate::new(&policy, &grants, None);
-        let outcome = run_turn(&provider, &tools, &gate, &request()).await.unwrap();
-        assert_eq!(tools.calls.load(std::sync::atomic::Ordering::SeqCst), 0, "the tool must not run");
+        let outcome = run_turn(&provider, &tools, &gate, &request())
+            .await
+            .unwrap();
+        assert_eq!(
+            tools.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the tool must not run"
+        );
         assert!(outcome.tools[0].reply.is_error);
         assert!(
             outcome.tools[0].reply.content.contains("--allow-risk"),
@@ -334,7 +350,9 @@ mod tests {
         let panel = Panel(Decision::Deny);
         let policy = Ceiling { limit: 0 };
         let gate = Gate::new(&policy, &grants, Some(&panel));
-        let outcome = run_turn(&provider, &tools, &gate, &request()).await.unwrap();
+        let outcome = run_turn(&provider, &tools, &gate, &request())
+            .await
+            .unwrap();
         assert_eq!(tools.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(outcome.tools[0].reply.content.contains("do not retry"));
     }
@@ -350,7 +368,9 @@ mod tests {
         ]);
         let tools = FakeTool::default();
         let grants = NoGrants;
-        let outcome = run_turn(&provider, &tools, &gate(&grants, None), &request()).await.unwrap();
+        let outcome = run_turn(&provider, &tools, &gate(&grants, None), &request())
+            .await
+            .unwrap();
         assert_eq!(outcome.text, "ab");
     }
 
@@ -368,7 +388,9 @@ mod tests {
         ]]);
         let tools = FakeTool::default();
         let grants = NoGrants;
-        let error = run_turn(&provider, &tools, &gate(&grants, None), &request()).await.unwrap_err();
+        let error = run_turn(&provider, &tools, &gate(&grants, None), &request())
+            .await
+            .unwrap_err();
         assert!(error.contains("not JSON"), "{error}");
     }
 
@@ -379,13 +401,18 @@ mod tests {
             fn models(&self, _base_url: &str) -> Vec<crate::ports::provider::ModelInfo> {
                 Vec::new()
             }
-            fn start<'a>(&'a self, _request: &'a ProviderRequest) -> crate::ports::provider::StartFuture<'a> {
+            fn start<'a>(
+                &'a self,
+                _request: &'a ProviderRequest,
+            ) -> crate::ports::provider::StartFuture<'a> {
                 Box::pin(async move { Err("connection refused".to_string()) })
             }
         }
         let tools = FakeTool::default();
         let grants = NoGrants;
-        let error = run_turn(&Broken, &tools, &gate(&grants, None), &request()).await.unwrap_err();
+        let error = run_turn(&Broken, &tools, &gate(&grants, None), &request())
+            .await
+            .unwrap_err();
         assert_eq!(error, "connection refused");
     }
 }

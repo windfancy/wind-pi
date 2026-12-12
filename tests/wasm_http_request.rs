@@ -26,11 +26,7 @@ async fn http_request_sends_custom_method_and_headers() {
     let components = work_dir().join("components");
     std::fs::create_dir_all(&components).unwrap();
     std::fs::copy(&source, components.join("wt.web.wasm")).unwrap();
-    let registry = ToolRegistry::new(load_components(
-        &components,
-        work_dir(),
-        &Scope::default(),
-    ));
+    let registry = ToolRegistry::new(load_components(&components, work_dir(), &Scope::default()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -38,8 +34,11 @@ async fn http_request_sends_custom_method_and_headers() {
         let (mut stream, _) = listener.accept().unwrap();
         let mut buffer = [0u8; 4096];
         let read = stream.read(&mut buffer).unwrap_or(0);
-        tx.send(String::from_utf8_lossy(&buffer[..read]).to_string()).unwrap();
-        let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody");
+        tx.send(String::from_utf8_lossy(&buffer[..read]).to_string())
+            .unwrap();
+        let _ = stream.write_all(
+            b"HTTP/1.1 201 Created\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+        );
     });
     let context = ToolContext::new(".");
     let output = registry
@@ -58,6 +57,9 @@ async fn http_request_sends_custom_method_and_headers() {
     assert!(output.text.contains("201"), "{}", output.text);
     let request = rx.recv().unwrap();
     assert!(request.starts_with("PUT /cb"), "{request}");
-    assert!(request.to_ascii_lowercase().contains("x-test: yes"), "{request}");
+    assert!(
+        request.to_ascii_lowercase().contains("x-test: yes"),
+        "{request}"
+    );
     assert!(request.ends_with("payload"), "{request}");
 }

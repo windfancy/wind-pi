@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
 use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::Mutex;
@@ -29,21 +31,22 @@ use windows_sys::Win32::Foundation::HANDLE;
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
     CONSOLE_FONT_INFOEX, COORD, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT,
-    ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE, GetConsoleCP,
-    GetConsoleMode, GetConsoleOutputCP, GetCurrentConsoleFontEx, GetStdHandle, STD_INPUT_HANDLE,
-    STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP, SetCurrentConsoleFontEx,
+    ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE,
+    ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP,
+    GetCurrentConsoleFontEx, GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP,
+    SetConsoleMode, SetConsoleOutputCP, SetCurrentConsoleFontEx,
 };
 
-use wind_pi_feat::agent::summary::summarize_call;
-use wind_pi_feat::agent::{AgentConfig, AgentContext, AgentListener, run_agent_loop};
+use serde_json::Value;
 use wind_pi_base::ai::AnyProvider;
 use wind_pi_base::ai::types::{AssistantMessage, Message, ToolCall, now_millis};
 use wind_pi_base::config::Config;
-use wind_pi_kern::ports::channel::{ChannelPort, UiEvent as PortEvent};
 use wind_pi_base::session::SessionManager;
 use wind_pi_base::settings::Settings;
-use serde_json::Value;
 use wind_pi_base::tools::{ApprovalHandle, QuestionHandle, ToolOutput, ToolRegistry};
+use wind_pi_feat::agent::summary::summarize_call;
+use wind_pi_feat::agent::{AgentConfig, AgentContext, AgentListener, run_agent_loop};
+use wind_pi_kern::ports::channel::{ChannelPort, UiEvent as PortEvent};
 
 use app::{Action, App, RestoredSession, UiEvent};
 use channel::{RenderEvent, TuiChannel};
@@ -113,6 +116,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
         faces: faces.clone(),
         reflector: config.reflector,
         startup_planner: config.planner,
+        eval_in_flight: Arc::new(AtomicBool::new(false)),
         ui_tx,
     };
     let initial_font = settings.font_size;
@@ -146,12 +150,6 @@ pub async fn run(input: TuiSession) -> Result<()> {
         app.open_settings();
         app.settings_field = 2;
         app.settings_error = Some("Set an API key to start. Enter saves, Esc closes.".to_string());
-    }
-    if matches!(config.session, wind_pi_base::config::SessionChoice::Resume)
-        && let Ok(sessions) = store.list(&config.cwd.to_string_lossy())
-        && sessions.len() > 1
-    {
-        app.open_resume_panel(sessions);
     }
     // Components are explicit now: only `/plusin load` registers a plugin.
     // The old directory watcher would violate that contract, so it is gone.
@@ -213,9 +211,17 @@ pub async fn run(input: TuiSession) -> Result<()> {
     // moved.
     let mut redraw = true;
     let mut last_takeover = Instant::now();
+    // The elapsed readout is the only thing that changes without an event.
+    // Remembering the second it last showed lets the tick repaint once per
+    // second instead of once per tick: the tick is a state check, not a frame.
+    let mut shown_elapsed: Option<u64> = None;
     loop {
         if redraw {
             terminal.apply_font(app.settings.font_size)?;
+            // Spend the request before drawing rather than after: a change made
+            // while this frame is being built has to survive to the next pass,
+            // not be cancelled by the frame it arrived during.
+            app.take_paint();
             terminal.draw(&mut app)?;
             redraw = false;
         }
@@ -367,6 +373,43 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 Err(error) => app.push_error(format!("memory: {error:#}")),
                             }
                         }
+                        Action::MemorySetEnabled(on) => {
+                            match app.memory.set_enabled(on) {
+                                Ok(switch) => {
+                                    if switch.changed {
+                                        // The section is part of the system
+                                        // prompt, so it has to be rebuilt: a
+                                        // switch that only flipped a flag would
+                                        // take effect one prompt too late.
+                                        rebuild_prompt(&mut app, &mut session_state, &config);
+                                    }
+                                    let mut message =
+                                        format!("memory {}", if on { "on" } else { "off" });
+                                    if switch.read {
+                                        message.push_str(&format!(
+                                            "; {} fact(s) loaded",
+                                            app.memory.entries().len()
+                                        ));
+                                    }
+                                    if !switch.changed {
+                                        message.push_str(" (no change)");
+                                    }
+                                    app.push_notice(message);
+                                }
+                                Err(error) => app.push_error(format!("memory: {error:#}")),
+                            }
+                            app.mark_dirty();
+                        }
+                        Action::MemoryEdit { id, text } => {
+                            match app.memory.edit(&id, &text) {
+                                Ok(None) => app.push_notice(format!("no memory entry {id}")),
+                                Ok(Some(entry)) => {
+                                    rebuild_prompt(&mut app, &mut session_state, &config);
+                                    app.push_notice(format!("edited [{}] {}", entry.id, entry.text));
+                                }
+                                Err(error) => app.push_error(format!("memory: {error:#}")),
+                            }
+                        }
                         Action::MemoryAccept(id) => {
                             let result = if id == "all" {
                                 app.memory.accept_all().map(|accepted| accepted.len())
@@ -418,6 +461,73 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 Err(error) => app.push_error(format!("memory: {error:#}")),
                             }
                         }
+                        Action::MemoryEditFile { path, json } => {
+                            let before = std::fs::read_to_string(&path).unwrap_or_default();
+                            if let Err(error) = terminal.suspend() {
+                                app.push_error(format!("could not release the terminal: {error}"));
+                            } else {
+                                gate.park();
+                                let edited = editor::edit(&before);
+                                gate.unpark();
+                                while key_rx.try_recv().is_ok() {}
+                                terminal.resume(app.settings.font_size)?;
+                                redraw = true;
+                                match edited {
+                                    Ok(text) if text == before => {
+                                        app.push_notice("no changes".to_string());
+                                    }
+                                    Ok(text) => {
+                                        // An L1 edit is JSON: a broken brace would
+                                        // silently drop the summary on the next
+                                        // load, so it is refused before writing.
+                                        if json
+                                            && serde_json::from_str::<
+                                                wind_pi_feat::memory::SessionMemory,
+                                            >(&text)
+                                            .is_err()
+                                        {
+                                            app.push_error(format!(
+                                                "{}: not a valid session summary, nothing written",
+                                                path.display()
+                                            ));
+                                        } else {
+                                            match std::fs::write(&path, &text) {
+                                                Ok(()) => app.push_notice(format!(
+                                                    "wrote {}",
+                                                    path.display()
+                                                )),
+                                                Err(error) => app.push_error(format!(
+                                                    "could not write {}: {error}",
+                                                    path.display()
+                                                )),
+                                            }
+                                        }
+                                    }
+                                    Err(error) => app.push_error(error),
+                                }
+                            }
+                        }
+                        Action::RecallMemory(query) => {
+                            app.recall_query = Some(query);
+                            app.recall_inject = true;
+                            rebuild_prompt(&mut app, &mut session_state, &config);
+                            app.push_notice(
+                                "recalled: the next request carries this session's summary \
+                                 and the recent day summaries"
+                                    .to_string(),
+                            );
+                        }
+                        Action::MemoryEvalNow => {
+                            if app.running {
+                                app.push_error(
+                                    "wait for the current task to finish, then /memory eval-now"
+                                        .to_string(),
+                                );
+                            } else {
+                                spawn_task_evaluation(&app, &session_state, true, true).await;
+                                app.push_notice("memory evaluation requested".to_string());
+                            }
+                        }
                         Action::McpReload => {
                             let config_dir = Settings::default_path()
                                 .parent()
@@ -467,8 +577,9 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                     app.set_resources(resources);
                                     // Project memory belongs to the directory,
                                     // so moving to another checkout loads that
-                                    // checkout's facts.
-                                    app.set_memory(load_memory(&config, &dir));
+                                    // checkout's facts — with the switch as it was.
+                                    let memory_was_on = !app.memory.is_disabled();
+                                    app.set_memory(reload_memory(&config, &dir, memory_was_on));
                                     let context_files = if config.no_context_files {
                                         Vec::new()
                                     } else {
@@ -490,7 +601,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                         &app.resources,
                                         &session_state.tools,
                                         &app.memory,
-                                        app.settings.memory.inject_chars,
+                                        app.settings.memory.budget_tokens(),
                                         app.recall_query.as_deref(),
                                         app.settings.context_budget(),
                                     );
@@ -603,11 +714,11 @@ pub async fn run(input: TuiSession) -> Result<()> {
                         }
                         Action::NewSession => {
                             // The session is ending, which is the moment memory
-                            // is for: ask what is worth keeping before the
-                            // transcript is dropped. It runs in the background
-                            // and only stages candidates.
-                            let ending = session_state.context.lock().await.messages.clone();
-                            spawn_memory_extraction(&app, &session_state, ending, memory_source(&app));
+                            // is for: evaluate what is worth keeping before the
+                            // transcript is dropped. Forced: the next session
+                            // resets the cursor, so this is the last chance to
+                            // read these messages.
+                            spawn_task_evaluation(&app, &session_state, true, true).await;
                             if session_state.session.is_some() {
                                 match SessionManager::create_with(
                                     session_state.store.clone(),
@@ -637,11 +748,6 @@ pub async fn run(input: TuiSession) -> Result<()> {
                             let session = session_state.session.clone();
                             let compaction = app.settings.compaction.clone();
                             let ui_tx = session_state.ui_tx.clone();
-                            // Compaction is the second natural boundary: the
-                            // older turns are about to become a summary, and the
-                            // summary loses exactly what memory should keep.
-                            let extract = !app.memory.is_disabled() && app.settings.memory.extract;
-                            let source = memory_source(&app);
                             tokio::spawn(async move {
                                 let mut guard = context.lock().await;
                                 let result = wind_pi_base::compaction::compact_now(
@@ -660,25 +766,12 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                         )
                                     })
                                     .map_err(|error| format!("{error:#}"));
-                                // The transcript is needed for the extraction,
-                                // but the lock is not: holding it through a
-                                // provider call would stall the next prompt.
-                                let compacted = guard.messages.clone();
                                 drop(guard);
+                                // The older turns are gone, and with them the
+                                // facts only they carried: the event loop runs
+                                // one evaluation on the compacted transcript as
+                                // soon as this lands.
                                 let _ = ui_tx.send(UiEvent::CompactionDone(message));
-                                if extract {
-                                    let candidates = wind_pi_feat::memory::extract(
-                                        &*provider,
-                                        &model,
-                                        &compacted,
-                                        &source,
-                                        wind_pi_feat::memory::MemoryScope::Project,
-                                    )
-                                    .await;
-                                    let _ = ui_tx.send(UiEvent::MemoryExtracted(
-                                        candidates.map_err(|error| format!("{error:#}")),
-                                    ));
-                                }
                             });
                         }
                         Action::Shell(command) => {
@@ -701,7 +794,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                     .await;
                                 let message = Message::User {
                                     content: format!("
-{}", output.text),
+        {}", output.text),
                                     images: Vec::new(),
                                     timestamp: now_millis(),
                                 };
@@ -844,6 +937,40 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                 }
                             }
                         }
+                        Action::SessionSwitch(reference) => {
+                            if session_state.session.is_none() {
+                                app.push_notice("sessions are disabled (--no-session)");
+                            } else {
+                                match switch_target(
+                                    session_state.store.as_ref(),
+                                    &session_state.cwd.to_string_lossy(),
+                                    &reference,
+                                ) {
+                                    Ok((id, path)) => {
+                                        let current =
+                                            session_state.session.as_ref().map(|session| {
+                                                session
+                                                    .lock()
+                                                    .expect("session lock")
+                                                    .id()
+                                                    .to_string()
+                                            });
+                                        if current.as_deref() == Some(id.as_str()) {
+                                            app.push_notice(format!("already in session {id}"));
+                                        } else {
+                                            resume_session(
+                                                &mut app,
+                                                &mut session_state,
+                                                &config,
+                                                path,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    Err(error) => app.push_error(error),
+                                }
+                            }
+                        }
                         Action::Import(source) => {
                             let imported = SessionManager::open(std::path::Path::new(&source))
                                 .and_then(|origin| {
@@ -869,7 +996,7 @@ pub async fn run(input: TuiSession) -> Result<()> {
                                         &app.resources,
                                         &session_state.tools,
                                         &app.memory,
-                                        app.settings.memory.inject_chars,
+                                        app.settings.memory.budget_tokens(),
                                         app.recall_query.as_deref(),
                                         app.settings.context_budget(),
                                     );
@@ -1031,12 +1158,48 @@ pub async fn run(input: TuiSession) -> Result<()> {
                 }
             }
             ui_event = ui_rx.recv() => {
+                // Agent events do not repaint on their own. They mark the screen
+                // dirty and the tick below spends that request, so a model that
+                // streams a thousand deltas a second costs ten frames, not a
+                // thousand full transcript re-layouts.
                 if let Some(ui_event) = ui_event {
+                    // The successful end of a prompt is the "task finished"
+                    // boundary. Evaluate memory here, where settings, the
+                    // store and the current session are all in scope. A turn
+                    // that still has tool calls coming is a mid-run boundary:
+                    // `eval_mode = turn` evaluates there, `task` waits.
+                    match &ui_event {
+                        UiEvent::PromptDone(Ok(())) => {
+                            spawn_task_evaluation(&app, &session_state, false, true).await;
+                        }
+                        // Compaction drops the older turns, so it is also a
+                        // boundary: evaluate the compacted transcript now, while
+                        // the facts are still in it. Forced, because the turns
+                        // the window would have carried are about to be
+                        // replaced by the summary.
+                        UiEvent::CompactionDone(Ok(_)) => {
+                            spawn_task_evaluation(&app, &session_state, true, true).await;
+                        }
+                        UiEvent::AssistantMessage {
+                            has_tool_calls: true,
+                            ..
+                        } if wind_pi_feat::memory::eval::EvalMode::parse(
+                            &app.settings.memory.eval_mode,
+                        ) == wind_pi_feat::memory::eval::EvalMode::Turn =>
+                        {
+                            spawn_task_evaluation(&app, &session_state, false, false).await;
+                        }
+                        _ => {}
+                    }
                     app.handle_ui_event(ui_event);
                 }
             }
-            // The elapsed-time readout is the only thing that changes without
-            // an event, so a tick only redraws while a turn is running.
+            // The tick is a state check, not a frame: it repairs the console
+            // input mode and moves the elapsed readout on, and it only pays
+            // for a repaint when one of those two actually changed something.
+            // Deriving the repaint from `app.running` instead made the prompt
+            // box repaint ten times a second for the whole turn, which moved
+            // the terminal cursor and reset its blink at the same rate.
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                 // The console input mode is window state shared with every
                 // other process attached to it, and a mode that puts echo,
@@ -1044,7 +1207,10 @@ pub async fn run(input: TuiSession) -> Result<()> {
                 // keyboard look dead. Repairing it on the tick means the next
                 // keystroke lands instead of being swallowed.
                 terminal.assert_input_mode();
-                redraw = app.running;
+                let elapsed = app.running.then(|| app.elapsed_seconds());
+                let ticked = elapsed != shown_elapsed;
+                shown_elapsed = elapsed;
+                redraw = redraw || app.take_paint() || ticked;
                 if last_takeover.elapsed() >= Duration::from_secs(5) {
                     last_takeover = Instant::now();
                     answer_pending_takeover(&mut app, &session_state);
@@ -1140,8 +1306,8 @@ impl TerminalSession {
         // that state survives the process, so it is cleared on entry too.
         let _ = stdout.write_all(REPORTING_OFF.as_bytes());
         let _ = stdout.flush();
-        let terminal =
-            Terminal::new(CrosstermBackend::new(stdout)).context("failed to create the terminal")?;
+        let terminal = Terminal::new(CrosstermBackend::new(stdout))
+            .context("failed to create the terminal")?;
         let mut session = Self {
             terminal,
             #[cfg(windows)]
@@ -1187,8 +1353,9 @@ impl TerminalSession {
         {
             if let Some(size) = size {
                 if std::env::var_os("WT_SESSION").is_some() {
-                    self.font_warning =
-                        Some("font size is managed by Windows Terminal (Ctrl+Plus/Minus or Settings)");
+                    self.font_warning = Some(
+                        "font size is managed by Windows Terminal (Ctrl+Plus/Minus or Settings)",
+                    );
                 } else if self.set_console_font(size) {
                     self.font_warning = None;
                 } else {
@@ -1296,7 +1463,9 @@ impl TerminalSession {
             .terminal
             .backend_mut()
             .write_all(REPORTING_OFF.as_bytes());
-        self.terminal.clear().context("failed to clear the screen")?;
+        self.terminal
+            .clear()
+            .context("failed to clear the screen")?;
         // `apply_font` skips work when the size did not change, and the console
         // it just reclaimed has whatever font the editor left behind.
         self.font_size = None;
@@ -1363,15 +1532,15 @@ fn install_panic_hook() {
 /// without undoing it (panic, killed window) leaves the next run flooded with
 /// pointer events, and a click then starts a terminal-side selection that eats
 /// keystrokes. So the disables are written on entry as well as on exit.
-const REPORTING_OFF: &str =
-    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l";
+const REPORTING_OFF: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l";
 
 /// Everything the interface turns on, turned off again.
 ///
 /// `?2004` (bracketed paste) is enabled on entry, so it belongs to the exit
 /// path and to the panic hook, but not to `REPORTING_OFF`: undoing it on entry
 /// would disable the paste mode that is set right afterwards.
-const TERMINAL_RESET: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l";
+const TERMINAL_RESET: &str =
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l";
 
 /// Lets the interface hand the terminal to a child process.
 ///
@@ -1429,12 +1598,20 @@ fn repaints(event: &Event) -> bool {
 /// every keystroke until Esc. The three raw-mode bits are here for the same
 /// reason: a process that restores echo or line input makes the console buffer
 /// keystrokes until Enter, which looks exactly like a dead keyboard.
+///
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT` is the other way to break the keyboard.
+/// With it on, conhost translates PageUp into `ESC [ 5 ~` KEY_EVENTs instead
+/// of one `VK_PRIOR` event, so crossterm reports Esc followed by three plain
+/// characters: Esc clears the prompt (`Interrupt`) and `[5~` lands in the
+/// input box. The mode belongs to the window, so a child process (PowerShell
+/// in particular) can switch it on mid-run; the 100ms check below puts it back.
 #[cfg(windows)]
 const CONSOLE_BITS_OFF: u32 = ENABLE_ECHO_INPUT
     | ENABLE_LINE_INPUT
     | ENABLE_PROCESSED_INPUT
     | ENABLE_MOUSE_INPUT
-    | ENABLE_QUICK_EDIT_MODE;
+    | ENABLE_QUICK_EDIT_MODE
+    | ENABLE_VIRTUAL_TERMINAL_INPUT;
 
 /// The mode the interface wants: everything as it is, minus `CONSOLE_BITS_OFF`.
 ///
@@ -1446,8 +1623,9 @@ fn tui_console_mode(mode: u32) -> u32 {
     (mode | ENABLE_EXTENDED_FLAGS) & !CONSOLE_BITS_OFF
 }
 
-/// Keeps the console out of quick-edit, echo, and mouse-reporting mode while
-/// the TUI owns it, and restores the mode captured on entry when it drops.
+/// Keeps the console out of quick-edit, echo, mouse-reporting, and VT-input
+/// mode while the TUI owns it, and restores the mode captured on entry when it
+/// drops (with VT input left off; see [`restored_console_mode`]).
 ///
 /// Two things make this fragile enough to need a guard object rather than a
 /// one-shot call. The mode is window state shared by every process attached to
@@ -1503,7 +1681,7 @@ impl ConsoleInputGuard {
     }
 
     /// Re-applies the mode when something else attached to the console put
-    /// echo, line input, mouse reporting or quick-edit back.
+    /// echo, line input, mouse reporting, quick-edit or VT input back.
     fn assert_clean(&mut self) {
         let mut mode = 0u32;
         // SAFETY: `handle` is valid for as long as the guard is alive.
@@ -1518,12 +1696,23 @@ impl ConsoleInputGuard {
     }
 }
 
+/// The mode to hand back when the interface releases the console.
+///
+/// `original` can contain VT input when a child switched it on while the guard
+/// was dropped for `suspend()` and `resume()` captured the mode afterwards.
+/// That bit is never handed back: it makes every special key arrive as
+/// escape-sequence characters in the next client attached to this console.
+#[cfg(windows)]
+fn restored_console_mode(original: u32) -> u32 {
+    original & !ENABLE_VIRTUAL_TERMINAL_INPUT
+}
+
 #[cfg(windows)]
 impl Drop for ConsoleInputGuard {
     fn drop(&mut self) {
         // SAFETY: `handle` is still valid here — `device` is dropped after this
         // method returns — and `original` came from `GetConsoleMode`.
-        let _ = unsafe { SetConsoleMode(self.handle, self.original) };
+        let _ = unsafe { SetConsoleMode(self.handle, restored_console_mode(self.original)) };
     }
 }
 
@@ -1568,20 +1757,29 @@ impl Drop for Utf8Console {
 
 /// Loads the memory store for `cwd`, honouring `--no-memory` and the setting.
 fn load_memory(config: &Config, cwd: &std::path::Path) -> wind_pi_feat::memory::Memory {
-    if config.memory {
-        wind_pi_feat::memory::Memory::load(wind_pi_feat::memory::MemoryPaths::for_cwd(cwd))
-    } else {
-        wind_pi_feat::memory::Memory::disabled()
-    }
+    wind_pi_feat::memory::Memory::for_run(
+        wind_pi_feat::memory::MemoryPaths::for_cwd(cwd),
+        config.memory,
+        config.no_memory,
+    )
 }
 
-/// How a memory entry points back at the session it came from.
-fn memory_source(app: &App) -> String {
-    match &app.session_path {
-        Some(path) => format!("session:{}", path.display()),
-        None => "session:unsaved".to_string(),
+/// Reloads the store for `cwd`, keeping the on/off switch where it was.
+///
+/// `/cd` and `/reload` replace the store, so without this an off store would
+/// come back on.
+fn reload_memory(
+    config: &Config,
+    cwd: &std::path::Path,
+    was_on: bool,
+) -> wind_pi_feat::memory::Memory {
+    let mut memory = load_memory(config, cwd);
+    if was_on && memory.set_enabled(true).is_err() {
+        // `--no-memory` wins over the switch; the store stays blocked.
     }
+    memory
 }
+
 
 /// Regenerates the session's system prompt after something it is built from
 /// changed (an accepted memory, a forgotten one, a remembered fact).
@@ -1596,57 +1794,261 @@ fn rebuild_prompt(app: &mut App, session_state: &mut Session, config: &Config) {
         wind_pi_feat::prompt::load_context_files(&app.cwd)
     };
     let mut prompt = config.system_prompt.clone().unwrap_or_else(|| {
-        wind_pi_feat::prompt::build_system_prompt(&app.cwd, &session_state.tools.specs(), &context_files)
+        wind_pi_feat::prompt::build_system_prompt(
+            &app.cwd,
+            &session_state.tools.specs(),
+            &context_files,
+        )
     });
     for extra in &config.append_system_prompt {
         prompt.push_str("\n\n");
         prompt.push_str(extra);
     }
-    wind_pi_feat::context::append_system_sections(
+    let layer_paths = wind_pi_feat::memory::MemoryPaths::for_cwd(&app.cwd);
+    let session_id = app
+        .session_path
+        .as_ref()
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("unsaved");
+    let session_section = wind_pi_feat::memory::store::read_session(&layer_paths, session_id)
+        .map(|summary| {
+            (
+                wind_pi_feat::memory::store::render_session_summary(&summary),
+                app.settings.memory.session_tokens,
+            )
+        });
+    let daily_section = if daily_is_injected(app) {
+        daily_section(app, &layer_paths, now_seconds())
+    } else {
+        None
+    };
+    wind_pi_feat::context::append_system_sections_with_layers(
         &mut prompt,
-        &app.resources,
-        &session_state.tools,
-        &app.memory,
-        app.settings.memory.inject_chars,
-        app.recall_query.as_deref(),
-        app.settings.context_budget(),
+        wind_pi_feat::context::SystemSections {
+            resources: &app.resources,
+            tools: &session_state.tools,
+            memory: &app.memory,
+            memory_budget: app.settings.memory.budget_tokens(),
+            query: app.recall_query.as_deref(),
+            context_tokens: app.settings.context_budget(),
+            layers: wind_pi_feat::context::LayerSections {
+                session: session_section,
+                daily: daily_section,
+            },
+        },
     );
     session_state.system_prompt = prompt;
+    // The recalled sections are baked into the prompt now; the door closes
+    // again so ordinary turns do not pay for them.
+    app.recall_inject = false;
 }
 
-/// Asks the model for memory candidates in the background.
+/// Whether this prompt carries the L2 day summaries.
 ///
-/// Only stages them: nothing enters the store until `/memory accept`, because a
-/// wrong memory is worse than a missing one and the model cannot tell which of
-/// its own guesses were right. Costs one provider call, so it runs only at a
-/// session boundary (a compaction or an ended session) and only when memory is
-/// on.
-fn spawn_memory_extraction(
-    app: &App,
-    session_state: &Session,
-    messages: Vec<Message>,
-    source: String,
-) {
-    if app.memory.is_disabled() || !app.settings.memory.extract || messages.is_empty() {
+/// L2 is recall-only: an ordinary turn does not pay for a daily summary, and
+/// `memory-inject-daily` is the kill switch for the recall itself.
+fn daily_is_injected(app: &App) -> bool {
+    app.settings.memory.inject_daily && app.recall_inject
+}
+
+/// Releases the one-evaluation-at-a-time claim when the evaluation ends,
+/// including on the early returns inside the spawned task.
+struct EvalSlot(Arc<AtomicBool>);
+
+impl Drop for EvalSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Evaluates one finished task into L1/L2/L3 in the background.
+///
+/// Only runs when the layered memory settings are on. Failures are reported as
+/// notices; they never touch the prompt result, which has already been handed
+/// to the user. `is_end` separates the two triggers: a run that ended, and a
+/// turn inside a run that is still going (`eval_mode = turn`).
+async fn spawn_task_evaluation(app: &App, session_state: &Session, force: bool, is_end: bool) {
+    if app.memory.is_disabled() {
         return;
     }
+    let settings = app.settings.memory.clone();
+    let mode = wind_pi_feat::memory::eval::EvalMode::parse(&settings.eval_mode);
+    if mode == wind_pi_feat::memory::eval::EvalMode::Off && !force {
+        return;
+    }
+    // One evaluation at a time. `compare_exchange` makes the check and the
+    // claim one step, so two turns finishing together cannot both start one.
+    if session_state
+        .eval_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let paths = wind_pi_feat::memory::MemoryPaths::for_cwd(&app.cwd);
     let provider = session_state.provider.clone();
     let model = app.settings.to_model();
     let ui_tx = session_state.ui_tx.clone();
+    let session_id = app
+        .session_path
+        .as_ref()
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("unsaved")
+        .to_string();
+    let messages = session_state.context.lock().await.messages.clone();
+    if messages.is_empty() {
+        if force {
+            let _ = ui_tx.send(UiEvent::Notice(
+                "nothing to evaluate: this session has no messages yet".to_string(),
+            ));
+        }
+        return;
+    }
+    let budget = app.settings.context_budget() / 8;
+    let slot = EvalSlot(session_state.eval_in_flight.clone());
+    let write_layers = settings.auto_write_session_daily;
+
     tokio::spawn(async move {
-        let result = wind_pi_feat::memory::extract(
+        // Held for the whole evaluation; dropping it frees the next one.
+        let _slot = slot;
+        let mut cursor = wind_pi_feat::memory::store::read_cursor(&paths);
+        // Only the messages the last evaluation did not see: a task that ends
+        // twice in a row must not pay for the same transcript twice.
+        let fresh = wind_pi_feat::memory::eval::new_messages(&cursor, &session_id, &messages);
+        // The turn number is per session; a cursor left by another session
+        // must not keep counting.
+        let turn = if cursor.last_session_id == session_id {
+            cursor.last_turn + 1
+        } else {
+            1
+        };
+        let user_turns = wind_pi_feat::memory::eval::count_user_turns(&messages);
+        if !force && fresh.is_empty() {
+            return;
+        }
+        if !force
+            && !wind_pi_feat::memory::eval::should_evaluate(
+                mode,
+                is_end,
+                user_turns,
+                settings.eval_every_turns,
+            )
+        {
+            return;
+        }
+        let session = wind_pi_feat::memory::store::read_session(&paths, &session_id);
+        let daily = wind_pi_feat::memory::store::read_day(&paths, &local_day());
+        let known: Vec<String> = wind_pi_feat::memory::store::read_jsonl::<
+            wind_pi_feat::memory::MemoryEntry,
+        >(&paths.project.join("long-term.jsonl"))
+        .into_iter()
+        .take(50)
+        .map(|entry| format!("[{}] {} ({})", entry.id, entry.text, entry.kind.as_str()))
+        .collect();
+        let prompt = wind_pi_feat::memory::eval::build_prompt(
+            fresh,
+            session.as_ref(),
+            Some(&daily),
+            &known,
+            8,
+            budget,
+        );
+        let result = wind_pi_feat::memory::eval::evaluate(
             &*provider,
             &model,
-            &messages,
-            &source,
-            wind_pi_feat::memory::MemoryScope::Project,
+            &prompt,
+            8,
         )
         .await;
-        let _ = ui_tx.send(UiEvent::MemoryExtracted(
-            result.map_err(|error| format!("{error:#}")),
-        ));
+        match result {
+            Ok(evaluation) => {
+                match wind_pi_feat::memory::eval::apply(
+                    &paths,
+                    &evaluation,
+                    &mut cursor,
+                    &session_id,
+                    turn,
+                    messages.len(),
+                    write_layers,
+                ) {
+                    Ok(outcome) if outcome.staged > 0 => {
+                        let _ = ui_tx.send(UiEvent::Notice(format!(
+                            "{} memory candidate(s) staged for review: /memory pending",
+                            outcome.staged
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        // The cursor did not advance, so the next boundary
+                        // retries the same messages; recording it makes the
+                        // retry visible in `/memory stats` instead of silent.
+                        let _ = wind_pi_feat::memory::store::record_retry(
+                            &paths,
+                            &session_id,
+                            &format!("{error:#}"),
+                        );
+                        let _ = ui_tx.send(UiEvent::Notice(format!("memory evaluation failed: {error:#}")));
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = wind_pi_feat::memory::store::record_retry(
+                    &paths,
+                    &session_id,
+                    &format!("{error:#}"),
+                );
+                let _ = ui_tx.send(UiEvent::Notice(format!("memory evaluation failed: {error:#}")));
+            }
+        }
     });
 }
+
+/// Today's date as `YYYY-MM-DD`, the same key the store names day files after.
+fn local_day() -> String {
+    wind_pi_feat::memory::store::today()
+}
+
+/// Seconds since the epoch, for the day-file walk below.
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// The L2 section for a recall: the newest `days_to_inject` day files that have
+/// something in them.
+///
+/// Zero means "carry no day summaries at all" — the earlier `.max(1)` made the
+/// setting impossible to turn off short of `memory-inject-daily`. The cap only
+/// stops a mistyped value from walking every file ever written.
+fn daily_section(
+    app: &App,
+    paths: &wind_pi_feat::memory::MemoryPaths,
+    now: i64,
+) -> Option<(String, usize)> {
+    let days: Vec<_> = (0..app.settings.memory.days_to_inject.min(365))
+        .filter_map(|offset| {
+            // Convert with the same civil-date helper the evaluator uses.
+            let day = wind_pi_feat::memory::store::civil_date(now - offset as i64 * 86_400);
+            let memory = wind_pi_feat::memory::store::read_day(paths, &day);
+            (!memory.highlights.is_empty()
+                || !memory.decisions.is_empty()
+                || !memory.carried_forward.is_empty())
+            .then_some(memory)
+        })
+        .collect();
+    if days.is_empty() {
+        return None;
+    }
+    Some((
+        wind_pi_feat::memory::store::render_days(&days),
+        app.settings.memory.daily_tokens,
+    ))
+}
+
 
 /// One line per process that recently wrote through this store.
 fn render_instances(rows: &[wind_pi_base::session::store::InstanceRow]) -> String {
@@ -1668,8 +2070,10 @@ fn render_instances(rows: &[wind_pi_base::session::store::InstanceRow]) -> Strin
             }
         ));
     }
-    lines.join("
-")
+    lines.join(
+        "
+",
+    )
 }
 
 /// One line per node, the current one marked, for `/plan`.
@@ -1681,7 +2085,11 @@ fn render_plan(plan: &wind_pi_feat::agent::plan::Plan) -> String {
         plan.status()
     )];
     for (index, node) in plan.nodes.iter().enumerate() {
-        let mark = if node.status.as_str() == "running" { "→" } else { " " };
+        let mark = if node.status.as_str() == "running" {
+            "→"
+        } else {
+            " "
+        };
         lines.push(format!(
             "{mark} {:>2}. {} [{}]{}",
             index + 1,
@@ -1748,6 +2156,9 @@ struct Session {
     /// Settings set mid-run (via `/goal`) take precedence; this is the fallback
     /// when the config file leaves `planner` unset.
     startup_planner: wind_pi_feat::agent::planner::Planner,
+    /// One layered evaluation at a time: a `turn`-mode run would otherwise
+    /// start a second evaluator while the first is still reading the store.
+    eval_in_flight: Arc<AtomicBool>,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
@@ -1796,12 +2207,23 @@ impl Session {
             self.session.clone(),
             self.tools.clone(),
             wind_pi_base::tools::ToolContext::new(self.cwd.clone()),
-            planner_face.unwrap_or_else(|| Arc::new(wind_pi_feat::planning::NoPlanner) as Arc<dyn wind_pi_kern::ports::planner::PlannerPort>),
+            planner_face.unwrap_or_else(|| {
+                Arc::new(wind_pi_feat::planning::NoPlanner)
+                    as Arc<dyn wind_pi_kern::ports::planner::PlannerPort>
+            }),
             app.settings.max_revisions.unwrap_or(2),
             goal_enabled,
         );
-        let plan_driver = if planning_on { Some(planning.driver) } else { None };
-        let goal_loop = if goal_enabled { Some(planning.goal_loop) } else { None };
+        let plan_driver = if planning_on {
+            Some(planning.driver)
+        } else {
+            None
+        };
+        let goal_loop = if goal_enabled {
+            Some(planning.goal_loop)
+        } else {
+            None
+        };
         let mut agent_config = AgentConfig {
             system_prompt: self.system_prompt.clone(),
             max_turns: app.settings.max_turns,
@@ -1819,12 +2241,18 @@ impl Session {
                 .resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
             reflector_face: self
                 .faces
-                .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
+                .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>(
+                    "reflector",
+                ),
             hook_registry: Some(self.faces.clone()),
             plan_driver: plan_driver.clone(),
             goal_loop: goal_loop.clone(),
         };
         app.cancel = Some(agent_config.cancel.clone());
+        // The prompt about to be used is the system prompt built earlier, so
+        // this is the moment the injected facts are actually seen. Recorded in
+        // memory only; it is persisted with the next write.
+        app.memory.mark_used(app.settings.memory.budget_tokens());
         let model = app.settings.to_model();
         let compaction = app.settings.compaction.clone();
         let context_window = app.settings.context_budget();
@@ -1843,6 +2271,11 @@ impl Session {
         let ui_tx = self.ui_tx.clone();
 
         tokio::spawn(async move {
+            // If this task panics, PromptDone never arrives and the interface
+            // keeps running=true forever: Enter only queues, nothing is sent,
+            // and the prompt looks dead until the program is closed. The guard
+            // turns a lost task into an ordinary failed turn.
+            let mut done = PromptGuard::new(ui_tx.clone());
             let mut listener = ChannelListener::new(ui_tx.clone(), session.clone());
             let mut guard = context.lock().await;
             if compaction.enabled {
@@ -1864,9 +2297,8 @@ impl Session {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        let _ = ui_tx.send(UiEvent::Notice(format!(
-                            "compaction failed: {error:#}"
-                        )));
+                        let _ =
+                            ui_tx.send(UiEvent::Notice(format!("compaction failed: {error:#}")));
                     }
                 }
             }
@@ -1874,30 +2306,33 @@ impl Session {
             // reused afterwards: a plan already in the entries (after --resume)
             // is injected instead of being regenerated and billed again.
             if planner == wind_pi_feat::agent::planner::Planner::Recursive {
-                let existing = session.as_ref().and_then(|session| {
-                    session
-                        .lock()
-                        .ok()
-                        .and_then(|manager| manager.plan())
-                });
+                let existing = session
+                    .as_ref()
+                    .and_then(|session| session.lock().ok().and_then(|manager| manager.plan()));
                 match existing {
                     Some(plan) => {
-                        agent_config.system_prompt.push_str("
+                        agent_config.system_prompt.push_str(
+                            "
 
-");
+",
+                        );
                         agent_config
                             .system_prompt
                             .push_str(&wind_pi_feat::agent::planner::outline(&plan));
                     }
                     None => {
                         let planner_result = async {
-                            let mut plan = wind_pi_feat::agent::planner::generate(&*provider, &model, &input).await?;
+                            let mut plan =
+                                wind_pi_feat::agent::planner::generate(&*provider, &model, &input)
+                                    .await?;
                             // Goal mode needs a definition of done before any
                             // step runs, so analyze first and derive criteria.
                             if goal_enabled
                                 && planner_analyze
-                                && let Ok(analysis) =
-                                    wind_pi_feat::agent::planner::analyze(&*provider, &model, &input).await
+                                && let Ok(analysis) = wind_pi_feat::agent::planner::analyze(
+                                    &*provider, &model, &input,
+                                )
+                                .await
                             {
                                 plan.goal_criteria =
                                     wind_pi_feat::goal_loop::criteria_from(&analysis);
@@ -1926,9 +2361,11 @@ impl Session {
                                 if let Some(goal) = &goal_loop {
                                     goal.lock().await.seed(&plan);
                                 }
-                                agent_config.system_prompt.push_str("
+                                agent_config.system_prompt.push_str(
+                                    "
 
-");
+",
+                                );
                                 agent_config
                                     .system_prompt
                                     .push_str(&wind_pi_feat::agent::planner::outline(&plan));
@@ -1938,9 +2375,8 @@ impl Session {
                                 )));
                             }
                             Err(error) => {
-                                let _ = ui_tx.send(UiEvent::Notice(format!(
-                                    "planning failed: {error:#}"
-                                )));
+                                let _ = ui_tx
+                                    .send(UiEvent::Notice(format!("planning failed: {error:#}")));
                             }
                         }
                     }
@@ -1963,9 +2399,63 @@ impl Session {
             )
             .await;
             drop(guard);
-            let _ = ui_tx.send(UiEvent::PromptDone(result.map_err(|error| format!("{error:#}"))));
+            done.send(result.map_err(|error| format!("{error:#}")));
         });
     }
+}
+
+/// Sends PromptDone exactly once, even when the run panics.
+///
+/// The running flag is the interface's only notion of "a turn is in flight" and
+/// while it is set Enter queues instead of sending. A task that dies without the
+/// event therefore wedges the prompt with no way out but quitting.
+struct PromptGuard {
+    tx: UnboundedSender<UiEvent>,
+    sent: bool,
+}
+
+impl PromptGuard {
+    fn new(tx: UnboundedSender<UiEvent>) -> Self {
+        Self { tx, sent: false }
+    }
+
+    fn send(&mut self, result: Result<(), String>) {
+        self.sent = true;
+        let _ = self.tx.send(UiEvent::PromptDone(result));
+    }
+}
+
+impl Drop for PromptGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.tx.send(UiEvent::PromptDone(Err(
+                "the run ended without a result".to_string()
+            )));
+        }
+    }
+}
+
+/// The session `/session <id>` names, as the id and the handle `resume_session`
+/// wants.
+///
+/// `find` is the one place a reference becomes an id: it accepts a full id, an
+/// id prefix, and (for the file backend) a file name, so what `/session list`
+/// prints is enough to type. Backends without a per-session file (SQLite) use
+/// the id as the handle, which `resume_session` resolves back again.
+fn switch_target(
+    store: &dyn wind_pi_base::session::SessionStore,
+    cwd: &str,
+    reference: &str,
+) -> Result<(String, PathBuf), String> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return Err("usage: /session [list|continue|<id>]".to_string());
+    }
+    let id = store
+        .find(cwd, reference)
+        .map_err(|error| format!("{error:#}"))?;
+    let path = store.location(&id).unwrap_or_else(|| PathBuf::from(&id));
+    Ok((id, path))
 }
 
 /// Copies the active branch at `target` (or the latest user message) into a new
@@ -1978,8 +2468,8 @@ impl Session {
 /// takeover request.
 /// Switches the running session to `path` and restores its transcript.
 ///
-/// Shared by `/resume` (the picker), `/session continue` (the most recent
-/// other session), and `/import` forks.
+/// Shared by `/session resume` (the picker), `/session continue` (the most recent
+/// other session), and `/session import` forks.
 async fn resume_session(
     app: &mut App,
     session_state: &mut Session,
@@ -2022,7 +2512,7 @@ async fn resume_session(
                 &app.resources,
                 &session_state.tools,
                 &app.memory,
-                app.settings.memory.inject_chars,
+                app.settings.memory.budget_tokens(),
                 app.recall_query.as_deref(),
                 app.settings.context_budget(),
             );
@@ -2057,8 +2547,9 @@ fn most_recent_other(
         .map(|session| session.path.clone())
 }
 
-/// `<name>  <n> msgs  <age>` lines for `/session list`; `*` marks the session
-/// in use so `/session continue` is obviously a switch.
+/// `<name>  <id8>  <n> msgs  <age>` lines for `/session list`; `*` marks the
+/// session in use so `/session continue` is obviously a switch, and the short
+/// id is what `/session <id>` takes.
 fn render_recent_sessions(
     sessions: &[wind_pi_base::session::SessionSummary],
     current: Option<&str>,
@@ -2067,15 +2558,20 @@ fn render_recent_sessions(
     let mut lines = vec!["Recent sessions:".to_string()];
     for session in sessions.iter().take(limit) {
         let label = session.name.as_deref().unwrap_or(session.label.as_str());
-        let mark = if Some(session.id.as_str()) == current { "*" } else { " " };
+        let mark = if Some(session.id.as_str()) == current {
+            "*"
+        } else {
+            " "
+        };
         lines.push(format!(
-            " {mark} {label:<30} {:>3} msgs  {}",
+            " {mark} {label:<30} {:<8} {:>3} msgs  {}",
+            session.id.chars().take(8).collect::<String>(),
             session.messages,
             age_of(session.modified_ms)
         ));
     }
     lines.push(
-        "   /session continue switches to the most recent other session; * marks this one"
+        "   /session <id> switches to one (a prefix is enough); /session continue takes the newest other; * marks this one"
             .to_string(),
     );
     lines.join("\n")
@@ -2179,26 +2675,33 @@ fn reload_environment(
         wind_pi_feat::prompt::load_context_files(&app.cwd)
     };
     let mut prompt = config.system_prompt.clone().unwrap_or_else(|| {
-        wind_pi_feat::prompt::build_system_prompt(&app.cwd, &session_state.tools.specs(), &context_files)
+        wind_pi_feat::prompt::build_system_prompt(
+            &app.cwd,
+            &session_state.tools.specs(),
+            &context_files,
+        )
     });
     for extra in &config.append_system_prompt {
-        prompt.push_str("
+        prompt.push_str(
+            "
 
-");
+",
+        );
         prompt.push_str(extra);
     }
     let resources = wind_pi_feat::resources::Resources::load(
         &wind_pi_feat::resources::LoadOptions::from_config_at(config, &app.cwd, trusted),
     );
     // Reload is how a hand-edited memory file gets picked up, so it has to
-    // happen before the section is rendered below.
-    app.set_memory(load_memory(config, &app.cwd));
+    // happen before the section is rendered below. The switch survives it.
+    let memory_was_on = !app.memory.is_disabled();
+    app.set_memory(reload_memory(config, &app.cwd, memory_was_on));
     wind_pi_feat::context::append_system_sections(
         &mut prompt,
         &resources,
         &session_state.tools,
         &app.memory,
-        app.settings.memory.inject_chars,
+        app.settings.memory.budget_tokens(),
         app.recall_query.as_deref(),
         app.settings.context_budget(),
     );
@@ -2314,7 +2817,10 @@ impl AgentListener for ChannelListener {
 
     fn on_goal_outcome(&mut self, outcome: &wind_pi_base::plan::GoalOutcome) {
         self.send(RenderEvent::Notice {
-            text: format!("goal: {}", serde_json::to_string(outcome).unwrap_or_default()),
+            text: format!(
+                "goal: {}",
+                serde_json::to_string(outcome).unwrap_or_default()
+            ),
         });
     }
 }
@@ -2326,7 +2832,11 @@ fn summarize_output(tool: &str, output: &ToolOutput) -> String {
         return format!("error, {}", truncate_chars(first, 100));
     }
     let details = output.details.as_ref();
-    let count = |key: &str| details.and_then(|details| details.get(key)).and_then(Value::as_u64);
+    let count = |key: &str| {
+        details
+            .and_then(|details| details.get(key))
+            .and_then(Value::as_u64)
+    };
     let flag = |key: &str| {
         details
             .and_then(|details| details.get(key))
@@ -2337,7 +2847,11 @@ fn summarize_output(tool: &str, output: &ToolOutput) -> String {
         "bash" | "powershell" => {
             let exit = count("exit_code");
             let lines = text.lines().count();
-            let suffix = if flag("truncated") { " (truncated)" } else { "" };
+            let suffix = if flag("truncated") {
+                " (truncated)"
+            } else {
+                ""
+            };
             match exit {
                 Some(code) => format!("exit {code}, {lines} lines{suffix}"),
                 None => format!("{lines} lines{suffix}"),
@@ -2348,7 +2862,14 @@ fn summarize_output(tool: &str, output: &ToolOutput) -> String {
             let shown = count("output_lines");
             match (total, shown) {
                 (Some(total), Some(shown)) => {
-                    format!("{shown}/{total} lines{}", if flag("truncated") { " (truncated)" } else { "" })
+                    format!(
+                        "{shown}/{total} lines{}",
+                        if flag("truncated") {
+                            " (truncated)"
+                        } else {
+                            ""
+                        }
+                    )
                 }
                 _ => byte_summary(text),
             }
@@ -2360,13 +2881,27 @@ fn summarize_output(tool: &str, output: &ToolOutput) -> String {
         "grep" | "find" => match count("matches") {
             Some(0) => "no matches".to_string(),
             Some(matches) => {
-                format!("{matches} matches{}", if flag("truncated") { " (truncated)" } else { "" })
+                format!(
+                    "{matches} matches{}",
+                    if flag("truncated") {
+                        " (truncated)"
+                    } else {
+                        ""
+                    }
+                )
             }
             None => byte_summary(text),
         },
         "ls" => match (count("entries"), count("shown")) {
             (Some(entries), Some(shown)) => {
-                format!("{shown}/{entries} entries{}", if flag("truncated") { " (truncated)" } else { "" })
+                format!(
+                    "{shown}/{entries} entries{}",
+                    if flag("truncated") {
+                        " (truncated)"
+                    } else {
+                        ""
+                    }
+                )
             }
             _ => byte_summary(text),
         },
@@ -2453,6 +2988,39 @@ mod tests {
     }
 
     #[test]
+    fn session_switch_resolves_a_prefix_and_rejects_an_unknown_id() {
+        use wind_pi_base::session::{SESSION_VERSION, SessionHeader, SessionStore, SqliteStore};
+
+        let dir = std::env::temp_dir().join(format!("wind-pi-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(dir.join("sessions.db")).unwrap();
+        for id in ["d41d8cd9-aaaa", "d41d8cd9-bbbb"] {
+            store
+                .create(&SessionHeader {
+                    kind: "session".to_string(),
+                    version: SESSION_VERSION,
+                    id: id.to_string(),
+                    timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                    cwd: "/work".to_string(),
+                    parent_session: None,
+                    leaf_id: None,
+                })
+                .unwrap();
+        }
+        // The eight characters `/session list` prints are enough; the handle
+        // for a database backend is the id itself.
+        let (id, path) = switch_target(&store, "/work", "d41d8cd9-aaaa").unwrap();
+        assert_eq!(id, "d41d8cd9-aaaa");
+        assert_eq!(path, PathBuf::from("d41d8cd9-aaaa"));
+        // An unknown reference is an error the user can read, not a silent no-op.
+        let error = switch_target(&store, "/work", "nonexistent").unwrap_err();
+        assert!(error.contains("nonexistent"), "got {error}");
+        assert!(switch_target(&store, "/work", "  ").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn continue_picks_the_newest_session_that_is_not_current() {
         let summary = |id: &str| wind_pi_base::session::SessionSummary {
             path: PathBuf::from(format!("/sessions/{id}.jsonl")),
@@ -2480,7 +3048,8 @@ mod tests {
     }
 
     #[test]
-    fn ages_are_humanized() {        assert_eq!(age_of(0), "just now");
+    fn ages_are_humanized() {
+        assert_eq!(age_of(0), "just now");
         let now = now_millis() as u64;
         assert!(age_of(now - 5_000).ends_with("s ago"));
         assert_eq!(age_of(now - 90_000), "1m ago");
@@ -2521,8 +3090,7 @@ mod tests {
         let grep = ToolOutput::ok("a\nb").with_details(serde_json::json!({"matches": 2}));
         assert_eq!(summarize_output("grep", &grep), "2 matches");
 
-        let find = ToolOutput::ok("No files found")
-            .with_details(serde_json::json!({"matches": 0}));
+        let find = ToolOutput::ok("No files found").with_details(serde_json::json!({"matches": 0}));
         assert_eq!(summarize_output("find", &find), "no matches");
 
         let ls = ToolOutput::ok("a\nb").with_details(serde_json::json!({
@@ -2556,16 +3124,22 @@ mod tests {
     fn the_console_mode_helper_clears_pointer_and_line_input() {
         use windows_sys::Win32::System::Console::{
             ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT,
-            ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE,
+            ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT,
         };
 
         let dirty = ENABLE_ECHO_INPUT
             | ENABLE_LINE_INPUT
             | ENABLE_PROCESSED_INPUT
             | ENABLE_MOUSE_INPUT
-            | ENABLE_QUICK_EDIT_MODE;
+            | ENABLE_QUICK_EDIT_MODE
+            | ENABLE_VIRTUAL_TERMINAL_INPUT;
         let clean = tui_console_mode(dirty);
         assert_eq!(clean & CONSOLE_BITS_OFF, 0, "every bit must be cleared");
+        assert_eq!(
+            clean & ENABLE_VIRTUAL_TERMINAL_INPUT,
+            0,
+            "VT input turns PageUp into Esc + [5~ characters"
+        );
         assert_ne!(
             clean & ENABLE_EXTENDED_FLAGS,
             0,
@@ -2579,7 +3153,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_console_guard_repairs_a_mode_something_else_changed() {
-        use windows_sys::Win32::System::Console::{GetConsoleMode, SetConsoleMode};
+        use windows_sys::Win32::System::Console::{
+            ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, SetConsoleMode,
+        };
 
         // `cargo test` may run without a console (piped stdin, CI), and then a
         // refusal is the right outcome. What must never happen is a guard that
@@ -2602,6 +3178,155 @@ mod tests {
         // SAFETY: same handle.
         assert_ne!(unsafe { GetConsoleMode(guard.handle, &mut mode) }, 0);
         assert_eq!(mode & CONSOLE_BITS_OFF, 0, "the tick must repair the mode");
+        assert_eq!(
+            mode & ENABLE_VIRTUAL_TERMINAL_INPUT,
+            0,
+            "the tick must also undo VT input, or PageUp inserts [5~ into the prompt"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn releasing_the_console_never_restores_vt_input() {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_VIRTUAL_TERMINAL_INPUT,
+        };
+
+        let dirty = ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_ECHO_INPUT;
+        let restored = restored_console_mode(dirty);
+        assert_eq!(restored & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
+        assert_ne!(
+            restored & ENABLE_ECHO_INPUT,
+            0,
+            "unrelated bits are preserved"
+        );
+        assert_eq!(
+            restored_console_mode(ENABLE_EXTENDED_FLAGS),
+            ENABLE_EXTENDED_FLAGS
+        );
+    }
+
+    #[test]
+    fn a_render_does_not_swallow_the_repaint_request() {
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work/dir"),
+            PathBuf::from("/work/dir/config.json"),
+        );
+        // A fresh app owes a frame.
+        assert!(app.take_paint());
+        assert!(!app.take_paint(), "the request is spent once");
+
+        // Streaming text asks for the next one without drawing it, which is
+        // what keeps a thousand deltas a second down to ten frames.
+        app.handle_ui_event(UiEvent::TextDelta("hello".to_string()));
+        // Building the cached transcript lines is part of rendering, and it
+        // clears `dirty`; it must not clear the request to paint.
+        let _ = app.lines();
+        assert!(
+            app.take_paint(),
+            "rendering or caching must not spend the repaint request"
+        );
+    }
+
+    #[test]
+    fn daily_memory_is_injected_only_on_a_recall_and_only_when_allowed() {
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work/dir"),
+            PathBuf::from("/work/dir/config.json"),
+        );
+        assert!(!daily_is_injected(&app), "an ordinary turn carries no L2");
+        app.recall_inject = true;
+        assert!(daily_is_injected(&app), "a recall asks for the day summaries");
+        app.settings.memory.inject_daily = false;
+        assert!(!daily_is_injected(&app), "the switch still vetoes a recall");
+        app.settings.memory.inject_daily = true;
+        app.recall_inject = false;
+        assert!(!daily_is_injected(&app), "the door is one-shot");
+    }
+
+    #[test]
+    fn zero_days_carries_no_daily_section() {
+        let root = std::env::temp_dir().join(format!("wind-pi-days-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = wind_pi_feat::memory::MemoryPaths::for_cwd(&root);
+        let today = wind_pi_feat::memory::store::today();
+        let mut day = wind_pi_feat::memory::DailyMemory::new(&today, 1);
+        day.highlights.push("a highlight".to_string());
+        wind_pi_feat::memory::store::write_day(&paths, &day).unwrap();
+
+        let mut settings = Settings::default();
+        settings.memory.days_to_inject = 0;
+        let mut app = App::new(settings, root.clone(), root.join("config.json"));
+        app.recall_inject = true;
+        assert!(daily_is_injected(&app), "a recall still asks for L2");
+        assert!(
+            daily_section(&app, &paths, now_seconds()).is_none(),
+            "zero days means the setting can actually turn L2 off"
+        );
+
+        app.settings.memory.days_to_inject = 1;
+        let (text, budget) = daily_section(&app, &paths, now_seconds()).expect("one day");
+        assert!(text.contains("a highlight"), "{text}");
+        assert_eq!(budget, app.settings.memory.daily_tokens);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_elapsed_readout_is_whole_seconds() {
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work/dir"),
+            PathBuf::from("/work/dir/config.json"),
+        );
+        assert_eq!(app.elapsed_seconds(), 0, "no run, no elapsed time");
+        app.running = true;
+        app.run_started = Some(Instant::now());
+        // The status line is what makes the loop repaint while a turn runs, so
+        // it is rounded: a tenth of a second would cost ten repaints a second.
+        assert_eq!(app.elapsed_seconds(), 0);
+        app.run_started = Some(Instant::now() - Duration::from_millis(2500));
+        assert_eq!(app.elapsed_seconds(), 2);
+    }
+
+    #[test]
+    fn the_prompt_says_when_a_panel_owns_the_keyboard() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work/dir"),
+            PathBuf::from("/work/dir/config.json"),
+        );
+        assert!(!app.panel_open());
+        let render = |app: &mut App| {
+            // Tall enough that the centered settings panel leaves the prompt
+            // box visible underneath it.
+            let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+            terminal.draw(|frame| ui::render(frame, app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let plain = render(&mut app);
+        assert!(plain.contains(" prompt "), "plain prompt missing: {plain}");
+        assert!(!plain.contains("panel open"));
+
+        // The settings panel routes every keystroke to itself; the box has to
+        // stop looking like a prompt that accepts typing.
+        app.open_settings();
+        assert!(app.panel_open());
+        let modal = render(&mut app);
+        assert!(
+            modal.contains("panel open"),
+            "the prompt must say a panel owns the keyboard: {modal}"
+        );
     }
 
     #[test]
@@ -2670,7 +3395,13 @@ mod tests {
         };
         app.tokens_per_second = Some(42.0);
         terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
-        let text: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
         assert!(text.contains("footer-model"), "{text}");
         assert!(text.contains("/work/dir"), "{text}");
         assert!(text.contains("42 tok/s"), "{text}");
@@ -2757,8 +3488,8 @@ mod tests {
 
     #[test]
     fn page_up_starts_from_the_bottom() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use crate::tui::app::Item;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
@@ -2861,5 +3592,59 @@ mod tests {
         let column = transcript_column(&buffer, 39);
         assert!(!column.contains('█'), "unexpected scrollbar in {column:?}");
         assert!(!column.contains('│'), "unexpected scrollbar in {column:?}");
+    }
+    #[test]
+    fn scrolling_during_a_run_leaves_the_prompt_usable() {
+        use crate::tui::app::Item;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new(
+            Settings::default(),
+            PathBuf::from("/work"),
+            PathBuf::from("/work/config.json"),
+        );
+        for index in 0..80 {
+            app.items.push(Item::User(format!("message {index:02}")));
+        }
+        app.running = true;
+        draw(&mut app, 50, 12);
+
+        // Scrolling up while the agent runs used to leave the prompt looking
+        // dead: typing went in but nothing moved, and the only way out was
+        // quitting. Three things have to hold afterwards.
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(!app.follow, "scrolling up must stop following");
+
+        // 1. The status line says why the transcript is not moving.
+        let text = frame_text(&mut app, 50, 12);
+        assert!(text.contains("scrolled"), "{text:?}");
+
+        // 2. Typing still reaches the editor and the prompt is drawn.
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(app.input.text(), "hi");
+        let text = frame_text(&mut app, 50, 12);
+        assert!(text.contains("hi"), "prompt not drawn: {text:?}");
+
+        // 3. Enter queues the message *and* follows again, so the queue notice
+        //    is on screen instead of silently scrolling off the bottom.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.follow, "sending while scrolled must resume following");
+        assert_eq!(app.input.text(), "");
+        let text = frame_text(&mut app, 50, 12);
+        assert!(
+            text.contains("queued"),
+            "the queue notice is not visible: {text:?}"
+        );
+    }
+
+    /// Every cell of a freshly drawn frame, as one string.
+    fn frame_text(app: &mut App, width: u16, height: u16) -> String {
+        draw(app, width, height)
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
     }
 }

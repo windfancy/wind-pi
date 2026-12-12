@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::state::HostState;
@@ -28,7 +28,10 @@ impl HostState {
             .ok_or_else(|| HostError::Invalid("missing root".into()))?;
         let root = self.resolve_read_path(root)?;
         self.check_read_root(&root)?;
-        let recursive = value.get("recursive").and_then(Value::as_bool).unwrap_or(true);
+        let recursive = value
+            .get("recursive")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let include_hidden = value
             .get("include_hidden")
             .and_then(Value::as_bool)
@@ -65,7 +68,10 @@ impl HostState {
                 continue;
             }
             if !path_contains.is_empty()
-                && !path.to_string_lossy().to_ascii_lowercase().contains(&path_contains)
+                && !path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&path_contains)
             {
                 continue;
             }
@@ -115,7 +121,10 @@ impl HostState {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_MAX_BYTES)
             .clamp(1, MAX_FILE_BYTES);
-        let force_binary = value.get("binary").and_then(Value::as_bool).unwrap_or(false);
+        let force_binary = value
+            .get("binary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut bytes = std::fs::read(&path)
             .map_err(|error| HostError::Runtime(format!("read failed: {error}")))?;
         let truncated = bytes.len() as u64 > max_bytes;
@@ -155,7 +164,9 @@ impl HostState {
                 .first()
                 .map(|root| root.join(path))
                 .ok_or_else(|| {
-                    HostError::Invalid("relative path requires at least one --allow-dir root".into())
+                    HostError::Invalid(
+                        "relative path requires at least one --allow-dir root".into(),
+                    )
                 })?
         };
         joined
@@ -302,4 +313,3 @@ mod tests {
         assert!(read["content"].as_str().unwrap().contains("id:"));
     }
 }
-

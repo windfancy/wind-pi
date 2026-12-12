@@ -31,8 +31,13 @@ pub trait Extension: Send + Sync {
     /// Invokes one method on the exported face. `payload` and the reply are the
     /// carrier's encoding (JSON for a process, the component's own values for
     /// WASM); the kernel only passes them through.
-    fn invoke(&self, kind: &str, handle: u32, method: &str, payload: &str)
-    -> Result<String, String>;
+    fn invoke(
+        &self,
+        kind: &str,
+        handle: u32,
+        method: &str,
+        payload: &str,
+    ) -> Result<String, String>;
 }
 
 /// One exported face of one plugin instance.
@@ -157,7 +162,9 @@ mod tests {
     }
     struct EchoImpl;
     impl EchoPort for EchoImpl {
-        fn word(&self) -> &'static str { "echo" }
+        fn word(&self) -> &'static str {
+            "echo"
+        }
     }
 
     #[test]

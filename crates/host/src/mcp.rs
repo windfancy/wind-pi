@@ -18,9 +18,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use wind_pi_base::types::ToolSpec;
 use wind_pi_base::risk::RiskLevel;
 use wind_pi_base::tools::{Tool, ToolContext, ToolFuture, ToolOutput};
+use wind_pi_base::types::ToolSpec;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -278,7 +278,9 @@ impl Client {
         .await
         .context("initialize timed out")??;
         let _ = initialized;
-        client.notify("notifications/initialized", json!({})).await?;
+        client
+            .notify("notifications/initialized", json!({}))
+            .await?;
         Ok(client)
     }
 
@@ -323,7 +325,10 @@ impl Client {
             .write_all(line.as_bytes())
             .await
             .context("could not write to the server")?;
-        self.stdin.flush().await.context("could not flush the request")
+        self.stdin
+            .flush()
+            .await
+            .context("could not flush the request")
     }
 }
 
@@ -388,7 +393,10 @@ fn tool_output(result: &Value) -> ToolOutput {
             blocks
                 .iter()
                 .filter_map(|block| match block.get("type").and_then(Value::as_str) {
-                    Some("text") => block.get("text").and_then(Value::as_str).map(str::to_string),
+                    Some("text") => block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     Some("resource") => block
                         .get("resource")
                         .and_then(|resource| resource.get("text"))

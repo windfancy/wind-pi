@@ -86,8 +86,12 @@ impl Theme {
             user: file.user.map_or(base.user, |value| parse_color(&value)),
             tool: file.tool.map_or(base.tool, |value| parse_color(&value)),
             code: file.code.map_or(base.code, |value| parse_color(&value)),
-            diff_add: file.diff_add.map_or(base.diff_add, |value| parse_color(&value)),
-            diff_remove: file.diff_remove.map_or(base.diff_remove, |value| parse_color(&value)),
+            diff_add: file
+                .diff_add
+                .map_or(base.diff_add, |value| parse_color(&value)),
+            diff_remove: file
+                .diff_remove
+                .map_or(base.diff_remove, |value| parse_color(&value)),
         })
     }
 

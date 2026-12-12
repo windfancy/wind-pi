@@ -10,7 +10,7 @@ use base64::Engine;
 
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::wasm::Scope;
 use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
@@ -61,7 +61,10 @@ pub(crate) fn parse_req(value: &Value) -> Result<HttpReq, HostError> {
         method,
         url,
         headers,
-        body: value.get("body").and_then(Value::as_str).map(str::to_string),
+        body: value
+            .get("body")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         timeout_ms: value
             .get("timeout_ms")
             .and_then(Value::as_u64)
@@ -69,7 +72,10 @@ pub(crate) fn parse_req(value: &Value) -> Result<HttpReq, HostError> {
             .clamp(1_000, 300_000),
         follow: value.get("follow").and_then(Value::as_bool).unwrap_or(true),
         max_bytes: value.get("max_bytes").and_then(Value::as_u64),
-        binary: value.get("binary").and_then(Value::as_bool).unwrap_or(false),
+        binary: value
+            .get("binary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         tls_identity: value
             .get("tls_identity")
             .and_then(Value::as_str)
@@ -89,10 +95,12 @@ pub(crate) struct RawResponse {
 }
 
 fn parse_url(scope: &Scope, value: &str) -> Result<url::Url, HostError> {
-    let parsed =
-        url::Url::parse(value).map_err(|error| HostError::Invalid(format!("invalid URL: {error}")))?;
+    let parsed = url::Url::parse(value)
+        .map_err(|error| HostError::Invalid(format!("invalid URL: {error}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(HostError::Invalid("only http/https URLs are allowed".into()));
+        return Err(HostError::Invalid(
+            "only http/https URLs are allowed".into(),
+        ));
     }
     let host = parsed
         .host_str()
@@ -226,7 +234,9 @@ impl HostState {
             self.shared.proxy(),
             &req,
             None,
-            identity.as_ref().map(|id| (id.cert.as_slice(), id.key.as_slice())),
+            identity
+                .as_ref()
+                .map(|id| (id.cert.as_slice(), id.key.as_slice())),
         )?;
         Ok(response_json(&response, req.binary))
     }
@@ -248,7 +258,9 @@ impl HostState {
                     self.shared.proxy(),
                     &req,
                     None,
-                    identity.as_ref().map(|id| (id.cert.as_slice(), id.key.as_slice())),
+                    identity
+                        .as_ref()
+                        .map(|id| (id.cert.as_slice(), id.key.as_slice())),
                 )
             }) {
                 Ok(response) => results.push(json!({
@@ -346,11 +358,7 @@ impl HostState {
         Ok("{}".to_string())
     }
 
-    fn session_follow(
-        &mut self,
-        name: &str,
-        req: &HttpReq,
-    ) -> Result<RawResponse, HostError> {
+    fn session_follow(&mut self, name: &str, req: &HttpReq) -> Result<RawResponse, HostError> {
         let user_agent = {
             let Some(session) = self.sessions.get(name) else {
                 return Err(HostError::Invalid(format!("session not found: {name}")));
@@ -364,9 +372,7 @@ impl HostState {
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
         {
-            current
-                .headers
-                .push(("User-Agent".to_string(), user_agent));
+            current.headers.push(("User-Agent".to_string(), user_agent));
         }
         let mut redirects = 0u32;
         loop {
@@ -377,14 +383,13 @@ impl HostState {
                 .get(name)
                 .map(cookie_header)
                 .unwrap_or_default();
-            let response =
-                send_request(
-                    &self.scope,
-                    self.shared.proxy(),
-                    &current,
-                    Some(&cookie),
-                    None,
-                )?;
+            let response = send_request(
+                &self.scope,
+                self.shared.proxy(),
+                &current,
+                Some(&cookie),
+                None,
+            )?;
             if let Some(session) = self.sessions.get_mut(name) {
                 for (header, value) in &response.headers {
                     if header.eq_ignore_ascii_case("set-cookie")
@@ -414,7 +419,10 @@ impl HostState {
                 redirects += 1;
                 continue;
             }
-            return Ok(RawResponse { redirects, ..response });
+            return Ok(RawResponse {
+                redirects,
+                ..response
+            });
         }
     }
 }
@@ -467,7 +475,8 @@ fn response_json(response: &RawResponse, include_b64: bool) -> String {
         "truncated": response.truncated,
     });
     if include_b64 {
-        value["body_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(&response.body_bytes));
+        value["body_b64"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(&response.body_bytes));
     }
     value.to_string()
 }
@@ -480,8 +489,8 @@ pub fn run_request(
     identity_pem: Option<(&[u8], &[u8])>,
 ) -> Result<Value, String> {
     let req = parse_req(value).map_err(|error| err_text(&error))?;
-    let response = send_request(scope, proxy, &req, None, identity_pem)
-        .map_err(|error| err_text(&error))?;
+    let response =
+        send_request(scope, proxy, &req, None, identity_pem).map_err(|error| err_text(&error))?;
     let mut value = json!({
         "status": response.status,
         "headers": headers_object(&response.headers),
@@ -493,7 +502,8 @@ pub fn run_request(
         "truncated": response.truncated,
     });
     if req.binary {
-        value["body_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(&response.body_bytes));
+        value["body_b64"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(&response.body_bytes));
     }
     Ok(value)
 }

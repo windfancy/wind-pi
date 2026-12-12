@@ -80,10 +80,10 @@
 
 这套状态在启动和退出时各清一次：终端的上报模式与 Windows 控制台的输入模式都会跨进程存活，旧版本（或异常退出）留下的 `?1000`/`?1002`/`?1003` 上报会让新进程被指针事件淹没，所以进入时先写 `?1000l`/`?1002l`/`?1003l`/`?1006l`/`?1015l`/`?1004l` 关掉，退出时再关一次，并额外关掉括号粘贴 `?2004l`。崩溃时由 panic hook 写同一串复位序列，异常退出不会把上报模式留给下一个程序。
 
-Windows 上运行时还会清掉控制台的 `ENABLE_MOUSE_INPUT`（指针事件交给进程）、`ENABLE_QUICK_EDIT_MODE`（点一下进入选择、吞掉所有按键直到 `Esc`）以及 raw 模式的回显/行输入位，退出时恢复原值。这里有两个坑，都已经处理：
+Windows 上运行时还会清掉控制台的 `ENABLE_MOUSE_INPUT`（指针事件交给进程）、`ENABLE_QUICK_EDIT_MODE`（点一下进入选择、吞掉所有按键直到 `Esc`）、`ENABLE_VIRTUAL_TERMINAL_INPUT`（conhost 把 `PageUp` 拆成 `ESC [ 5 ~` 三次按键，`Esc` 触发中止/清空输入框，`[5~` 三个字符直接插进输入框）以及 raw 模式的回显/行输入位。前几项退出时恢复原值；VT 输入位例外——即使外部编辑器期间的子进程把它打开过，退出时也不交还，否则下一个客户端会继续收到转义字符而不是按键码。这里有两个坑，都已经处理：
 
 - **句柄来源**：控制台模式必须用 `CONIN$` 改，不能用 `GetStdHandle(STD_INPUT_HANDLE)`。stdin 被重定向时它指向管道，`GetConsoleMode` 直接失败，清理会被静默跳过，而 crossterm 照样通过 `CONIN$` 读键盘——于是鼠标一拖就进选择模式、键盘全被吞。现在按名字打开 `CONIN$`，标准句柄只作为兜底。
-- **共享状态**：控制台模式是窗口级共享状态，任何挂在同一窗口的进程都能改回去。所以事件循环每 100ms 复查一次，发现回显、行输入、鼠标上报或快速编辑被重新打开就立刻清掉；清不掉时启动阶段会在转写里给一行提示，而不是让用户对着"键盘没反应"猜。
+- **共享状态**：控制台模式是窗口级共享状态，任何挂在同一窗口的进程都能改回去（模型回合里的 `powershell` 工具就会打开 VT 输入位）。所以事件循环每 100ms 复查一次，发现回显、行输入、鼠标上报、快速编辑或 VT 输入被重新打开就立刻清掉；清不掉时启动阶段会在转写里给一行提示，而不是让用户对着"键盘没反应"猜。
 
 鼠标、焦点、按键抬起事件都不触发重绘。
 
@@ -100,7 +100,7 @@ Windows 上运行时还会清掉控制台的 `ENABLE_MOUSE_INPUT`（指针事件
 | `a` | 把本会话的风险上限提到这一档；会**再问一次**确认，`y` 确认、`n` / `Esc` 退回普通面板 |
 | `n` / `Esc` | 拒绝；工具返回错误结果 |
 
-`o` 和 `a` 的授权只存在于本会话：`/new`、恢复另一个会话、以及退出程序都会清掉，下一次启动仍然从 `--allow-risk` 开始。`/clear` 只清屏幕、`/clone` 与 `/fork` 只分叉会话文件，它们不动授权。当前授权可以用 `/tools` 查看（末尾一行 `approved this session: …`）。
+`o` 和 `a` 的授权只存在于本会话：`/session new`、恢复另一个会话、以及退出程序都会清掉，下一次启动仍然从 `--allow-risk` 开始。`/clear` 只清屏幕、`/session clone` 与 `/fork` 只分叉会话文件，它们不动授权。当前授权可以用 `/tools` 查看（末尾一行 `approved this session: …`）。
 
 一次模型回复里可以同时发出多个高风险调用，它们各自排队、按先后逐个确认，标题显示还剩几个（`approve tool (2 waiting)`）。回答一个不会影响其余请求。回合结束或中止时，所有仍在等待的请求一律按拒绝回答，所以不会有一个工具在转写已经继续之后还挂着；中止运行（`Esc`）也会同时取消等待中的审批，不必等前端响应。
 
@@ -127,7 +127,6 @@ Windows 上运行时还会清掉控制台的 `ENABLE_MOUSE_INPUT`（指针事件
 | `/copy` | 复制最后一条 assistant 消息到系统剪贴板 |
 | `/config` / `/settings` | 设置面板 |
 | `/model [id]` | 无参数打开选择器；带参数直接切换并保存（先按已配置模型名或模型 id 匹配） |
-| `/resume` | 打开会话选择器 |
 | `/fork [id]` | 从最后一条 user 消息或指定 entry 分叉 |
 | `/scoped-models [patterns]` | 查看/设置 Ctrl+P 循环的模型范围 |
 | `/reload` | 重新加载 settings、资源、主题和键位 |
@@ -136,27 +135,32 @@ Windows 上运行时还会清掉控制台的 `ENABLE_MOUSE_INPUT`（指针事件
 | `/theme [name|path]` | 内置名、`themes/<name>.json` 或 JSON 文件路径 |
 | `/compact` | 手动压缩上下文（异步，完成后通知） |
 | `/session` | 显示会话路径、名称、用户消息数 |
-| `/name [name]` | 查看/设置会话名 |
-| `/new` | 新建会话并清空转写/上下文 |
-| `/clone` | 复制当前会话 |
-| `/export [path]` | 导出 JSONL 或 HTML |
-| `/import <path>` | 导入会话并打开 |
+| `/session list` | 列出当前目录最近的 10 个会话（带短 id，`*` 标当前） |
+| `/session continue` | 切到最近使用的另一个会话 |
+| `/session <id>` | 切到指定 id 的会话（给 id 前缀即可，`/session list` 里那 8 位就够） |
+| `/session resume` | 打开会话选择器 |
+| `/session new` | 新建会话并清空转写/上下文 |
+| `/session rename <name>` | 查看/设置会话名（无参数为查看） |
+| `/session clone` | 复制当前会话 |
+| `/session export [path]` | 导出 JSONL 或 HTML |
+| `/session import <path>` | 导入会话并打开 |
+| `/session share` | 上传为 secret GitHub gist |
+| `/session instances` | 列出最近 5 分钟内写过这个库的进程 |
+| `/session summary [edit]` | 本会话的短期记忆摘要（下一轮注入的那段）；`edit` 用 `$EDITOR` 改写 |
 | `/tree` | 打开交互式会话树（输入过滤，Enter checkout，Esc 关闭） |
 | `/tree <id>` | checkout 到 entry |
 | `/tree-summary <id>` | 生成分支摘要后 checkout |
 | `/tools` | 列出工具及启用状态 |
 | `/tools on|off <names>` | 启用/禁用工具，下一轮生效 |
-| `/components` | 列出 WASM 组件、工具和风险档 |
 | `/plan` | 列出当前计划的目标、节点、状态；没有计划时说明需要 `--planner recursive` |
 | `/goal` | 切换 goal 模式（开↔关），开启时自动设为 `recursive` + 分析并保存 |
 | `/goal on\|off\|status` | 显式开关或查看状态；goal 模式以「完成定义」为终点，未达成则重规划 |
-| `/instances` | 列出最近 5 分钟内写过这个库的进程（会话数、最后写入时间）；jsonl 后端看不到 |
+| `/components` | 列出 WASM 组件、工具和风险档 |
 | `/mcp` | 列出 MCP 服务器、工具数、错误 |
 | `/mcp reload` | 重连 MCP 服务器并替换其工具 |
 | `/trust` | 显示当前项目的信任状态 |
 | `/trust on|off` | 授予或撤销项目信任 |
 | `/cd <dir>` | 切换工作目录（会话仍绑定原目录） |
-| `/share` | 上传为 secret GitHub gist |
 | `/clear` | 清空转写 |
 | `/exit` / `/quit` | 退出 |
 
@@ -175,7 +179,7 @@ Windows 上运行时还会清掉控制台的 `ENABLE_MOUSE_INPUT`（指针事件
 
 ## 设置面板
 
-`/config` 或 `/settings` 打开，字段：Profile、Model、Provider、Base URL、API Key、Max tokens、Temperature、Context tokens、Thinking、Max turns、Compaction、Reserve tokens、Keep recent、Scoped models、Work dir、Session dir、Mode、Theme、Font size (px)、Color、Verbose。
+`/config` 或 `/settings` 打开，`Tab`/`Shift-Tab` 换页，共 6 页：Model、Tools & extensions、Scope & permission、Session & output、Memory、Interface。字段：Profile、Model、Provider、Base URL、API Key、Max tokens、Temperature、Context tokens、Thinking、Max turns、Compaction、Reserve tokens、Keep recent、Scoped models、Work dir、Session dir、Mode、Memory（开关）、Auto L1/L2、Inject daily、Eval mode、Eval turns、Inject tokens、Long-term tok、Inject chars、Session tokens、Daily tokens、Days inject、Theme、Font size (px)、Verbose。
 
 - `Profile` 一行选的是**已配置模型**：输入已有名字并 `Enter`，模型、端点、Key、上下文一起换掉；输入一个**新名字**则以当前这套值新建一条（这就是把本地模型存下来的地方，见 [configuration.md](configuration.md#已配置模型-model-profiles)）。
 - `Model`/`Base URL`/`API Key`/`Context tokens` 四行是选中那条的镜像：改完保存会写回该条目。清空 `Profile` 就退回自定义（这四行只影响当前配置，不进条目列表）。
@@ -200,6 +204,12 @@ Windows 上运行时还会清掉控制台的 `ENABLE_MOUSE_INPUT`（指针事件
 | `/remember <text>` | 记一条项目记忆（未开启 memory 时报错） |
 | `/memory` | 列出已存记忆（id、作用域、来源）与待确认候选数量 |
 | `/memory pending` | 列出候选；`accept <id\|all>`、`reject <id\|all>`、`forget <id>` 修改它 |
+| `/memory long\|session\|day [date]\|stats\|recall <text>` | 分别看 L3、L1、L2、四层统计、跨层搜索 |
+| `/memory recall <text>` | 搜索之外还把本会话摘要与最近几天带进**下一次**请求（一次性，之后自动关闭；`memory-inject-daily` 可否决） |
+| `/memory session edit`、`/memory day [date] edit` | 用 `$VISUAL`/`$EDITOR` 改那份摘要（L1 写回前校验 JSON） |
+| `/memory note <text>` | 往今天的 L2 追加一条 Highlights |
+| `/memory eval-now` | 空闲时立刻跑一次分层评估（看 `eval-mode` 与轮次会推迟的场景） |
+| `/session summary [edit]` | 同一份 L1 摘要的入口，放在 `/session` 下 |
 
 - `Tab`/`Up`/`Down` 切换字段，直接输入，`Backspace` 删除。
 - `Enter` 保存到配置（校验失败时显示错误并保持面板）。
@@ -211,7 +221,7 @@ Windows 上运行时还会清掉控制台的 `ENABLE_MOUSE_INPUT`（指针事件
 
 ## 会话选择器
 
-`--resume` 且存在多个会话时打开：
+`/session resume` 且存在多个会话时打开：
 
 - 输入字符过滤（名称/ID/路径），`Backspace` 删除过滤字符，`Esc` 先清空过滤再关闭。
 - `Up`/`Down` 移动，`Enter` 打开。

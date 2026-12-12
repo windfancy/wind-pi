@@ -5,11 +5,11 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::event::AssistantEvent;
 use crate::provider::ChatRequest;
 use crate::provider::Provider;
-use crate::event::AssistantEvent;
-use crate::types::{Message, Model, now_millis};
 use crate::session::SessionManager;
+use crate::types::{Message, Model, now_millis};
 
 pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
 pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
@@ -67,8 +67,9 @@ fn message_units(message: &Message) -> u64 {
             .content
             .iter()
             .map(|content| match content {
-                crate::types::Content::Text(text)
-                | crate::types::Content::Thinking(text) => units(text),
+                crate::types::Content::Text(text) | crate::types::Content::Thinking(text) => {
+                    units(text)
+                }
                 crate::types::Content::ToolCall(call) => {
                     units(&call.name) + units(&call.arguments.to_string())
                 }
@@ -434,10 +435,7 @@ pub fn render_transcript(messages: &[Message]) -> String {
             Message::Assistant(assistant) => {
                 let mut text = assistant.text();
                 for call in assistant.tool_calls() {
-                    text.push_str(&format!(
-                        "\n[tool call {} {}]",
-                        call.name, call.arguments
-                    ));
+                    text.push_str(&format!("\n[tool call {} {}]", call.name, call.arguments));
                 }
                 ("assistant", text)
             }
@@ -531,7 +529,11 @@ mod tests {
 
     #[test]
     fn a_cut_never_starts_on_a_tool_result() {
-        let messages = [user("read it"), assistant_calling("read", "a.rs"), tool_result("call-1")];
+        let messages = [
+            user("read it"),
+            assistant_calling("read", "a.rs"),
+            tool_result("call-1"),
+        ];
         let refs: Vec<&Message> = messages.iter().collect();
         // Budget said "start at the tool result"; the format says the whole
         // exchange has to stay together.
@@ -540,10 +542,19 @@ mod tests {
 
     #[test]
     fn a_cut_keeps_the_user_turn_with_its_answer() {
-        let messages = [user("first"), assistant("a1"), user("second"), assistant("a2")];
+        let messages = [
+            user("first"),
+            assistant("a1"),
+            user("second"),
+            assistant("a2"),
+        ];
         let refs: Vec<&Message> = messages.iter().collect();
         assert_eq!(align_cut(&refs, 3), 2);
-        assert_eq!(align_cut(&refs, 2), 2, "a user message is already a legal start");
+        assert_eq!(
+            align_cut(&refs, 2),
+            2,
+            "a user message is already a legal start"
+        );
         assert_eq!(align_cut(&refs, 0), 0);
     }
 
@@ -557,7 +568,12 @@ mod tests {
         // A zero budget would otherwise keep only the final tool result.
         assert_eq!(keep_recent_start(&messages, 0), 0);
         // A user message is already a legal start.
-        let tail = [user("read it"), assistant_calling("read", "a.rs"), tool_result("call-1"), user("thanks")];
+        let tail = [
+            user("read it"),
+            assistant_calling("read", "a.rs"),
+            tool_result("call-1"),
+            user("thanks"),
+        ];
         assert_eq!(keep_recent_start(&tail, 0), 3);
     }
 

@@ -42,7 +42,7 @@
 - JSONL 树（v3）、自动保存、恢复、fork/import/export/clone、名称、选择器（过滤/重命名/删除）。
 - 压缩（摘要 entry、自动 + `/compact`）：切点不会落在 `tool_result` 上，`assistant` 与其 user turn 同进同出；摘要附带读/改过的文件清单，跨多次压缩累积。
 - 分支摘要（`/tree-summary`）、`/tree` checkout。
-- `/share`（GitHub gist）。
+- `/session share`（GitHub gist）。
 - 分层配置（全局/项目）、环境变量/命令行覆盖、模型目录、`auth` 子命令、主题。
 - TUI：Markdown/diff 渲染、多行编辑器、补全、键盘滚动、终端原生选择复制、设置面板、`Ctrl+G` 外部编辑器。
 
@@ -95,7 +95,7 @@
 ### 保持：有意为之的设计差异
 
 - **不捕获鼠标**：终端原生拖选与复制照常可用，滚动走 `PageUp`/`PageDown`。
-- **`/share` 只做 secret gist**：没有托管服务就不假装有；要渲染效果用 `/export x.html`。
+- **`/session share` 只做 secret gist**：没有托管服务就不假装有；要渲染效果用 `/session export x.html`。
 - **终端内不渲染图片**：图片进模型的路径（`@png` + `read`）已通，人要看直接开文件。
 - **配置项数量与别人无关**：功能不做，开关就不加。
 
@@ -129,5 +129,5 @@
 - RPC 同一时间只能运行一个 prompt（并发提示会返回错误）。
 - 图片：无剪贴板粘贴、无终端内图片渲染。
 - 费用只做本地估算，没有跨会话汇总与预算上限。
-- `/share` 只支持 secret gist。
+- `/session share` 只支持 secret gist。
 - JSON 模式不输出 tool call 参数增量（`toolcall_delta`）。

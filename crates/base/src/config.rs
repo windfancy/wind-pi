@@ -6,9 +6,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
+use crate::risk::RiskLevel;
 use crate::settings::Settings;
 use crate::tools::ToolSelection;
-use crate::risk::RiskLevel;
 
 pub const HELP: &str = "\
 wind-pi - a minimal coding agent in Rust
@@ -25,10 +25,12 @@ to be repeated on the command line. `wind-pi config keys` lists the names and
 current values; `wind-pi config set <option> <value>` writes one. Precedence is
 command line > environment > settings file > built-in default.
 
+Commands (before any option):
+  wind-pi config ...      Show and change saved settings
+  wind-pi memory ...      Review the cross-session fact store (wind-pi memory --help)
+  wind-pi auth ...        Manage stored credentials
+
 Sessions:
-  --continue, -c          Continue the most recent session in this directory
-  --resume                Open the most recent session (picker in the TUI)
-  --session <id|path>     Open a specific session
   --no-session            Do not persist this run
   --session-dir <dir>     Session storage directory
       --store <backend>       Session store: sqlite (default) or jsonl
@@ -37,8 +39,10 @@ Sessions:
   --planner-analyze       Analyze the objective (definition of done) before planning
   --goal                  Re-plan until the objective is met (needs recursive + analyze)
   --max-revisions <n>     Maximum re-plan rounds before stopping (default 2)
-  --fork <id|path>        Copy a session into a new one
-  --name <name>           Name the session
+
+Every run starts a new session. Picking one — resume, continue, switch, rename,
+clone, fork, export, import, share — is `/session` in the TUI, which is the only
+entry point for those verbs.
 
 Options:
   -m, --model <id>        Override the configured model (or pick a configured one)
@@ -230,8 +234,6 @@ pub struct Config {
     pub goal_enabled: bool,
     /// Maximum plan revisions (`--max-revisions`).
     pub max_revisions: u32,
-    pub session_name: Option<String>,
-    pub fork: Option<String>,
     /// Tool filter from `--tools` and `--exclude-tools`.
     pub tools: ToolSelection,
     /// Disables every tool, including WASM components.
@@ -243,6 +245,10 @@ pub struct Config {
     pub no_mcp: bool,
     /// Inject remembered facts (and allow `/remember` to write them).
     pub memory: bool,
+    /// `--no-memory`: the files are not read or written this run, and
+    /// `/memory on` cannot undo it. Separate from `memory` so the interface can
+    /// tell "off, but switchable" from "off for this run".
+    pub no_memory: bool,
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
     pub no_context_files: bool,
@@ -300,12 +306,14 @@ impl StoreChoice {
 }
 
 /// How this invocation picks its session.
+///
+/// Older builds also had `Continue`, `Resume` and `Open(<id|path>)` here, plus
+/// `--fork` and `--name`. Those verbs duplicate `/session continue|resume|<id>`,
+/// `/session clone` and `/session rename`, so the command line lost them: the
+/// interactive `/session` panel is the only entry point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionChoice {
     New,
-    Continue,
-    Resume,
-    Open(String),
     None,
 }
 
@@ -338,7 +346,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
     } else {
         SessionChoice::New
     };
-    let mut session_explicit = false;
     let mut session_dir = settings.session_dir.clone().map(PathBuf::from);
     let mut store = settings
         .store
@@ -359,8 +366,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
     let mut planner_analyze = settings.planner_analyze.unwrap_or(false);
     let mut goal_enabled = settings.goal_enabled.unwrap_or(false);
     let mut max_revisions = settings.max_revisions.unwrap_or(2);
-    let mut session_name = None;
-    let mut fork = None;
     let mut mode = settings
         .mode
         .as_deref()
@@ -371,9 +376,11 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
     let mut cli_excludes: Vec<String> = Vec::new();
     let mut no_tools = settings.no_tools.unwrap_or(false);
     let mut no_builtin_tools = settings.no_builtin_tools.unwrap_or(false);
-    let mut components_dir = settings.components.clone().map(PathBuf::from).or_else(|| {
-        env::var_os("WIND_PI_COMPONENTS").map(PathBuf::from)
-    });
+    let mut components_dir = settings
+        .components
+        .clone()
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("WIND_PI_COMPONENTS").map(PathBuf::from));
     let mut no_components = settings.no_components.unwrap_or(false);
     let mut no_mcp = settings.no_mcp.unwrap_or(false);
     let mut system_prompt = settings.system_prompt.clone();
@@ -396,6 +403,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
     let mut no_skills = settings.no_skills.unwrap_or(false);
     let mut no_prompt_templates = settings.no_prompt_templates.unwrap_or(false);
     let mut memory = settings.memory.enabled;
+    let mut no_memory = false;
     let mut approve = settings.approve;
     let mut allow_hosts = settings.allow_hosts.clone().unwrap_or_default();
     let mut allow_private = settings.allow_private.unwrap_or(false);
@@ -456,10 +464,16 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             "--base-url" => overrides.base_url = Some(next_value(&mut args, &arg)?),
             "--api-key" => overrides.api_key = Some(next_value(&mut args, &arg)?),
             "--provider" => overrides.provider = Some(next_value(&mut args, &arg)?),
-            "--max-tokens" => overrides.max_tokens = Some(parse_number(&next_value(&mut args, &arg)?, &arg)?),
-            "--temperature" => overrides.temperature = Some(parse_number(&next_value(&mut args, &arg)?, &arg)?),
+            "--max-tokens" => {
+                overrides.max_tokens = Some(parse_number(&next_value(&mut args, &arg)?, &arg)?)
+            }
+            "--temperature" => {
+                overrides.temperature = Some(parse_number(&next_value(&mut args, &arg)?, &arg)?)
+            }
             "--thinking" => overrides.thinking = Some(next_value(&mut args, &arg)?),
-            "--font-size" => overrides.font_size = Some(parse_number(&next_value(&mut args, &arg)?, &arg)?),
+            "--font-size" => {
+                overrides.font_size = Some(parse_number(&next_value(&mut args, &arg)?, &arg)?)
+            }
             "--models" => overrides.models = Some(parse_list(&next_value(&mut args, &arg)?)),
             "--max-turns" => {
                 overrides.max_turns = Some(parse_number(&next_value(&mut args, &arg)?, &arg)?);
@@ -480,29 +494,14 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
                 cwd = PathBuf::from(next_value(&mut args, &arg)?);
                 cwd_explicit = true;
             }
-            "-c" | "--continue" => {
-                set_session(&mut session, &mut session_explicit, SessionChoice::Continue)?;
-            }
-            "--resume" => {
-                set_session(&mut session, &mut session_explicit, SessionChoice::Resume)?;
-            }
-            "--session" => {
-                let value = next_value(&mut args, &arg)?;
-                set_session(
-                    &mut session,
-                    &mut session_explicit,
-                    SessionChoice::Open(value),
-                )?;
-            }
-            "--no-session" => {
-                set_session(&mut session, &mut session_explicit, SessionChoice::None)?;
-            }
+            "--no-session" => session = SessionChoice::None,
             "--session-dir" => session_dir = Some(PathBuf::from(next_value(&mut args, &arg)?)),
             "--store" => store = StoreChoice::parse(&next_value(&mut args, &arg)?)?,
             "--reflector" => {
                 let value = next_value(&mut args, &arg)?;
-                reflector = crate::modes::Reflector::parse(&value)
-                    .ok_or_else(|| anyhow::anyhow!("unknown reflector: {value}. Use rule or none."))?;
+                reflector = crate::modes::Reflector::parse(&value).ok_or_else(|| {
+                    anyhow::anyhow!("unknown reflector: {value}. Use rule or none.")
+                })?;
             }
             "--planner" => {
                 let value = next_value(&mut args, &arg)?;
@@ -517,8 +516,15 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             "--max-revisions" => {
                 max_revisions = next_value(&mut args, &arg)?.parse::<u32>()?;
             }
-            "--name" => session_name = Some(next_value(&mut args, &arg)?),
-            "--fork" => fork = Some(next_value(&mut args, &arg)?),
+            // The session verbs live in `/session`; the flags that used to pick
+            // a session at startup would be a second entry point, so they name
+            // their replacement instead of turning into "unknown option".
+            "-c" | "--continue" | "--resume" | "--session" | "--fork" | "--name" => {
+                bail!(
+                    "{arg} is gone: pick a session with /session in the TUI \
+                     (list, resume, continue, <id>, new, rename, clone, export, import, share)"
+                );
+            }
             "--mode" => mode = parse_mode(&next_value(&mut args, &arg)?)?,
             "-t" | "--tools" => {
                 cli_tools.extend(parse_list(&next_value(&mut args, &arg)?));
@@ -532,7 +538,10 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             "--no-components" => no_components = true,
             "--no-mcp" => no_mcp = true,
             "--memory" => memory = true,
-            "--no-memory" => memory = false,
+            "--no-memory" => {
+                memory = false;
+                no_memory = true;
+            }
             "--system-prompt" => system_prompt = Some(next_value(&mut args, &arg)?),
             "--append-system-prompt" => append_system_prompt.push(next_value(&mut args, &arg)?),
             "-nc" | "--no-context-files" => no_context_files = true,
@@ -541,8 +550,9 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
             "--allow-any" => allow_any = true,
             "--allow-risk" => {
                 let value = next_value(&mut args, &arg)?;
-                allow_risk = RiskLevel::parse(&value)
-                    .ok_or_else(|| anyhow::anyhow!("--allow-risk expects none/low/medium/high/critical"))?;
+                allow_risk = RiskLevel::parse(&value).ok_or_else(|| {
+                    anyhow::anyhow!("--allow-risk expects none/low/medium/high/critical")
+                })?;
             }
             "--proxy" => proxies.push(next_value(&mut args, &arg)?),
             "--proxy-file" => {
@@ -569,7 +579,10 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
                     (false, Some(instances), Some(memory_mb)) => {
                         component_limits.insert(
                             id.to_string(),
-                            crate::components::ComponentLimit { instances, memory_mb },
+                            crate::components::ComponentLimit {
+                                instances,
+                                memory_mb,
+                            },
                         );
                     }
                     _ => return Err(anyhow::anyhow!("invalid --component-limit: {raw}")),
@@ -635,8 +648,6 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         planner_analyze,
         goal_enabled,
         max_revisions,
-        session_name,
-        fork,
         tools: ToolSelection::classify(tool_entries),
         no_tools,
         no_builtin_tools,
@@ -644,6 +655,7 @@ pub fn parse_with_settings<I: IntoIterator<Item = String>>(
         no_components,
         no_mcp,
         memory,
+        no_memory,
         system_prompt,
         append_system_prompt,
         no_context_files,
@@ -671,19 +683,6 @@ fn parse_mode(value: &str) -> Result<Mode> {
         "rpc" => Ok(Mode::Rpc),
         other => bail!("unknown mode: {other}. Use text, json, or rpc."),
     }
-}
-
-fn set_session(
-    session: &mut SessionChoice,
-    explicit: &mut bool,
-    value: SessionChoice,
-) -> Result<()> {
-    if *explicit {
-        bail!("only one of --continue, --resume, --session, --no-session may be used");
-    }
-    *session = value;
-    *explicit = true;
-    Ok(())
 }
 
 fn next_value<I: Iterator<Item = String>>(args: &mut I, flag: &str) -> Result<String> {
@@ -749,13 +748,38 @@ mod tests {
     }
 
     #[test]
-    fn tracks_an_explicit_working_directory() {
+    fn tells_an_off_memory_from_a_memory_off_for_this_run() {
+        // Neither flag: off, but `/memory on` can switch it on later.
+        let Invocation::Run(config) = parse(vec!["hi".to_string()]).unwrap() else {
+            panic!("expected a run invocation");
+        };
+        assert!(!config.memory);
+        assert!(!config.no_memory, "nothing was asked for");
+
+        let Invocation::Run(config) =
+            parse(vec!["--memory".to_string(), "hi".to_string()]).unwrap()
+        else {
+            panic!("expected a run invocation");
+        };
+        assert!(config.memory);
+
         let Invocation::Run(config) = parse(vec![
-            "-C".to_string(),
-            ".".to_string(),
+            "--memory".to_string(),
+            "--no-memory".to_string(),
             "hi".to_string(),
         ])
         .unwrap() else {
+            panic!("expected a run invocation");
+        };
+        assert!(!config.memory);
+        assert!(config.no_memory, "--no-memory wins and is not undoable");
+    }
+
+    #[test]
+    fn tracks_an_explicit_working_directory() {
+        let Invocation::Run(config) =
+            parse(vec!["-C".to_string(), ".".to_string(), "hi".to_string()]).unwrap()
+        else {
             panic!("expected a run invocation");
         };
         assert!(config.cwd_explicit);
@@ -773,8 +797,14 @@ mod tests {
 
     #[test]
     fn version_and_help_short_circuit() {
-        assert!(matches!(parse(vec!["--help".to_string()]), Ok(Invocation::Help)));
-        assert!(matches!(parse(vec!["-V".to_string()]), Ok(Invocation::Version)));
+        assert!(matches!(
+            parse(vec!["--help".to_string()]),
+            Ok(Invocation::Help)
+        ));
+        assert!(matches!(
+            parse(vec!["-V".to_string()]),
+            Ok(Invocation::Version)
+        ));
     }
 
     #[test]
@@ -825,7 +855,10 @@ mod tests {
         assert_eq!(config.session, SessionChoice::None);
         assert!(config.verbose);
         assert_eq!(config.system_prompt.as_deref(), Some("be terse"));
-        assert_eq!(config.components_dir, Some(PathBuf::from("D:////components")));
+        assert_eq!(
+            config.components_dir,
+            Some(PathBuf::from("D:////components"))
+        );
     }
 
     #[test]
@@ -835,7 +868,10 @@ mod tests {
             allow_risk: Some("low".to_string()),
             ..Settings::default()
         };
-        let config = run_with(&["--allow-host", "b.example", "--allow-risk", "high"], &settings);
+        let config = run_with(
+            &["--allow-host", "b.example", "--allow-risk", "high"],
+            &settings,
+        );
         assert_eq!(
             config.allow_hosts,
             vec!["a.example".to_string(), "b.example".to_string()]

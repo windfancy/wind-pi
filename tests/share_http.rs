@@ -1,8 +1,8 @@
 //! Gist sharing against a local HTTP server.
 
-use wind_pi::share::share_gist_at;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use wind_pi::share::share_gist_at;
 
 async fn serve(status: &str, body: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -48,7 +48,11 @@ async fn serve(status: &str, body: &str) -> String {
 
 #[tokio::test]
 async fn uploads_a_secret_gist() {
-    let api = serve("201 Created", r#"{"html_url":"https://gist.github.com/abc"}"#).await;
+    let api = serve(
+        "201 Created",
+        r#"{"html_url":"https://gist.github.com/abc"}"#,
+    )
+    .await;
     let url = share_gist_at(&api, "token", "session", "# hi")
         .await
         .unwrap();

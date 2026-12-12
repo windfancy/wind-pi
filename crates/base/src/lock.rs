@@ -79,38 +79,78 @@ pub async fn acquire_with_timeout(
     let owner = std::process::id().to_string();
     let deadline = Instant::now() + timeout;
     loop {
+        if let Some(lease) = try_acquire(&lock_path, &owner)? {
+            return Ok(lease);
+        }
+        if Instant::now() >= deadline {
+            let current = std::fs::read_to_string(&lock_path)
+                .unwrap_or_default()
+                .split_whitespace()
+                .next()
+                .unwrap_or("unknown")
+                .to_string();
+            return Err(LeaseError::Busy(current));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Blocking variant of [`acquire_with_timeout`] for the synchronous write paths.
+///
+/// The memory store writes from a command handler with no `.await` in reach, so
+/// it cannot use the async loop; the wait is bounded the same way, and a short
+/// timeout is the caller's choice: refusing to write a note is a worse outcome
+/// than writing it a little later than another instance expected.
+pub fn acquire_blocking(target: &Path, timeout: Duration) -> Result<FileLease, LeaseError> {
+    let lock_path = lock_path(target);
+    let owner = std::process::id().to_string();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(lease) = try_acquire(&lock_path, &owner)? {
+            return Ok(lease);
+        }
+        if Instant::now() >= deadline {
+            let current = std::fs::read_to_string(&lock_path)
+                .unwrap_or_default()
+                .split_whitespace()
+                .next()
+                .unwrap_or("unknown")
+                .to_string();
+            return Err(LeaseError::Busy(current));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// One non-blocking attempt: a fresh lock, or a stale one taken over.
+fn try_acquire(lock_path: &Path, owner: &str) -> Result<Option<FileLease>, LeaseError> {
+    loop {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&lock_path)
+            .open(lock_path)
         {
             Ok(mut file) => {
                 if let Err(error) = writeln!(file, "{owner} {}", crate::types::now_millis()) {
-                    let _ = std::fs::remove_file(&lock_path);
+                    let _ = std::fs::remove_file(lock_path);
                     return Err(LeaseError::Io(error.to_string()));
                 }
-                return Ok(FileLease { lock_path, owner });
+                return Ok(Some(FileLease {
+                    lock_path: lock_path.to_path_buf(),
+                    owner: owner.to_string(),
+                }));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if stale(&lock_path) {
-                    let observed = std::fs::read_to_string(&lock_path).ok();
-                    // Another process may have taken over between the check and
-                    // the removal; only delete the lock we judged stale.
-                    if observed.is_some() && std::fs::read_to_string(&lock_path).ok() == observed {
-                        let _ = std::fs::remove_file(&lock_path);
-                    }
-                    continue;
+                if !stale(lock_path) {
+                    return Ok(None);
                 }
-                if Instant::now() >= deadline {
-                    let current = std::fs::read_to_string(&lock_path)
-                        .unwrap_or_default()
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("unknown")
-                        .to_string();
-                    return Err(LeaseError::Busy(current));
+                let observed = std::fs::read_to_string(lock_path).ok();
+                // Another process may have taken over between the check and the
+                // removal; only delete the lock we judged stale.
+                if observed.is_some() && std::fs::read_to_string(lock_path).ok() == observed {
+                    let _ = std::fs::remove_file(lock_path);
                 }
-                tokio::time::sleep(POLL).await;
+                // Loop: the next create_new decides who wins the takeover.
             }
             Err(error) => return Err(LeaseError::Io(error.to_string())),
         }

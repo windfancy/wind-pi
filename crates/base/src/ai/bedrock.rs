@@ -90,8 +90,9 @@ impl Provider for BedrockProvider {
         &self,
         model: &Model,
         request: ChatRequest<'_>,
-    ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>> + Send + 'static
-    {
+    ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>>
+    + Send
+    + 'static {
         let body = build_request_body(model, &request);
         let client = self.client.clone();
         let endpoint = self.endpoint.clone();
@@ -102,8 +103,7 @@ impl Provider for BedrockProvider {
             let (sender, receiver) = unbounded_channel();
             tokio::spawn(async move {
                 let url = format!("{endpoint}/model/{model_id}/converse-stream");
-                if let Err(error) =
-                    pump(&client, &url, &region, &credentials, body, &sender).await
+                if let Err(error) = pump(&client, &url, &region, &credentials, body, &sender).await
                 {
                     let _ = sender.send(AssistantEvent::Error {
                         message: format!("{error:#}"),
@@ -284,7 +284,10 @@ fn build_request_body(model: &Model, request: &ChatRequest<'_>) -> Value {
     if let Some(temperature) = model.temperature {
         inference["temperature"] = json!(temperature);
     }
-    if inference.as_object().is_some_and(|object| !object.is_empty()) {
+    if inference
+        .as_object()
+        .is_some_and(|object| !object.is_empty())
+    {
         body["inferenceConfig"] = inference;
     }
     body
@@ -373,21 +376,18 @@ fn header_string(headers: &[u8], wanted: &str) -> Option<String> {
                 None
             }
             6 => {
-                let len = u16::from_be_bytes([
-                    *headers.get(position)?,
-                    *headers.get(position + 1)?,
-                ]) as usize;
+                let len = u16::from_be_bytes([*headers.get(position)?, *headers.get(position + 1)?])
+                    as usize;
                 position += 2 + len;
                 None
             }
             7 => {
-                let len = u16::from_be_bytes([
-                    *headers.get(position)?,
-                    *headers.get(position + 1)?,
-                ]) as usize;
+                let len = u16::from_be_bytes([*headers.get(position)?, *headers.get(position + 1)?])
+                    as usize;
                 position += 2;
-                let text =
-                    std::str::from_utf8(headers.get(position..position + len)?).ok()?.to_string();
+                let text = std::str::from_utf8(headers.get(position..position + len)?)
+                    .ok()?
+                    .to_string();
                 position += len;
                 Some(text)
             }
@@ -452,19 +452,21 @@ impl ConverseParser {
                 let index = block_index(&value);
                 let delta = value.get("delta").cloned().unwrap_or(Value::Null);
                 if let Some(text) = delta.get("text").and_then(Value::as_str)
-                    && !text.is_empty() {
-                        events.push(AssistantEvent::TextDelta {
-                            delta: text.to_string(),
-                        });
-                    }
+                    && !text.is_empty()
+                {
+                    events.push(AssistantEvent::TextDelta {
+                        delta: text.to_string(),
+                    });
+                }
                 if let Some(text) = delta
                     .pointer("/reasoningContent/text")
                     .and_then(Value::as_str)
-                    && !text.is_empty() {
-                        events.push(AssistantEvent::ThinkingDelta {
-                            delta: text.to_string(),
-                        });
-                    }
+                    && !text.is_empty()
+                {
+                    events.push(AssistantEvent::ThinkingDelta {
+                        delta: text.to_string(),
+                    });
+                }
                 if let Some(input) = delta.pointer("/toolUse/input").and_then(Value::as_str) {
                     if let Some(tool) = self.tools.get_mut(&index) {
                         tool.arguments.push_str(input);
@@ -490,7 +492,10 @@ impl ConverseParser {
             }
             "messageStop" => {
                 self.stop_reason = Some(map_stop_reason(
-                    value.get("stopReason").and_then(Value::as_str).unwrap_or_default(),
+                    value
+                        .get("stopReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
                 ));
             }
             "metadata" => {
@@ -567,12 +572,7 @@ fn string_of(value: &Value, name: &str) -> String {
 }
 
 fn parse_usage(value: &Value) -> Usage {
-    let count = |name: &str| {
-        value
-            .get(name)
-            .and_then(Value::as_u64)
-            .unwrap_or_default()
-    };
+    let count = |name: &str| value.get(name).and_then(Value::as_u64).unwrap_or_default();
     Usage {
         input: count("inputTokens"),
         output: count("outputTokens"),
@@ -781,7 +781,10 @@ mod tests {
         assert_eq!(frames[0].0, "messageStart");
 
         // A frame split across two chunks is buffered.
-        let split = frame("contentBlockDelta", br#"{"contentBlockIndex":0,"delta":{"text":"Hi"}}"#);
+        let split = frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":"Hi"}}"#,
+        );
         let (first, second) = split.split_at(10);
         assert!(decoder.push(first).is_empty());
         let frames = decoder.push(second);

@@ -10,10 +10,10 @@ use ratatui::widgets::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::tui::app::{App, PickItem, PickMode};
 use wind_pi_base::profiles::compact_tokens;
 use wind_pi_base::settings::{Group, SettingKey};
 use wind_pi_base::tools::ApprovalRequest;
-use crate::tui::app::{App, PickItem, PickMode};
 
 const PROMPT_PREFIX: &str = "> ";
 
@@ -160,11 +160,15 @@ fn render_completion(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let visible = completion.items.len().min(area.height as usize);
-    let start = completion
-        .index
-        .saturating_sub(visible.saturating_sub(1));
+    let start = completion.index.saturating_sub(visible.saturating_sub(1));
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (offset, item) in completion.items.iter().skip(start).take(visible).enumerate() {
+    for (offset, item) in completion
+        .items
+        .iter()
+        .skip(start)
+        .take(visible)
+        .enumerate()
+    {
         let index = start + offset;
         let style = if index == completion.index {
             Style::new().fg(Color::Black).bg(app.theme.accent)
@@ -177,14 +181,17 @@ fn render_completion(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: Rect) {
-    let border_style = if app.running {
-        Style::new().fg(app.theme.dim)
+    // While a panel owns the keyboard the prompt takes no input at all, so the
+    // box says so: a live-looking prompt that silently drops every keystroke is
+    // indistinguishable from a broken interface.
+    let (title, border_style) = if app.panel_open() {
+        (" prompt (panel open) ", Style::new().fg(app.theme.dim))
+    } else if app.running {
+        (" prompt ", Style::new().fg(app.theme.dim))
     } else {
-        Style::new().fg(app.theme.accent)
+        (" prompt ", Style::new().fg(app.theme.accent))
     };
-    let block = Block::bordered()
-        .title(" prompt ")
-        .border_style(border_style);
+    let block = Block::bordered().title(title).border_style(border_style);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -288,9 +295,15 @@ fn window_text(chars: &[char], start: usize, width: usize) -> String {
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, area);
     let mut spans = vec![
-        Span::styled(app.settings.model.clone(), Style::new().fg(app.theme.accent)),
+        Span::styled(
+            app.settings.model.clone(),
+            Style::new().fg(app.theme.accent),
+        ),
         Span::styled("  |  ", Style::new().fg(app.theme.dim)),
-        Span::styled(app.cwd.display().to_string(), Style::new().fg(app.theme.dim)),
+        Span::styled(
+            app.cwd.display().to_string(),
+            Style::new().fg(app.theme.dim),
+        ),
     ];
     if let Some(tps) = app.tokens_per_second {
         spans.push(Span::styled("  |  ", Style::new().fg(app.theme.dim)));
@@ -333,32 +346,35 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     // This line is one row, so anything at the right end is the first thing a
     // narrow terminal truncates; the state that matters most goes first.
     let mut spans = Vec::new();
+    // Scrolled away from the bottom, the transcript stops moving and a queued
+    // message leaves no visible trace: say so first, or the interface looks
+    // broken and the prompt looks dead.
+    if !app.follow {
+        spans.push(Span::styled(
+            "scrolled (Ctrl+End follows) ",
+            Style::new().fg(app.theme.accent),
+        ));
+    }
     if app.settings_open {
         spans.push(Span::styled(
             "settings: Enter save, Esc cancel ",
             Style::new().fg(app.theme.accent),
         ));
     } else if app.running {
-        let elapsed = app
-            .run_started
-            .map_or(0.0, |started| started.elapsed().as_secs_f64());
+        // Whole seconds, read from the same value the loop uses to decide when
+        // to repaint: a tenth-of-a-second label would cost ten repaints a
+        // second, and each one moves the cursor and resets its blink.
         spans.push(Span::styled(
-            format!("running {elapsed:.1}s "),
+            format!("running {}s ", app.elapsed_seconds()),
             Style::new().fg(app.theme.accent),
         ));
-        spans.push(Span::styled(
-            " Esc abort",
-            Style::new().fg(app.theme.dim),
-        ));
+        spans.push(Span::styled(" Esc abort", Style::new().fg(app.theme.dim)));
         spans.push(Span::styled(
             "  Enter steer  Alt+Enter follow-up",
             Style::new().fg(app.theme.dim),
         ));
     } else {
-        spans.push(Span::styled(
-            "Enter send",
-            Style::new().fg(app.theme.dim),
-        ));
+        spans.push(Span::styled("Enter send", Style::new().fg(app.theme.dim)));
         spans.push(Span::styled("  /help", Style::new().fg(app.theme.dim)));
         spans.push(Span::styled(
             "  Ctrl+C quit",
@@ -367,7 +383,8 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(
             "  PgUp/PgDn scroll",
             Style::new().fg(app.theme.dim),
-        ));    }
+        ));
+    }
     let (steering, follow_up) = app.queue.counts();
     if steering > 0 || follow_up > 0 {
         spans.push(Span::styled(
@@ -385,7 +402,7 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// The `--resume` session picker.
+/// The `/session resume` session picker.
 fn render_resume(
     frame: &mut Frame,
     state: &crate::tui::app::ResumeState,
@@ -418,8 +435,7 @@ fn render_resume(
         lines.push(Line::styled(
             format!(
                 " {label:<32} {:>3} msgs  {}",
-                session.messages,
-                session.label
+                session.messages, session.label
             ),
             style,
         ));
@@ -432,10 +448,7 @@ fn render_resume(
         ));
     } else {
         lines.push(Line::styled(
-            format!(
-                " filter: {}  (Ctrl+D delete  Ctrl+R rename)",
-                state.filter
-            ),
+            format!(" filter: {}  (Ctrl+D delete  Ctrl+R rename)", state.filter),
             Style::new().fg(theme.dim),
         ));
     }
@@ -596,12 +609,14 @@ fn render_model_picker(frame: &mut Frame, app: &App) {
                                 .model_profile
                                 .as_deref()
                                 .is_some_and(|current| current.eq_ignore_ascii_case(&profile.name));
-                            format!("{}{}", profile.summary(), if active { "  ← active" } else { "" })
+                            format!(
+                                "{}{}",
+                                profile.summary(),
+                                if active { "  ← active" } else { "" }
+                            )
                         })
                         .unwrap_or_default(),
-                    PickItem::NewFromPreset => {
-                        "pick a known model, then paste its key".to_string()
-                    }
+                    PickItem::NewFromPreset => "pick a known model, then paste its key".to_string(),
                     PickItem::NewCustom => {
                         "save the model in the panel under a new name".to_string()
                     }
@@ -654,12 +669,10 @@ fn render_model_picker(frame: &mut Frame, app: &App) {
     };
     lines.push(Line::styled(
         match picker.mode {
-            PickMode::Profiles => format!(
-                " type to filter   Up/Down move   Enter select   Delete remove   {escape}"
-            ),
-            PickMode::Presets => format!(
-                " type to filter   Up/Down move   Enter add   {escape}"
-            ),
+            PickMode::Profiles => {
+                format!(" type to filter   Up/Down move   Enter select   Delete remove   {escape}")
+            }
+            PickMode::Presets => format!(" type to filter   Up/Down move   Enter add   {escape}"),
         },
         Style::new().fg(app.theme.dim),
     ));

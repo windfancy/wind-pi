@@ -7,7 +7,7 @@
 - **一个循环**：流式输出 + 工具调用，助手消息里的 tool call 与 tool result 严格一一对应。
 - **八个内置工具**（Windows 上另有 `powershell`）：`read` `write` `edit` `grep` `find` `ls` `bash` `ask_question`，同批调用并发执行；同一文件的写入先过进程内锁，再过跨进程文件租约（`.<name>.wind-pi.lock`），两个实例也不会交错读改写。
 - **国内模型开箱可用**：内置 DeepSeek / 阿里云百炼(通义千问) / 智谱 GLM / 月之暗面 Kimi / 火山方舟(豆包) / 腾讯混元 / 百度千帆(文心) / 讯飞星火 / 硅基流动 / MiniMax / 阶跃星辰 共 11 家预设，统一走 OpenAI 兼容接口；协议层仍保留 Anthropic Messages、Google Generative AI、Amazon Bedrock Converse 以便复用。
-- **会话可插、多开不串**：默认 SQLite（`--store jsonl` 回到一文件一会话）；多个实例同时写靠版本号比较，撞车自动分叉并提示；打开别人正在用的会话会先请求接管，拒绝或超时同样自动分叉；`/instances` 看得到谁在写。
+- **会话可插、多开不串**：默认 SQLite（`--store jsonl` 回到一文件一会话）；多个实例同时写靠版本号比较，撞车自动分叉并提示；打开别人正在用的会话会先请求接管，拒绝或超时同样自动分叉；`/session instances` 看得到谁在写。
 - **三种输出模式**：交互 TUI、一次性文本、`json` / `rpc` 供程序调用。
 - **可扩展**：WASM 组件工具（带 Scope 与风险审批、编译缓存、运行期热重载）、MCP 服务器、skills / 提示模板 / 主题 / 键位，全部是普通文件。
 
@@ -42,6 +42,15 @@ wind-pi config setup               # 重走向导
 wind-pi "解释一下 src/main.rs 的结构"
 wind-pi --verbose "修复 failing test"      # 同时打印完整工具输出
 wind-pi --tools read,grep,find,ls "审阅这个仓库"   # 只给只读工具
+wind-pi --memory "记住这个仓库用 cargo test --lib"  # 本次开启跨会话记忆
+```
+
+记忆也可以不开界面就审阅（详见 [docs/memory.md](docs/memory.md)）：
+
+```bash
+wind-pi memory list         # 已存条目、多久没被用到
+wind-pi memory pending      # 模型提出但没人确认的候选
+wind-pi memory accept all   # 全部收下
 ```
 
 用环境变量代替配置文件（优先级更高）：
@@ -108,11 +117,11 @@ wind-pi
 ## 终端界面
 
 ```bash
-wind-pi                 # 打开 TUI
-wind-pi -c              # 继续当前目录最近的会话
-wind-pi --resume        # 会话选择器
-wind-pi --session <id>  # 指定会话
+wind-pi                 # 打开 TUI（每次运行都新建会话）
 ```
+
+继续、选择或切换会话在 TUI 里做：`/session continue`（最近一个）、`/session resume`（选择器）、
+`/session <id>`（指定会话）。命令行上的 `-c`、`--resume`、`--session`、`--fork`、`--name` 已删除。
 
 ### 键位
 
@@ -143,13 +152,13 @@ wind-pi --session <id>  # 指定会话
 
 | 分组 | 命令 |
 | --- | --- |
-| 会话 | `/new` `/clone` `/resume` `/session` `/name [name]` `/fork [id]` `/tree` `/tree-summary <id>` `/compact` `/export [path]` `/import <path>` `/share` |
+| 会话 | `/session [list\|resume\|continue\|new\|rename <name>\|clone\|export [path]\|import <path>\|share\|instances\|<id>]` `/fork [id]` `/tree` `/tree-summary <id>` `/compact` |
 | 模型与界面 | `/model [id]` `/models [text]` `/thinking [level]` `/theme [name]` `/scoped-models [patterns]` `/config`（`/settings`） `/hotkeys` `/copy` `/clear` |
 | 工具与扩展 | `/tools [on|off|names]` `/components` `/mcp` `/mcp reload` `/skills` `/trust [on|off]` `/reload` |
-| 计划与实例 | `/plan` `/goal [on\|off\|status]` `/instances` |
+| 计划与实例 | `/plan` `/goal [on\|off\|status]` `/session instances` |
 | 其他 | `/help` `/cd <dir>` `/exit`（`/quit`） |
 
-`/export <path.html>` 导出带样式的 HTML，`.jsonl` 导出原始会话；`/share` 把当前会话传成私有 GitHub gist（需要 `GITHUB_TOKEN` 或 `GH_TOKEN` 带 gist 权限）。
+`/session export <path.html>` 导出带样式的 HTML，`.jsonl` 导出原始会话；`/session share` 把当前会话传成私有 GitHub gist（需要 `GITHUB_TOKEN` 或 `GH_TOKEN` 带 gist 权限）。
 
 ### goal 模式
 
@@ -243,7 +252,7 @@ wind-pi --session <id>  # 指定会话
 | `WIND_PI_MODE` | 输出模式 |
 | `WIND_PI_THEME` / `WIND_PI_FONT_SIZE` | 主题 / Windows 控制台字号 |
 | `WIND_PI_HOME` | 配置目录（默认 exe 所在目录） |
-| `GITHUB_TOKEN` / `GH_TOKEN` | `/share` 的 gist 凭据 |
+| `GITHUB_TOKEN` / `GH_TOKEN` | `/session share` 的 gist 凭据 |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` | Bedrock 凭据与区域 |
 
 Windows 上 `bash` 工具会自动在 PATH 里找 Git Bash（跳过 System32 里的 WSL 启动器），并先探测能否启动；不能启动则回退 `cmd /C`。
@@ -275,14 +284,9 @@ wind-pi config set api-key-command 'gh auth token'
 <工作目录>/sessions/2026-01-01_09-30-15_a1b2c3d4.jsonl   # --store jsonl
 ```
 
-`wind-pi sessions import` 把旧的 JSONL 目录搬进库（幂等，已有 id 跳过）；库为空而目录里还有 JSONL 时，首次启动会提醒。多个实例同时写同一个会话不会互相覆盖：后写的一方拿到 `Diverged`，自动分叉到对方的分支并提示新会话 id。打开别的实例已登记的会话时，先发接管请求：对方 2 秒内接受则继续，拒绝或无应答就分叉；交互界面每 5 秒自动应答一次。`/instances` 列出最近 5 分钟内写过库的进程。
+旧 JSONL 目录不需要迁移：加 `--store jsonl` 直接读（库为空而目录里还有 JSONL 时，首次启动会提醒）。多个实例同时写同一个会话不会互相覆盖：后写的一方拿到 `Diverged`，自动分叉到对方的分支并提示新会话 id。打开别的实例已登记的会话时，交互界面每 5 秒自动应答接管请求。`/session instances` 列出最近 5 分钟内写过库的进程。
 
 ```bash
-wind-pi --continue          # 当前目录最近的会话
-wind-pi --resume            # 选择器
-wind-pi --session <id|path> # 指定会话
-wind-pi --fork <id|path>    # 复制成新会话
-wind-pi --name <name>       # 命名
 wind-pi --session-dir <dir> # 换存储目录
 wind-pi --store sqlite|jsonl # 选后端（默认 sqlite）
 wind-pi --no-session        # 不写盘

@@ -57,7 +57,10 @@ fn read_range(path: &str, arguments: &Value) -> String {
         (None, None) => path.to_string(),
         (Some(start), None) => format!("{path}:{start}-"),
         (None, Some(count)) => format!("{path}:1-{count}"),
-        (Some(start), Some(count)) => format!("{path}:{start}-{}", start.saturating_add(count.saturating_sub(1))),
+        (Some(start), Some(count)) => format!(
+            "{path}:{start}-{}",
+            start.saturating_add(count.saturating_sub(1))
+        ),
     }
 }
 

@@ -43,11 +43,7 @@ struct State {
 }
 
 impl RefreshingKey {
-    pub fn new(
-        command: impl Into<String>,
-        cwd: PathBuf,
-        initial: impl Into<String>,
-    ) -> Self {
+    pub fn new(command: impl Into<String>, cwd: PathBuf, initial: impl Into<String>) -> Self {
         let initial = initial.into();
         Self {
             command: command.into(),
@@ -208,12 +204,21 @@ mod tests {
     #[tokio::test]
     async fn a_burst_of_rejections_runs_the_command_once() {
         let key = helper("echo sk-refreshed");
-        assert_eq!(key.refresh("sk-initial").await.unwrap(), Some("sk-refreshed".into()));
+        assert_eq!(
+            key.refresh("sk-initial").await.unwrap(),
+            Some("sk-refreshed".into())
+        );
         // A second request that failed with the same base key reuses the
         // replacement instead of running the command again.
-        assert_eq!(key.refresh("sk-initial").await.unwrap(), Some("sk-refreshed".into()));
+        assert_eq!(
+            key.refresh("sk-initial").await.unwrap(),
+            Some("sk-refreshed".into())
+        );
         assert_eq!(key.key_for("sk-initial"), "sk-refreshed");
-        assert_eq!(RequestKey::new(Some(&key), "sk-initial").current(), "sk-refreshed");
+        assert_eq!(
+            RequestKey::new(Some(&key), "sk-initial").current(),
+            "sk-refreshed"
+        );
     }
 
     #[tokio::test]
@@ -226,7 +231,10 @@ mod tests {
     #[tokio::test]
     async fn past_the_window_the_command_runs_again() {
         let key = helper("echo sk-refreshed");
-        assert_eq!(key.refresh("sk-initial").await.unwrap(), Some("sk-refreshed".into()));
+        assert_eq!(
+            key.refresh("sk-initial").await.unwrap(),
+            Some("sk-refreshed".into())
+        );
         {
             let mut state = key.state();
             if let Some(at) = state.fetched_at.as_mut() {
@@ -235,9 +243,14 @@ mod tests {
         }
         // Still the same value (the command is deterministic), but the command
         // was run again, which is what an actual expiry needs.
-        assert_eq!(key.refresh("sk-initial").await.unwrap(), Some("sk-refreshed".into()));
+        assert_eq!(
+            key.refresh("sk-initial").await.unwrap(),
+            Some("sk-refreshed".into())
+        );
         assert!(
-            key.state().fetched_at.is_some_and(|at| at.elapsed() < REUSE_WINDOW),
+            key.state()
+                .fetched_at
+                .is_some_and(|at| at.elapsed() < REUSE_WINDOW),
             "the window must be restarted by the second fetch"
         );
     }

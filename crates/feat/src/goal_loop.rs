@@ -70,8 +70,7 @@ impl GoalLoop {
         for criterion in &mut plan.goal_criteria {
             if matches!(
                 criterion.acceptance,
-                wind_pi_base::plan::Acceptance::Deferred
-                    | wind_pi_base::plan::Acceptance::Manual
+                wind_pi_base::plan::Acceptance::Deferred | wind_pi_base::plan::Acceptance::Manual
             ) {
                 continue;
             }
@@ -134,25 +133,29 @@ impl GoalLoop {
         }
         // A criterion that is only prose can never be proven, so replanning
         // cannot help: fail honestly instead of burning revisions.
-        let only_prose = plan.goal_criteria.iter().all(|criterion| !criterion.is_required
-            || matches!(
-                criterion.acceptance,
-                wind_pi_base::plan::Acceptance::Deferred
-                    | wind_pi_base::plan::Acceptance::Manual
-            ));
+        let only_prose = plan.goal_criteria.iter().all(|criterion| {
+            !criterion.is_required
+                || matches!(
+                    criterion.acceptance,
+                    wind_pi_base::plan::Acceptance::Deferred
+                        | wind_pi_base::plan::Acceptance::Manual
+                )
+        });
         if only_prose {
             return GoalDecision::Finish {
                 outcome: GoalOutcome::Unreachable {
-                    reason:
-                        "no criterion can be verified objectively (analysis gave prose only)"
-                            .to_string(),
+                    reason: "no criterion can be verified objectively (analysis gave prose only)"
+                        .to_string(),
                 },
             };
         }
         if plan.revision >= self.max_revisions {
             return GoalDecision::Finish {
                 outcome: GoalOutcome::BudgetExhausted {
-                    reason: format!("revision {} reached limit {}", plan.revision, self.max_revisions),
+                    reason: format!(
+                        "revision {} reached limit {}",
+                        plan.revision, self.max_revisions
+                    ),
                 },
             };
         }
@@ -162,7 +165,10 @@ impl GoalLoop {
             .iter()
             .filter(|criterion| {
                 criterion.is_required
-                    && !criterion.verdict.as_ref().is_some_and(|evidence| evidence.passed)
+                    && !criterion
+                        .verdict
+                        .as_ref()
+                        .is_some_and(|evidence| evidence.passed)
             })
             .map(|criterion| criterion.id.clone())
             .collect();
@@ -224,9 +230,7 @@ impl GoalLoop {
 
     /// Persists a terminal outcome.
     pub fn persist(&self, outcome: &GoalOutcome) {
-        self.driver
-            .record_goal_outcome(outcome)
-            .ok();
+        self.driver.record_goal_outcome(outcome).ok();
     }
 }
 
@@ -271,9 +275,9 @@ mod tests {
     use super::*;
     use crate::plan_driver::PlanDriverPort;
     use std::sync::Mutex;
-    use wind_pi_base::plan::{Acceptance, NodeStatus, PlanNode, VerifyEvidence};
-    use wind_pi_kern::ports::planner::{PlanFuture, Objective};
     use wind_pi_base::plan::PlanVerdict;
+    use wind_pi_base::plan::{Acceptance, NodeStatus, PlanNode, VerifyEvidence};
+    use wind_pi_kern::ports::planner::{Objective, PlanFuture};
 
     struct FakePlanner {
         reply: String,
@@ -307,7 +311,10 @@ mod tests {
 
     fn goal_loop(calls: usize, max: u32) -> GoalLoop {
         GoalLoop::new(
-            Arc::new(FakePlanner { reply: String::new(), calls: Mutex::new(calls) }),
+            Arc::new(FakePlanner {
+                reply: String::new(),
+                calls: Mutex::new(calls),
+            }),
             Arc::new(FakeDriver),
             Arc::new(FakeVerifier),
             max,
@@ -317,10 +324,18 @@ mod tests {
 
     struct FakeDriver;
     impl PlanDriverPort for FakeDriver {
-        fn snapshot(&self) -> Option<Result<Plan, String>> { None }
-        fn record(&self, _p: &Plan, _n: &str) -> Result<(), String> { Ok(()) }
-        fn record_verdict(&self, _v: &PlanVerdict) -> Result<(), String> { Ok(()) }
-        fn record_goal_outcome(&self, _o: &GoalOutcome) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self) -> Option<Result<Plan, String>> {
+            None
+        }
+        fn record(&self, _p: &Plan, _n: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn record_verdict(&self, _v: &PlanVerdict) -> Result<(), String> {
+            Ok(())
+        }
+        fn record_goal_outcome(&self, _o: &GoalOutcome) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     /// A verifier that always reports success, proving the wiring from check
@@ -371,10 +386,16 @@ mod tests {
         // it as Achieved. Before the fix this never happened.
         let plan = Plan::new("o", vec![node()]).with_criterion(criterion_with(
             "done-1",
-            Acceptance::Artifact { path: "out".into(), min_bytes: None },
+            Acceptance::Artifact {
+                path: "out".into(),
+                min_bytes: None,
+            },
         ));
         let mut loop_ = GoalLoop::new(
-            Arc::new(FakePlanner { reply: String::new(), calls: Mutex::new(0) }),
+            Arc::new(FakePlanner {
+                reply: String::new(),
+                calls: Mutex::new(0),
+            }),
             Arc::new(FakeDriver),
             Arc::new(PassingVerifier),
             2,
@@ -386,7 +407,9 @@ mod tests {
         assert!(plan.goal_achieved(), "evidence written, goal met");
         assert_eq!(
             loop_.evaluate(&plan, false),
-            GoalDecision::Finish { outcome: GoalOutcome::Achieved }
+            GoalDecision::Finish {
+                outcome: GoalOutcome::Achieved
+            }
         );
     }
 
@@ -400,19 +423,28 @@ mod tests {
             definition_of_done: vec!["done".into()],
             criteria: vec![wind_pi_base::plan::CriterionSpec {
                 text: "done".into(),
-                acceptance: Some(Acceptance::Artifact { path: "out".into(), min_bytes: None }),
+                acceptance: Some(Acceptance::Artifact {
+                    path: "out".into(),
+                    min_bytes: None,
+                }),
             }],
             ..Default::default()
         };
         let mut loop_ = GoalLoop::new(
-            Arc::new(FakePlanner { reply, calls: Mutex::new(0) }),
+            Arc::new(FakePlanner {
+                reply,
+                calls: Mutex::new(0),
+            }),
             Arc::new(FakeDriver),
             Arc::new(FakeVerifier),
             2,
             true,
         );
         let seeded = Plan::new("o", vec![node()]);
-        let seeded = Plan { analysis: Some(analysis), ..seeded };
+        let seeded = Plan {
+            analysis: Some(analysis),
+            ..seeded
+        };
         loop_.seed(&seeded);
         let feedback = ReplanFeedback {
             objective: "o".into(),
@@ -423,16 +455,18 @@ mod tests {
         };
         let replanned = loop_.replan(&feedback).await.expect("replan works");
         assert_eq!(replanned.revision, 1);
-        assert_eq!(replanned.goal_criteria.len(), 1, "criteria rebuilt from saved analysis");
+        assert_eq!(
+            replanned.goal_criteria.len(),
+            1,
+            "criteria rebuilt from saved analysis"
+        );
         assert!(replanned.analysis.is_some());
     }
 
     #[test]
     fn deferred_criteria_never_self_certify() {
-        let plan = Plan::new("o", vec![node()]).with_criterion(criterion_with(
-            "done-1",
-            Acceptance::Deferred,
-        ));
+        let plan = Plan::new("o", vec![node()])
+            .with_criterion(criterion_with("done-1", Acceptance::Deferred));
         assert!(!plan.goal_achieved());
     }
 
@@ -458,10 +492,20 @@ mod tests {
 
     fn node() -> PlanNode {
         PlanNode {
-            id: "a".into(), title: "A".into(), kind: wind_pi_base::plan::NodeKind::Step,
-            status: NodeStatus::Done, attempt: 0, max_attempts: 2, depends_on: Vec::new(),
-            tool_hint: None, blocked: None, result: None, acceptance: None, verdict: None,
-            started_at_ms: None, finished_at_ms: None,
+            id: "a".into(),
+            title: "A".into(),
+            kind: wind_pi_base::plan::NodeKind::Step,
+            status: NodeStatus::Done,
+            attempt: 0,
+            max_attempts: 2,
+            depends_on: Vec::new(),
+            tool_hint: None,
+            blocked: None,
+            result: None,
+            acceptance: None,
+            verdict: None,
+            started_at_ms: None,
+            finished_at_ms: None,
         }
     }
 
@@ -469,7 +513,12 @@ mod tests {
     fn all_passing_criteria_achieve_the_goal() {
         let mut loop_ = goal_loop(0, 2);
         let plan = Plan::new("o", vec![node()]).with_criterion(criterion("a", true));
-        assert_eq!(loop_.evaluate(&plan, false), GoalDecision::Finish { outcome: GoalOutcome::Achieved });
+        assert_eq!(
+            loop_.evaluate(&plan, false),
+            GoalDecision::Finish {
+                outcome: GoalOutcome::Achieved
+            }
+        );
     }
 
     #[test]
@@ -477,7 +526,9 @@ mod tests {
         let mut loop_ = goal_loop(0, 2);
         let plan = Plan::new("o", vec![node()]).with_criterion(criterion("a", false));
         match loop_.evaluate(&plan, true) {
-            GoalDecision::Finish { outcome: GoalOutcome::BudgetExhausted { .. } } => {}
+            GoalDecision::Finish {
+                outcome: GoalOutcome::BudgetExhausted { .. },
+            } => {}
             other => panic!("expected BudgetExhausted, got {other:?}"),
         }
     }
@@ -490,7 +541,10 @@ mod tests {
         let plan = Plan::new("o", vec![node()]).with_criterion(GoalCriterion {
             id: "a".into(),
             text: "a".into(),
-            acceptance: Acceptance::Artifact { path: "out".into(), min_bytes: None },
+            acceptance: Acceptance::Artifact {
+                path: "out".into(),
+                min_bytes: None,
+            },
             is_required: true,
             verdict: Some(VerifyEvidence {
                 passed: false,
@@ -504,16 +558,25 @@ mod tests {
         } else {
             panic!("first evaluation should replan");
         }
-        assert_eq!(loop_.evaluate(&plan, false), GoalDecision::Finish { outcome: GoalOutcome::Unreachable { reason: "no progress across replans: the same criteria remain unmet".into() } });
+        assert_eq!(
+            loop_.evaluate(&plan, false),
+            GoalDecision::Finish {
+                outcome: GoalOutcome::Unreachable {
+                    reason: "no progress across replans: the same criteria remain unmet".into()
+                }
+            }
+        );
     }
 
     #[test]
     fn prose_only_fails_fast_without_replanning() {
         let mut loop_ = goal_loop(0, 3);
-        let plan = Plan::new("o", vec![node()])
-            .with_criterion(criterion_with("a", Acceptance::Deferred));
+        let plan =
+            Plan::new("o", vec![node()]).with_criterion(criterion_with("a", Acceptance::Deferred));
         match loop_.evaluate(&plan, false) {
-            GoalDecision::Finish { outcome: GoalOutcome::Unreachable { .. } } => {}
+            GoalDecision::Finish {
+                outcome: GoalOutcome::Unreachable { .. },
+            } => {}
             other => panic!("prose-only should fail fast, got {other:?}"),
         }
     }

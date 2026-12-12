@@ -184,7 +184,10 @@ pub fn unique_name(base: &str, existing: &[ModelProfile]) -> String {
     } else {
         base
     };
-    if !existing.iter().any(|profile| profile.name.eq_ignore_ascii_case(base)) {
+    if !existing
+        .iter()
+        .any(|profile| profile.name.eq_ignore_ascii_case(base))
+    {
         return base.to_string();
     }
     for suffix in 2..1000 {
@@ -266,7 +269,10 @@ mod tests {
         let profile = ModelProfile::from_catalog(model, &[]);
         assert_eq!(profile.name, "qwen-plus");
         assert_eq!(profile.preset.as_deref(), Some("dashscope"));
-        assert_eq!(profile.endpoint(), Some("https://dashscope.aliyuncs.com/compatible-mode/v1"));
+        assert_eq!(
+            profile.endpoint(),
+            Some("https://dashscope.aliyuncs.com/compatible-mode/v1")
+        );
         assert_eq!(profile.context_window(), Some(131_072));
         assert!(!profile.has_key());
     }

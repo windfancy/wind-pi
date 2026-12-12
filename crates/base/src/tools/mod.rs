@@ -1,17 +1,17 @@
 //! Tool declarations, execution context, and the registry the agent loop uses.
 
-pub mod gate;
 pub mod bash;
 pub mod edit;
 pub mod find;
+pub mod gate;
 pub mod glob;
 pub mod grep;
 pub mod ls;
 pub mod port;
-pub mod read;
 #[cfg(windows)]
 pub mod powershell;
 pub mod question;
+pub mod read;
 pub mod truncate;
 pub mod walk;
 pub mod write;
@@ -621,7 +621,9 @@ impl ToolRegistry {
             let Some(tool) = inner.tools.get(name) else {
                 continue;
             };
-            let Some(section) = port::BuiltinTool::metadata(tool.clone()).prompt_section(tool.name()) else {
+            let Some(section) =
+                port::BuiltinTool::metadata(tool.clone()).prompt_section(tool.name())
+            else {
                 continue;
             };
             if !sections.contains(&section) {
@@ -796,7 +798,12 @@ impl ToolRegistry {
 
     /// Runs a tool call. Unknown, disabled, and failing tools become error
     /// results, so the model always receives a tool result for every call.
-    pub async fn execute(&self, name: &str, arguments: &Value, context: &ToolContext) -> ToolOutput {
+    pub async fn execute(
+        &self,
+        name: &str,
+        arguments: &Value,
+        context: &ToolContext,
+    ) -> ToolOutput {
         // The lock is released before the call: a tool may run for minutes.
         let tool = {
             let inner = self.inner.lock().expect("tool registry lock");
@@ -822,7 +829,13 @@ impl ToolRegistry {
         let risk = port::to_level(metadata.call_risk(&call).await);
         let gate = gate::Gate::new(self.risk_limit, context.grants(), context.approval());
         match gate
-            .admit(name, risk, &metadata.summary(name), arguments, context.cancel())
+            .admit(
+                name,
+                risk,
+                &metadata.summary(name),
+                arguments,
+                context.cancel(),
+            )
             .await
         {
             gate::Admission::Allow => {}
@@ -911,7 +924,12 @@ mod tests {
         cancel.cancel();
 
         let approved = handle
-            .request("x".to_string(), "high".to_string(), "y".to_string(), &cancel)
+            .request(
+                "x".to_string(),
+                "high".to_string(),
+                "y".to_string(),
+                &cancel,
+            )
             .await;
         assert_eq!(approved, ApprovalDecision::Deny);
         // The request still reached the front end; it is the run that gave up.
@@ -936,7 +954,10 @@ mod tests {
         });
         let pending = rx.recv().await.expect("request reaches the front end");
         assert!(pending.responder.send(ApprovalDecision::AllowOnce).is_ok());
-        assert_eq!(asked.await.expect("request task finished"), ApprovalDecision::AllowOnce);
+        assert_eq!(
+            asked.await.expect("request task finished"),
+            ApprovalDecision::AllowOnce
+        );
     }
 
     #[test]
@@ -951,7 +972,10 @@ mod tests {
         assert!(grants.allows_tool("scan.sqlmap"));
         assert!(!grants.allows_tool("tmpl.scan"));
         assert_eq!(grants.ceiling().as_deref(), Some("high"));
-        assert_eq!(grants.summary().as_deref(), Some("ceiling high · tools scan.sqlmap"));
+        assert_eq!(
+            grants.summary().as_deref(),
+            Some("ceiling high · tools scan.sqlmap")
+        );
 
         // A clone shares the same set: the front end and the run see one state.
         let shared = grants.clone();
@@ -1001,7 +1025,11 @@ mod tests {
             self.section.map(str::to_string)
         }
 
-        fn execute<'a>(&'a self, _arguments: &'a Value, _context: &'a ToolContext) -> ToolFuture<'a> {
+        fn execute<'a>(
+            &'a self,
+            _arguments: &'a Value,
+            _context: &'a ToolContext,
+        ) -> ToolFuture<'a> {
             Box::pin(async { Ok(ToolOutput::ok("ok")) })
         }
     }
@@ -1064,7 +1092,9 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 let lock = context.file_lock(&path);
                 let _guard = lock.lock().await;
-                write_atomically(path, b"serialized".to_vec()).await.unwrap();
+                write_atomically(path, b"serialized".to_vec())
+                    .await
+                    .unwrap();
             }));
         }
         for handle in handles {
@@ -1079,7 +1109,9 @@ mod tests {
         let dir = crate::test_support::temp_dir("atomic");
         let path = dir.join("a.txt");
         std::fs::write(&path, "old").unwrap();
-        write_atomically(path.clone(), b"new".to_vec()).await.unwrap();
+        write_atomically(path.clone(), b"new".to_vec())
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1111,7 +1143,11 @@ mod tests {
         use crate::risk::RiskLevel;
         let registry = ToolRegistry::coding_agent();
         for read_only in ["read", "grep", "find", "ls"] {
-            assert_eq!(registry.risk_of(read_only), Some(RiskLevel::Low), "{read_only}");
+            assert_eq!(
+                registry.risk_of(read_only),
+                Some(RiskLevel::Low),
+                "{read_only}"
+            );
         }
         for mutating in ["write", "edit", "bash"] {
             assert_eq!(

@@ -1,12 +1,17 @@
-use std::path::{Path, PathBuf};
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use wind_pi::tools::{ToolContext, ToolRegistry};
 use wind_pi::wasm::{Scope, load_components};
 
-fn dir() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata") }
+fn dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
+}
 fn data() -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp").join(format!("smb-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap(); d
+    let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-tmp")
+        .join(format!("smb-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
 }
 
 #[tokio::test]
@@ -21,11 +26,17 @@ async fn smb_batch_attempt_reaches_auth_decision() {
     scope.allow_hosts.push(host.clone());
     let tools = load_components(&dir(), data(), &scope);
     let registry = ToolRegistry::new(tools);
-    let out = registry.execute("auth_smb", &json!({
-        "host": host, "port": 445,
-        "credentials": [{ "user": user, "pass": pass }],
-        "domain": domain, "timeout_secs": 5, "segment": 0
-    }), &ToolContext::new(".")).await;
+    let out = registry
+        .execute(
+            "auth_smb",
+            &json!({
+                "host": host, "port": 445,
+                "credentials": [{ "user": user, "pass": pass }],
+                "domain": domain, "timeout_secs": 5, "segment": 0
+            }),
+            &ToolContext::new("."),
+        )
+        .await;
     println!("SMB OUTPUT: {}", out.text);
     println!("SMB DETAIL: {:?}", out.details);
     assert!(!out.is_error, "tool error: {}", out.text);

@@ -37,11 +37,7 @@ async fn oob_listener_captures_callback_bytes() {
     let components = work_dir().join("components");
     std::fs::create_dir_all(&components).unwrap();
     std::fs::copy(&source, components.join("wt.oob.wasm")).unwrap();
-    let registry = ToolRegistry::new(load_components(
-        &components,
-        work_dir(),
-        &Scope::default(),
-    ));
+    let registry = ToolRegistry::new(load_components(&components, work_dir(), &Scope::default()));
     let context = ToolContext::new(".");
     let listen = registry
         .execute("oob_listen", &json!({"port": 0}), &context)
@@ -57,11 +53,7 @@ async fn oob_listener_captures_callback_bytes() {
     stream.write_all(b"hello-oob").unwrap();
     drop(stream);
     let poll = registry
-        .execute(
-            "oob_poll",
-            &json!({"id": id, "wait_ms": 1000}),
-            &context,
-        )
+        .execute("oob_poll", &json!({"id": id, "wait_ms": 1000}), &context)
         .await;
     assert!(!poll.is_error, "{}", poll.text);
     assert!(poll.text.contains("1 个事件"), "{}", poll.text);
@@ -83,11 +75,7 @@ async fn oob_http_parses_callback_request() {
     let components = work_dir().join("components-http");
     std::fs::create_dir_all(&components).unwrap();
     std::fs::copy(&source, components.join("wt.oob.wasm")).unwrap();
-    let registry = ToolRegistry::new(load_components(
-        &components,
-        work_dir(),
-        &Scope::default(),
-    ));
+    let registry = ToolRegistry::new(load_components(&components, work_dir(), &Scope::default()));
     let context = ToolContext::new(".");
     let listen = registry
         .execute("oob_listen", &json!({"port": 0}), &context)
@@ -100,10 +88,9 @@ async fn oob_http_parses_callback_request() {
         panic!("missing listener id/port: {details}");
     };
     let mut stream = TcpStream::connect(("127.0.0.1", port as u16)).unwrap();
-    stream.write_all(
-        b"GET /cb?token=abc HTTP/1.1\r\nHost: callback.test\r\nX-Probe: yes\r\n\r\nbody",
-    )
-    .unwrap();
+    stream
+        .write_all(b"GET /cb?token=abc HTTP/1.1\r\nHost: callback.test\r\nX-Probe: yes\r\n\r\nbody")
+        .unwrap();
     drop(stream);
     let output = registry
         .execute(
@@ -118,7 +105,6 @@ async fn oob_http_parses_callback_request() {
     assert!(details.contains("/cb"), "{details}");
     assert!(details.contains("\"token_hit\":true"), "{details}");
 }
-
 
 fn spawn_dns() -> u16 {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -144,7 +130,8 @@ fn spawn_dns() -> u16 {
             response.extend_from_slice(&0u16.to_be_bytes());
             response.extend_from_slice(&query[12..]);
             if hit {
-                response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+                response
+                    .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
             }
             let _ = socket.send_to(&response, peer);
         }

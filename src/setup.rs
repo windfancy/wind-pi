@@ -38,21 +38,23 @@ pub fn parse_args(args: &[String]) -> Result<ConfigCommand> {
     match command {
         "show" | "" => Ok(ConfigCommand::Show),
         "path" => Ok(ConfigCommand::Path),
-        "keys" => Ok(ConfigCommand::Keys(args.get(1).map(|value| value.to_string()))),
+        "keys" => Ok(ConfigCommand::Keys(
+            args.get(1).map(|value| value.to_string()),
+        )),
         "list" | "providers" => Ok(ConfigCommand::List),
         "profiles" | "profile" => Ok(ConfigCommand::Profiles),
         "setup" | "init" => Ok(ConfigCommand::Setup),
         "help" | "-h" | "--help" => Ok(ConfigCommand::Help),
         "get" => {
-            let key = args.get(1).with_context(|| {
-                "config get needs a key; run `wind-pi config keys` to list them"
-            })?;
+            let key = args.get(1).with_context(
+                || "config get needs a key; run `wind-pi config keys` to list them",
+            )?;
             Ok(ConfigCommand::Get(normalize_key(key)))
         }
         "set" => {
-            let key = args.get(1).with_context(|| {
-                "config set needs a key; run `wind-pi config keys` to list them"
-            })?;
+            let key = args.get(1).with_context(
+                || "config set needs a key; run `wind-pi config keys` to list them",
+            )?;
             // Values may contain spaces (a Windows path such as "D://a b"), so
             // everything after the key is joined back together.
             let value = args.get(2..).unwrap_or_default().join(" ");
@@ -79,7 +81,10 @@ fn print_profiles(settings: &Settings) {
         println!("  新增：在 TUI 里 /models");
         return;
     }
-    println!("已配置模型（{} 条，* = 当前生效）：", settings.model_profiles.len());
+    println!(
+        "已配置模型（{} 条，* = 当前生效）：",
+        settings.model_profiles.len()
+    );
     for profile in &settings.model_profiles {
         let active = settings
             .model_profile
@@ -208,7 +213,7 @@ Usage:
   wind-pi config setup               Re-run the interactive setup
 
 Every command-line option can be saved here and the command line still wins.
-Groups: model, tools, scope, session, interface
+Groups: model, tools, scope, session, memory, interface
 Empty value clears an optional setting: wind-pi config set allow-any \"\"
 
 Examples:
@@ -353,9 +358,10 @@ fn parse_group(name: &str) -> Result<Group> {
         "tools" | "tool" => Ok(Group::Tools),
         "scope" | "permission" | "security" => Ok(Group::Scope),
         "session" | "sessions" | "output" => Ok(Group::Session),
+        "memory" | "mem" | "remember" => Ok(Group::Memory),
         "interface" | "ui" | "display" => Ok(Group::Interface),
         other => bail!(
-            "unknown group: {other}. Use model, tools, scope, session, or interface."
+            "unknown group: {other}. Use model, tools, scope, session, memory, or interface."
         ),
     }
 }
@@ -496,7 +502,11 @@ fn ask(prompt: &str, default: &str) -> Result<String> {
         .read_line(&mut line)
         .context("could not read from stdin")?;
     let line = line.trim().to_string();
-    Ok(if line.is_empty() { default.to_string() } else { line })
+    Ok(if line.is_empty() {
+        default.to_string()
+    } else {
+        line
+    })
 }
 
 /// Interactive first-run setup. Steps whose value is already known are skipped,
@@ -659,7 +669,12 @@ mod tests {
     fn parses_config_commands() {
         assert_eq!(parse_args(&[]).unwrap(), ConfigCommand::Show);
         assert_eq!(
-            parse_args(&["set".to_string(), "workdir".to_string(), "D:\\a b".to_string()]).unwrap(),
+            parse_args(&[
+                "set".to_string(),
+                "workdir".to_string(),
+                "D:\\a b".to_string()
+            ])
+            .unwrap(),
             ConfigCommand::Set {
                 key: "workdir".to_string(),
                 value: "D:\\a b".to_string()

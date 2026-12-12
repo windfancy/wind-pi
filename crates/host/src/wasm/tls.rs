@@ -4,7 +4,7 @@
 //! the host never knows where the files came from or what they are used for.
 
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::state::HostState;
@@ -99,4 +99,3 @@ mod tests {
         assert!(state.tls_identity("client-a").is_none());
     }
 }
-

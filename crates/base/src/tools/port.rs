@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::risk::RiskLevel;
+use crate::tools::{Tool, ToolContext, ToolOutput, ToolRiskFuture};
 use wind_pi_kern::ports::tool::{
     ImageData, RiskFuture, RiskTier, ToolCall, ToolFuture, ToolPort, ToolReply, ToolSpec,
 };
-use crate::risk::RiskLevel;
-use crate::tools::{Tool, ToolContext, ToolOutput, ToolRiskFuture};
 
 /// Wraps one `Tool` as a `tool` face.
 pub struct BuiltinTool {
@@ -26,7 +26,10 @@ pub struct BuiltinTool {
 impl BuiltinTool {
     /// Metadata-only adapter (list / risk / summary / prompt section).
     pub fn metadata(tool: Arc<dyn Tool>) -> Self {
-        Self { tool, context: None }
+        Self {
+            tool,
+            context: None,
+        }
     }
 
     /// Call adapter: the context is cloned so the call can outlive the lookup.

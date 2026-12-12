@@ -352,7 +352,9 @@ impl Plan {
 
     /// The next node to run: the first ready one, in plan order.
     pub fn next_ready(&self) -> Option<&PlanNode> {
-        self.nodes.iter().find(|node| node.status == NodeStatus::Ready)
+        self.nodes
+            .iter()
+            .find(|node| node.status == NodeStatus::Ready)
     }
 
     pub fn start(&mut self, id: &str) {
@@ -593,14 +595,25 @@ mod tests {
     #[test]
     fn a_goal_needs_criteria_and_all_required_passing() {
         let plan = Plan::new("o", vec![node("a", &[])]);
-        assert!(!plan.goal_achieved(), "no definition of done is not achieved");
+        assert!(
+            !plan.goal_achieved(),
+            "no definition of done is not achieved"
+        );
         let plan = plan
             .with_criterion(criterion("a", true, Some(true)))
             .with_criterion(criterion("b", false, None));
-        assert!(plan.goal_achieved(), "optional unmet criterion does not block");
+        assert!(
+            plan.goal_achieved(),
+            "optional unmet criterion does not block"
+        );
         let blocked = plan.clone().with_criterion(criterion("c", true, None));
-        assert!(!blocked.goal_achieved(), "unverified required criterion blocks");
-        let failed = plan.clone().with_criterion(criterion("d", true, Some(false)));
+        assert!(
+            !blocked.goal_achieved(),
+            "unverified required criterion blocks"
+        );
+        let failed = plan
+            .clone()
+            .with_criterion(criterion("d", true, Some(false)));
         assert!(!failed.goal_achieved(), "failed required criterion blocks");
     }
 
@@ -612,7 +625,10 @@ mod tests {
         // Even though the node settled, without a passing verdict the goal is unmet.
         let plan = plan.with_criterion(criterion("a", true, None));
         assert_eq!(plan.status(), PlanStatus::Done);
-        assert!(!plan.goal_achieved(), "settled steps are not a verified goal");
+        assert!(
+            !plan.goal_achieved(),
+            "settled steps are not a verified goal"
+        );
     }
 
     #[test]

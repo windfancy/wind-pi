@@ -14,34 +14,56 @@ use serde_json::Value;
 /// Slash commands that take no argument, exposed as `cmd.<name>`.
 ///
 /// A key has nowhere to put an argument, so `/cd` and `/tools on|off` are not
-/// listed. Binding one of these ids runs the command exactly as typing it.
-pub const BINDABLE_COMMANDS: &[(&str, &str)] = &[
-    ("help", "show the command list"),
-    ("plan", "show the current plan"),
-    ("instances", "list instances that wrote recently"),
-    ("tree", "show the session tree"),
-    ("tools", "list tools"),
-    ("components", "list components"),
-    ("memory", "show memory"),
-    ("skills", "list skills and templates"),
-    ("compact", "compact the transcript now"),
-    ("new", "start a new session"),
-    ("resume", "open the session picker"),
-    ("reload", "reload settings, resources, and keybindings"),
-    ("fork", "fork the session at the current leaf"),
-    ("clone", "copy the session"),
-    ("share", "share the session as a gist"),
-    ("trust", "show the trust state"),
-    ("hotkeys", "show the current key bindings"),
-    ("quit", "exit"),
+/// listed. Each entry is `(id, command line, description)`: the session verbs
+/// live under `/session`, so `cmd.new` runs `/session new`. Keeping the id as
+/// `new` means an existing `keybindings.json` keeps working, and binding one of
+/// these ids runs exactly what typing the command line does.
+pub const BINDABLE_COMMANDS: &[(&str, &str, &str)] = &[
+    ("help", "/help", "show the command list"),
+    ("plan", "/plan", "show the current plan"),
+    (
+        "instances",
+        "/session instances",
+        "list instances that wrote recently",
+    ),
+    ("tree", "/tree", "show the session tree"),
+    ("tools", "/tools", "list tools"),
+    ("components", "/components", "list components"),
+    ("memory", "/memory", "show memory"),
+    ("skills", "/skills", "list skills and templates"),
+    ("compact", "/compact", "compact the transcript now"),
+    ("new", "/session new", "start a new session"),
+    ("resume", "/session resume", "open the session picker"),
+    (
+        "reload",
+        "/reload",
+        "reload settings, resources, and keybindings",
+    ),
+    ("fork", "/fork", "fork the session at the current leaf"),
+    ("clone", "/session clone", "copy the session"),
+    ("share", "/session share", "share the session as a gist"),
+    ("trust", "/trust", "show the trust state"),
+    ("hotkeys", "/hotkeys", "show the current key bindings"),
+    ("quit", "/quit", "exit"),
 ];
 
 /// Whether a slash command can be bound: it takes no argument.
 pub fn bindable_command(name: &str) -> Option<&'static str> {
     BINDABLE_COMMANDS
         .iter()
-        .find(|(command, _)| *command == name)
-        .map(|(command, _)| *command)
+        .find(|(id, _, _)| *id == name)
+        .map(|(id, _, _)| *id)
+}
+
+/// The command line a `cmd.<name>` id submits.
+///
+/// Most ids are the command itself (`cmd.plan` → `/plan`); the session verbs are
+/// not (`cmd.new` → `/session new`).
+pub fn command_line(name: &str) -> Option<&'static str> {
+    BINDABLE_COMMANDS
+        .iter()
+        .find(|(id, _, _)| *id == name)
+        .map(|(_, line, _)| *line)
 }
 
 /// An application action that can be bound to a key.
@@ -114,7 +136,11 @@ impl KeyStroke {
     pub fn parse(text: &str) -> Option<Self> {
         let mut modifiers = KeyModifiers::NONE;
         let mut code = None;
-        for part in text.split('+').map(str::trim).filter(|part| !part.is_empty()) {
+        for part in text
+            .split('+')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
             match part.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => modifiers |= KeyModifiers::CONTROL,
                 "shift" => modifiers |= KeyModifiers::SHIFT,
@@ -320,8 +346,7 @@ impl KeyBindings {
             .map(|(id, _)| id)
             .collect();
         ids.sort();
-        ids.first()
-            .and_then(|id| id.strip_prefix("cmd."))
+        ids.first().and_then(|id| id.strip_prefix("cmd."))
     }
 
     /// One line per action, for `/hotkeys`.
@@ -362,7 +387,8 @@ fn parse_function_key(text: &str) -> Option<u8> {
 
 /// Lowercases character codes and drops non-binding modifiers (CapsLock etc.).
 fn normalize(key: &KeyEvent) -> (KeyCode, KeyModifiers) {
-    let modifiers = key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+    let modifiers =
+        key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
     match key.code {
         KeyCode::Char(character) => (KeyCode::Char(character.to_ascii_lowercase()), modifiers),
         // Terminals report shift+tab as BackTab; treat it as Tab with Shift.
@@ -459,7 +485,10 @@ mod tests {
             Action::ToolsExpand,
             &KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)
         ));
-        assert!(!bindings.matches(Action::Quit, &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)));
+        assert!(!bindings.matches(
+            Action::Quit,
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)
+        ));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("app.nope"));
         let _ = std::fs::remove_dir_all(&dir);

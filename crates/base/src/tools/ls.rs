@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::types::ToolSpec;
 use crate::tools::{Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments};
+use crate::types::ToolSpec;
 
 const DEFAULT_LIMIT: usize = 500;
 
@@ -49,9 +49,10 @@ impl Tool for LsTool {
             let args: LsArguments = parse_arguments(arguments, "ls")?;
             let directory = context.resolve(args.path.as_deref().unwrap_or("."));
             let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
-            let (entries, total) = tokio::task::spawn_blocking(move || list_directory(&directory, limit))
-                .await
-                .context("directory listing task failed")??;
+            let (entries, total) =
+                tokio::task::spawn_blocking(move || list_directory(&directory, limit))
+                    .await
+                    .context("directory listing task failed")??;
             if entries.is_empty() {
                 return Ok(ToolOutput::ok("(empty directory)"));
             }

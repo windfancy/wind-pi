@@ -99,7 +99,9 @@ pub fn retry_after_of(response: &Response) -> Option<String> {
 pub async fn send_once(build: impl FnOnce() -> RequestBuilder) -> Result<Response> {
     match tokio::time::timeout(HEAD_TIMEOUT, build().send()).await {
         Ok(Ok(response)) => Ok(response),
-        Ok(Err(error)) => Err(anyhow::Error::new(error).context("request to the model endpoint failed")),
+        Ok(Err(error)) => {
+            Err(anyhow::Error::new(error).context("request to the model endpoint failed"))
+        }
         Err(_) => bail!(
             "the model endpoint sent no response within {}s",
             HEAD_TIMEOUT.as_secs()
@@ -173,9 +175,13 @@ mod tests {
             "model endpoint returned HTTP 400 Bad Request: API key not valid"
         ));
         // Unrelated failures must not trigger a credential refetch.
-        assert!(!is_auth_failure("model endpoint returned HTTP 400 Bad Request: bad model"));
+        assert!(!is_auth_failure(
+            "model endpoint returned HTTP 400 Bad Request: bad model"
+        ));
         assert!(!is_auth_failure("connection reset by peer"));
-        assert!(!is_auth_failure("the model endpoint sent no response within 90s"));
+        assert!(!is_auth_failure(
+            "the model endpoint sent no response within 90s"
+        ));
     }
 
     #[test]

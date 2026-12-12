@@ -92,7 +92,10 @@ impl RunnerRegistry {
                 .map(|(key, _)| key.clone())
                 .collect();
             names.sort();
-            return Err(format!("ambiguous runner {name}; use one of: {}", names.join(", ")));
+            return Err(format!(
+                "ambiguous runner {name}; use one of: {}",
+                names.join(", ")
+            ));
         }
         let by_component: Vec<&std::sync::Arc<RunnerEntry>> = entries
             .iter()
@@ -110,9 +113,14 @@ impl RunnerRegistry {
         let mut available: Vec<String> = entries.keys().cloned().collect();
         available.sort();
         if available.is_empty() {
-            return Err(format!("unknown runner {name}; no component registered a job-runner"));
+            return Err(format!(
+                "unknown runner {name}; no component registered a job-runner"
+            ));
         }
-        Err(format!("unknown runner {name}; available: {}", available.join(", ")))
+        Err(format!(
+            "unknown runner {name}; available: {}",
+            available.join(", ")
+        ))
     }
 
     /// Marks the current thread as running a batch item for the duration of `f`.
@@ -126,7 +134,9 @@ impl RunnerRegistry {
 
     pub fn in_runner_context(&self) -> bool {
         let thread = std::thread::current().id();
-        self.active.lock().is_ok_and(|active| active.contains(&thread))
+        self.active
+            .lock()
+            .is_ok_and(|active| active.contains(&thread))
     }
 }
 
@@ -215,7 +225,6 @@ impl SharedHost {
         let index = self.proxy_cursor.fetch_add(1, Ordering::Relaxed) % self.proxies.len();
         self.proxies.get(index)
     }
-
 }
 
 impl Default for SharedHost {

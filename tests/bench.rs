@@ -82,7 +82,11 @@ fn startup_latency() {
             .output()
             .expect("run the binary");
         samples.push(start.elapsed());
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     report("startup", &mut samples);
 }
@@ -118,9 +122,7 @@ fn list_over_ten_thousand_sessions() {
         let id = store
             .create(&header(&format!("bench-{index:05}"), &cwd))
             .expect("create");
-        store
-            .append(&id, &label("e0", None), 0)
-            .expect("append");
+        store.append(&id, &label("e0", None), 0).expect("append");
     }
 
     let start = Instant::now();

@@ -72,10 +72,7 @@ impl Renderers {
 
     /// The built-in set: markdown, then the plain fallback.
     pub fn builtin() -> Self {
-        Self::new(vec![
-            Arc::new(MarkdownRenderer),
-            Arc::new(PlainRenderer),
-        ])
+        Self::new(vec![Arc::new(MarkdownRenderer), Arc::new(PlainRenderer)])
     }
 
     pub fn render(&self, kind: &str, text: &str, width: u16) -> View {
@@ -113,10 +110,8 @@ pub fn install(set: Renderers) -> bool {
 /// The built-ins plus the `renderer` face from the registry, highest priority
 /// first. Called by assembly.
 pub fn with_faces(faces: &wind_pi_kern::Registry) -> Renderers {
-    let mut renderers: Vec<Arc<dyn RendererPort>> = vec![
-        Arc::new(MarkdownRenderer),
-        Arc::new(PlainRenderer),
-    ];
+    let mut renderers: Vec<Arc<dyn RendererPort>> =
+        vec![Arc::new(MarkdownRenderer), Arc::new(PlainRenderer)];
     if let Some(face) = faces.resolve_typed_arc::<dyn RendererPort>("renderer") {
         renderers.push(face);
     }
@@ -216,7 +211,10 @@ fn render_markdown(text: &str) -> View {
                     }
                     for row in rows {
                         view.rows.push(Row {
-                            spans: vec![span(format!("  {row}"), Some(code_color(row, &code_lang)))],
+                            spans: vec![span(
+                                format!("  {row}"),
+                                Some(code_color(row, &code_lang)),
+                            )],
                             indent: 0,
                         });
                     }

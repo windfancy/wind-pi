@@ -34,7 +34,15 @@
   "memory": {
     "enabled": false,
     "inject_chars": 4000,
-    "extract": true
+    "inject_tokens": null,
+    "eval_mode": "task",
+    "eval_every_turns": 3,
+    "long_term_tokens": null,
+    "session_tokens": 600,
+    "daily_tokens": 500,
+    "days_to_inject": 3,
+    "auto_write_session_daily": true,
+    "inject_daily": true
   },
   "tools": null,
   "exclude_tools": null,

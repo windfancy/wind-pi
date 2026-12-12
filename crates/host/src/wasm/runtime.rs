@@ -10,18 +10,16 @@ use serde_json::{Value, json};
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, Strategy};
 
-use wind_pi_base::tools::Tool;
 use crate::wasm::RiskLevel;
 use crate::wasm::Scope;
 use crate::wasm::bindings::plugin::Sdk as Plugin;
 use crate::wasm::bindings::plugin::windtoolkit::wt::types::{
     DetailBody, PromptSection, ToolError, ToolRequest,
 };
-use crate::wasm::shared::{
-    ItemRunner, JOB_RUNNER_CAPABILITY, RunnerEntry, SharedHost,
-};
+use crate::wasm::shared::{ItemRunner, JOB_RUNNER_CAPABILITY, RunnerEntry, SharedHost};
 use crate::wasm::state::HostState;
 use crate::wasm::tool::{WasmTool, provider_name};
+use wind_pi_base::tools::Tool;
 
 const FUEL: u64 = 10_000_000_000;
 const TIMEOUT_MS: u64 = 30_000;
@@ -203,11 +201,14 @@ impl WasmComponent {
             engine: engine.clone(),
             linker: linker.clone(),
             component,
-            pool: Pool::new(Inner {
-                store,
-                instance,
-                poisoned,
-            }, pool_size(&manifest.id, &capabilities, scope)),
+            pool: Pool::new(
+                Inner {
+                    store,
+                    instance,
+                    poisoned,
+                },
+                pool_size(&manifest.id, &capabilities, scope),
+            ),
             component_id: manifest.id.clone(),
             data_dir,
             scope: scope.clone(),
@@ -358,7 +359,9 @@ impl WasmComponent {
     /// Best-effort unload hook. A trap here must not stop the unload.
     pub fn shutdown(&self) {
         if let Ok(mut inner) = self.acquire() {
-            let Inner { store, instance, .. } = &mut inner;
+            let Inner {
+                store, instance, ..
+            } = &mut inner;
             let _ = instance
                 .windtoolkit_wt_bootstrap()
                 .call_shutdown(&mut *store);
@@ -392,26 +395,23 @@ impl ItemRunner for ComponentRunner {
     }
 
     fn run(&self, item: &Value) -> Result<Value, String> {
-        self.component
-            .shared
-            .runners
-            .run_guarded(|| {
-                let reply = self
-                    .component
-                    .call(&self.tool_id, &item.to_string())
-                    .map_err(|error| format!("{error:#}"))?;
-                let value = json!({
-                    "ok": reply.ok,
-                    "summary": reply.summary,
-                    "detail": reply.detail,
-                    "duration_ms": reply.duration_ms,
-                });
-                if reply.ok {
-                    Ok(value)
-                } else {
-                    Err(reply.summary)
-                }
-            })
+        self.component.shared.runners.run_guarded(|| {
+            let reply = self
+                .component
+                .call(&self.tool_id, &item.to_string())
+                .map_err(|error| format!("{error:#}"))?;
+            let value = json!({
+                "ok": reply.ok,
+                "summary": reply.summary,
+                "detail": reply.detail,
+                "duration_ms": reply.duration_ms,
+            });
+            if reply.ok {
+                Ok(value)
+            } else {
+                Err(reply.summary)
+            }
+        })
     }
 }
 
@@ -539,11 +539,7 @@ fn sanitize_id(id: &str) -> String {
 }
 
 /// Loads components from one directory.
-pub fn load_components(
-    dir: &Path,
-    data_dir: PathBuf,
-    scope: &Scope,
-) -> Vec<Box<dyn Tool>> {
+pub fn load_components(dir: &Path, data_dir: PathBuf, scope: &Scope) -> Vec<Box<dyn Tool>> {
     load_components_many(&[dir.to_path_buf()], data_dir, scope)
 }
 
@@ -610,9 +606,7 @@ pub fn load_components_many_with_report(
                 entries
                     .filter_map(|entry| entry.ok())
                     .map(|entry| entry.path())
-                    .filter(|path| {
-                        path.extension().and_then(|ext| ext.to_str()) == Some("wasm")
-                    }),
+                    .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("wasm")),
             ),
             Err(error) => eprintln!(
                 "wind-pi: warning: could not read component directory {}: {error}",
@@ -630,13 +624,14 @@ pub fn load_components_many_with_report(
     // submit work to a runner exported by a different component.
     let runners = crate::wasm::shared::RunnerRegistry::default();
     for path in paths {
-        let component = match WasmComponent::load(&path, &engine, &linker, &data_dir, scope, &runners) {
-            Ok(component) => Arc::new(component),
-            Err(error) => {
-                eprintln!("wind-pi: warning: skipping {}: {error:#}", path.display());
-                continue;
-            }
-        };
+        let component =
+            match WasmComponent::load(&path, &engine, &linker, &data_dir, scope, &runners) {
+                Ok(component) => Arc::new(component),
+                Err(error) => {
+                    eprintln!("wind-pi: warning: skipping {}: {error:#}", path.display());
+                    continue;
+                }
+            };
         let mut reported = Vec::new();
         // Register batch item handlers before exposing the tools, so a component
         // may hand work to any runner the registry already knows about.
@@ -701,8 +696,7 @@ fn build_engine() -> Result<Engine> {
     config.epoch_interruption(true);
     // Winch: low-latency baseline JIT. Its AOT precompile cache is still used.
     config.strategy(Strategy::Winch);
-    Engine::new(&config)
-        .map_err(|error| anyhow::anyhow!("could not create wasm engine: {error}"))
+    Engine::new(&config).map_err(|error| anyhow::anyhow!("could not create wasm engine: {error}"))
 }
 
 /// Compiles a component, reusing a serialized artifact when one is on disk.
@@ -719,7 +713,10 @@ fn compile_component(engine: &Engine, path: &Path, bytes: &[u8]) -> Result<Compo
         return Ok(component);
     }
     let component = Component::new(engine, bytes).map_err(|error| {
-        anyhow::anyhow!("could not compile wasm component {}: {error}", path.display())
+        anyhow::anyhow!(
+            "could not compile wasm component {}: {error}",
+            path.display()
+        )
     })?;
     if let Some(cache) = &cache {
         write_compiled(engine, cache, bytes);
@@ -771,7 +768,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
 
     let mut linker: Linker<HostState> = Linker::new(engine);
 
-    use crate::wasm::bindings::wt::windtoolkit::wt as wt;
+    use crate::wasm::bindings::wt::windtoolkit::wt;
     macro_rules! add_domain {
         ($($module:ident)::+) => {
             wt::$($module)::+::add_to_linker::<HostState, HasSelf<HostState>>(
@@ -828,9 +825,11 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
 }
 
 fn start_epoch_ticker(engine: Arc<Engine>) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(100));
-        engine.increment_epoch();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            engine.increment_epoch();
+        }
     });
 }
 
@@ -982,9 +981,7 @@ impl PluginManager {
                 let mut component_tools = Vec::new();
                 for tool in &loaded.tools {
                     let name = provider_name(&tool.id);
-                    if self.registry.names().contains(&name)
-                        || tools.contains(&name)
-                    {
+                    if self.registry.names().contains(&name) || tools.contains(&name) {
                         bail!("duplicate tool name: {name}");
                     }
                     component_tools.push(ComponentToolReport {
@@ -1067,7 +1064,10 @@ impl PluginManager {
 
     pub fn list(&self) -> Vec<ComponentReport> {
         let loaded = self.loaded.lock().expect("plugin manager lock");
-        let mut reports: Vec<_> = loaded.values().map(|plugin| plugin.report.clone()).collect();
+        let mut reports: Vec<_> = loaded
+            .values()
+            .map(|plugin| plugin.report.clone())
+            .collect();
         reports.sort_by(|a, b| a.id.cmp(&b.id));
         reports
     }
@@ -1122,16 +1122,14 @@ mod tests {
         std::fs::copy(&source, &dest).expect("copy the test component");
 
         let registry = Arc::new(ToolRegistry::new(Vec::new()));
-        let manager = super::PluginManager::new(
-            dir.clone(),
-            Scope::default(),
-            registry.clone(),
-            Vec::new(),
-        )
-        .expect("manager");
+        let manager =
+            super::PluginManager::new(dir.clone(), Scope::default(), registry.clone(), Vec::new())
+                .expect("manager");
         assert!(manager.list().is_empty(), "startup loads nothing");
 
-        let names = manager.load(dir.to_str().expect("utf8 path")).expect("load");
+        let names = manager
+            .load(dir.to_str().expect("utf8 path"))
+            .expect("load");
         assert!(!names.is_empty(), "the component exports tools");
         assert_eq!(registry.names().len(), names.len());
         assert_eq!(manager.list().len(), 1);

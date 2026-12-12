@@ -29,7 +29,8 @@ impl Host for HostState {
 /// 就直接用；声明 UTF-8 或没声明时才去看 `<meta charset>`，因为有些站点
 /// 在头部写 utf-8、实际是 GBK。
 pub fn decode_text(bytes: &[u8], content_type: &str) -> (String, String) {
-    let declared = charset_label(content_type).and_then(|label| Encoding::for_label(label.as_bytes()));
+    let declared =
+        charset_label(content_type).and_then(|label| Encoding::for_label(label.as_bytes()));
     let encoding = match declared {
         Some(encoding) if encoding != encoding_rs::UTF_8 => encoding,
         _ => sniff_meta_encoding(bytes).unwrap_or(encoding_rs::UTF_8),

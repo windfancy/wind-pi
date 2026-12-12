@@ -17,8 +17,7 @@ pub type StartFuture<'a> =
 pub type NextFuture<'a> = Pin<Box<dyn Future<Output = Vec<Chunk>> + Send + 'a>>;
 
 /// One batch of a whole response.
-pub type RespondFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Vec<Chunk>, String>> + Send + 'a>>;
+pub type RespondFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<Chunk>, String>> + Send + 'a>>;
 
 pub trait ProviderPort: Send + Sync {
     fn models(&self, base_url: &str) -> Vec<ModelInfo>;

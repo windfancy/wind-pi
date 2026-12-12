@@ -76,12 +76,13 @@ async fn concurrent_compute_calls_use_the_pool() {
             .await
         },
         async move {
-            right.execute(
-                "enc_transform",
-                &json!({ "text": "hello", "ops": "b64e" }),
-                &ToolContext::new("."),
-            )
-            .await
+            right
+                .execute(
+                    "enc_transform",
+                    &json!({ "text": "hello", "ops": "b64e" }),
+                    &ToolContext::new("."),
+                )
+                .await
         }
     );
     assert!(!a.is_error, "{}", a.text);

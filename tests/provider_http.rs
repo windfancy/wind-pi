@@ -3,13 +3,13 @@
 
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use wind_pi::ai::ChatRequest;
 use wind_pi::ai::Provider;
 use wind_pi::ai::event::AssistantEvent;
 use wind_pi::ai::openai::OpenAiProvider;
 use wind_pi::ai::types::{Message, Model, ToolSpec};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 
 async fn read_request(socket: &mut TcpStream) {
     let mut request = Vec::new();
@@ -175,7 +175,8 @@ async fn finishes_a_stream_without_the_done_marker() {
 
 #[tokio::test]
 async fn errors_when_the_stream_stops_without_a_marker() {
-    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+    let sse =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
     let base_url = serve_chunked(vec![sse.as_bytes().to_vec()]).await;
 
     let mut events = stream(&base_url).await;

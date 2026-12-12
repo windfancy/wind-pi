@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use native_tls::{Identity, TlsAcceptor};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::state::HostState;
@@ -58,11 +58,14 @@ impl HostState {
             .unwrap_or("127.0.0.1")
             .trim()
             .to_string();
-        let bind = if bind.is_empty() { "127.0.0.1".to_string() } else { bind };
+        let bind = if bind.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            bind
+        };
         if !self.scope.listen_any {
-            let loopback = bind == "127.0.0.1"
-                || bind == "::1"
-                || bind.eq_ignore_ascii_case("localhost");
+            let loopback =
+                bind == "127.0.0.1" || bind == "::1" || bind.eq_ignore_ascii_case("localhost");
             if !loopback {
                 return Err(HostError::Denied(
                     "listener bind must be loopback unless --listen-any is set".into(),
@@ -232,7 +235,6 @@ impl HostState {
         Ok(json!({"id": id, "closed": removed.is_some()}).to_string())
     }
 }
-
 
 fn pem_der(pem: &[u8], label: &str) -> Result<Vec<u8>, HostError> {
     let text = std::str::from_utf8(pem)

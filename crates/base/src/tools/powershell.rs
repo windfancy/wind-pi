@@ -3,9 +3,9 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::types::ToolSpec;
 use crate::tools::bash::{Shell, run_shell};
 use crate::tools::{Tool, ToolContext, ToolFuture, parse_arguments};
+use crate::types::ToolSpec;
 
 #[derive(Debug, Deserialize)]
 struct PowerShellArguments {

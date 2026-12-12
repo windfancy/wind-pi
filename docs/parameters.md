@@ -89,15 +89,14 @@
 
 ### 1.5 会话
 
+每次运行都新建会话。继续、选择、切换、改名、克隆都在 TUI 的 `/session` 里，
+命令行没有对应参数（`-c/--continue`、`--resume`、`--session`、`--fork`、`--name`
+已删除，传入会报错并指回 `/session`）。
+
 | 参数 | 取值 | 说明 | 可持久化 |
 |---|---|---|---|
-| `-c, --continue` | — | 续接本目录最近会话 | 否 |
-| `--resume` | — | 打开最近会话（TUI 里可选） | 否 |
-| `--session` | `id` 或路径 | 打开指定会话 | 否 |
 | `--no-session` | — | 本次不落盘 | `no-session` |
 | `--session-dir` | 目录 | 会话目录 | `session-dir` |
-| `--fork` | `id` 或路径 | 复制为新会话 | 否 |
-| `--name` | 名称 | 会话命名 | 否 |
 
 ### 1.6 工作目录与输出
 
@@ -125,7 +124,7 @@
 
 ### 1.8 不持久化的参数（有意如此）
 
-`prompt`、`-C/--cwd`、`-c/--continue`、`--resume`、`--session`、`--name`、`--fork`、`--no-approve`、`--list-models`、`-h`、`-V`。理由：它们是"这一次运行"的选择，存进文件会让下次启动行为不可预测；工作目录的默认值由 `workdir` 键承担。
+`prompt`、`-C/--cwd`、`--no-approve`、`--list-models`、`-h`、`-V`。理由：它们是"这一次运行"的选择，存进文件会让下次启动行为不可预测；工作目录的默认值由 `workdir` 键承担。会话的选择不是参数，而是 TUI 里的 `/session`。
 
 ---
 
@@ -291,7 +290,7 @@
 | `<cwd>/sessions/<YYYY-MM-DD>_<HH-MM-SS>_<id8>.jsonl` | 会话记录（平铺，不再按 cwd 分子目录） | 每次非 `--no-session` 运行 |
 | `<cwd>/reports/<YYYY-MM-DD>/<组件 id>/`（`raw/`、`jobs/`、`audit.jsonl`、`kv/`、`kb.json`） | 组件产物与任务检查点 | 组件跑批时 |
 | `<cwd>/.wind-pi/sessions/` | 会话兜底目录（`<cwd>/sessions` 不可写时） | 见 `writable_sessions_dir` |
-| `/export <路径>` 指定的位置 | 会话导出为 JSONL 或 HTML | 手动执行 `/export` |
+| `/session export <路径>` 指定的位置 | 会话导出为 JSONL 或 HTML | 手动执行 `/session export` |
 | 标准输出 | 单次模式的回答 | 每次带提示词的运行 |
 | `.write-probe-<pid>` | 可写性探测临时文件，立即删除 | 探测目录时 |
 

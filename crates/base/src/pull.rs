@@ -7,9 +7,9 @@
 
 use serde_json::json;
 
-use crate::types::{Message, Model, StopReason, ToolSpec, Usage};
 use crate::event::AssistantEvent;
 use crate::provider::{ChatRequest, Provider};
+use crate::types::{Message, Model, StopReason, ToolSpec, Usage};
 use wind_pi_kern::ports::provider::{
     ChunkKind, ChunkStream, ModelInfo, NextFuture, ProviderPort, ProviderRequest, StartFuture,
 };
@@ -242,8 +242,8 @@ fn parse_tools(text: &str) -> Vec<ToolSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc::unbounded_channel;
     use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::mpsc::unbounded_channel;
 
     struct Fake {
         events: Vec<AssistantEvent>,

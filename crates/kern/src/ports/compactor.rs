@@ -7,8 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-pub type SummarizeFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+pub type SummarizeFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 
 pub trait CompactorPort: Send + Sync {
     fn summarize<'a>(&'a self, request: &'a CompactRequest) -> SummarizeFuture<'a>;

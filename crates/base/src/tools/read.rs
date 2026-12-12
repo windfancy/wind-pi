@@ -5,11 +5,11 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::types::{Image, ToolSpec};
 use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_head,
 };
 use crate::tools::{Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments};
+use crate::types::{Image, ToolSpec};
 
 /// Files above this size are refused; bash with head/sed handles them.
 const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
@@ -89,11 +89,12 @@ async fn run_read(args: &ReadArguments, context: &ToolContext) -> Result<ToolOut
             .with_context(|| format!("Could not read file: {}", args.path))?;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         return Ok(
-            ToolOutput::ok(format!("Read image file [{mime}] (image attached)"))
-                .with_images(vec![Image {
+            ToolOutput::ok(format!("Read image file [{mime}] (image attached)")).with_images(vec![
+                Image {
                     data,
                     mime_type: mime.to_string(),
-                }]),
+                },
+            ]),
         );
     }
     let metadata = tokio::fs::metadata(&absolute)
@@ -172,7 +173,12 @@ mod tests {
         crate::test_support::temp_dir(&format!("read-{name}"))
     }
 
-    async fn read(dir: &Path, path: &str, offset: Option<i64>, limit: Option<i64>) -> Result<ToolOutput> {
+    async fn read(
+        dir: &Path,
+        path: &str,
+        offset: Option<i64>,
+        limit: Option<i64>,
+    ) -> Result<ToolOutput> {
         let context = ToolContext::new(dir.to_path_buf());
         let args: ReadArguments = parse_arguments(
             &json!({

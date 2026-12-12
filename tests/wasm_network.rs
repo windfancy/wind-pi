@@ -47,7 +47,9 @@ fn spawn_server() -> u16 {
                 "/welcome" => (
                     "200 OK",
                     "",
-                    format!("<html><head><title>welcome</title></head><body>{cookie}</body></html>"),
+                    format!(
+                        "<html><head><title>welcome</title></head><body>{cookie}</body></html>"
+                    ),
                 ),
                 _ => (
                     "200 OK",
@@ -70,12 +72,8 @@ fn spawn_server() -> u16 {
 }
 
 fn registry(allow_risk: RiskLevel, scope: Scope) -> ToolRegistry {
-    ToolRegistry::new(load_components(
-        &component_dir(),
-        data_dir("data"),
-        &scope,
-    ))
-    .with_risk_limit(allow_risk)
+    ToolRegistry::new(load_components(&component_dir(), data_dir("data"), &scope))
+        .with_risk_limit(allow_risk)
 }
 
 #[tokio::test]
@@ -114,7 +112,11 @@ fn a_component_without_prompt_sections_injects_nothing() {
     // `prompt-sections` is read at load time for every component. The shipped
     // components declare none, so the registry must stay quiet; the rendering
     // and dedup rules are covered by unit tests.
-    assert!(registry(RiskLevel::High, Scope::default()).prompt_section().is_none());
+    assert!(
+        registry(RiskLevel::High, Scope::default())
+            .prompt_section()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -125,7 +127,11 @@ async fn session_redirects_keep_cookies() {
     let base = format!("http://127.0.0.1:{port}/");
 
     let output = registry
-        .execute("web_open", &json!({ "session": "s1", "url": base }), &context)
+        .execute(
+            "web_open",
+            &json!({ "session": "s1", "url": base }),
+            &context,
+        )
         .await;
     assert!(!output.is_error, "{}", output.text);
 
@@ -156,11 +162,7 @@ async fn scope_blocks_unlisted_targets() {
     let registry = registry(RiskLevel::High, Scope::default());
     let context = ToolContext::new(".");
     let output = registry
-        .execute(
-            "web_get",
-            &json!({ "url": "http://10.0.0.1/" }),
-            &context,
-        )
+        .execute("web_get", &json!({ "url": "http://10.0.0.1/" }), &context)
         .await;
     let text = format!("{} {:?}", output.text, output.details);
     assert!(
@@ -189,8 +191,7 @@ async fn risk_gate_blocks_medium_tools_by_default() {
 /// `dist/plugins/<id>/component.wasm` is one directory per plugin, while the
 /// loader only reads `.wasm` files directly under the directory it is handed.
 fn flat_dist(name: &str) -> Option<std::path::PathBuf> {
-    let plugins =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../windtoolkit-wit/dist/plugins");
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../windtoolkit-wit/dist/plugins");
     if !plugins.is_dir() {
         return None;
     }

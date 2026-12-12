@@ -11,10 +11,10 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use wind_pi_base::event::AssistantEvent;
 use wind_pi_base::plan::{NodeKind, NodeStatus, Plan, PlanNode};
 use wind_pi_base::provider::ChatRequest;
 use wind_pi_base::provider::Provider;
-use wind_pi_base::event::AssistantEvent;
 use wind_pi_base::types::{Message, Model, now_millis};
 
 pub use wind_pi_base::modes::Planner;
@@ -41,7 +41,12 @@ struct PlannedPlan {
 
 /// One planning request: send a single user message with no tools and collect
 /// the assistant text. Shared by plan generation and goal analysis.
-async fn ask<P: Provider>(provider: &P, model: &Model, system: &str, user: String) -> Result<String> {
+async fn ask<P: Provider>(
+    provider: &P,
+    model: &Model,
+    system: &str,
+    user: String,
+) -> Result<String> {
     let request_messages = vec![Message::User {
         content: user,
         images: Vec::new(),
@@ -280,8 +285,9 @@ mod request_tests {
             &self,
             _model: &Model,
             _request: ChatRequest<'_>,
-        ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>> + Send + 'static
-        {
+        ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>>
+        + Send
+        + 'static {
             let text = self.0.clone();
             async move {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -336,7 +342,7 @@ mod request_tests {
             ) -> impl std::future::Future<
                 Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>,
             > + Send
-                   + 'static {
+            + 'static {
                 async move {
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     let _ = tx.send(AssistantEvent::Error {
@@ -376,9 +382,10 @@ mod tests {
 
     #[test]
     fn a_fenced_reply_is_still_parsed() {
-        let text = format!("Here you go:\n```json\n{}\n```\n", json(
-            r#"{"id":"a","title":"Do a thing"}"#
-        ));
+        let text = format!(
+            "Here you go:\n```json\n{}\n```\n",
+            json(r#"{"id":"a","title":"Do a thing"}"#)
+        );
         assert!(parse_plan(&text, "objective").is_ok());
     }
 
@@ -393,13 +400,23 @@ mod tests {
     #[test]
     fn duplicate_ids_are_rejected() {
         let text = json(r#"{"id":"a","title":"one"},{"id":"a","title":"two"}"#);
-        assert!(parse_plan(&text, "o").unwrap_err().to_string().contains("duplicate"));
+        assert!(
+            parse_plan(&text, "o")
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
     }
 
     #[test]
     fn an_unknown_dependency_is_rejected() {
         let text = json(r#"{"id":"a","title":"one","depends_on":["ghost"]}"#);
-        assert!(parse_plan(&text, "o").unwrap_err().to_string().contains("unknown step"));
+        assert!(
+            parse_plan(&text, "o")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown step")
+        );
     }
 
     #[test]
@@ -408,7 +425,12 @@ mod tests {
             r#"{"id":"a","title":"one","depends_on":["b"]},
                {"id":"b","title":"two","depends_on":["a"]}"#,
         );
-        assert!(parse_plan(&text, "o").unwrap_err().to_string().contains("cycle"));
+        assert!(
+            parse_plan(&text, "o")
+                .unwrap_err()
+                .to_string()
+                .contains("cycle")
+        );
     }
 
     #[test]
@@ -420,9 +442,8 @@ mod tests {
 
     #[test]
     fn the_outline_marks_the_next_step() {
-        let text = json(
-            r#"{"id":"a","title":"first"},{"id":"b","title":"second","depends_on":["a"]}"#,
-        );
+        let text =
+            json(r#"{"id":"a","title":"first"},{"id":"b","title":"second","depends_on":["a"]}"#);
         let plan = parse_plan(&text, "o").unwrap();
         let rendered = outline(&plan);
         assert!(rendered.contains("[next] first"), "{rendered}");

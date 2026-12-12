@@ -53,8 +53,9 @@ impl Provider for GoogleProvider {
         &self,
         model: &Model,
         request: ChatRequest<'_>,
-    ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>> + Send + 'static
-    {
+    ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>>
+    + Send
+    + 'static {
         let body = build_request_body(model, &request);
         let client = self.client.clone();
         let base_url = model.base_url.trim_end_matches('/').to_string();
@@ -258,7 +259,10 @@ fn build_request_body(model: &Model, request: &ChatRequest<'_>) -> Value {
             generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
         }
     }
-    if generation.as_object().is_some_and(|object| !object.is_empty()) {
+    if generation
+        .as_object()
+        .is_some_and(|object| !object.is_empty())
+    {
         body["generationConfig"] = generation;
     }
     body
@@ -344,21 +348,27 @@ impl GoogleDecoder {
             return events;
         };
         for part in parts {
-            if part.get("thought").and_then(Value::as_bool).unwrap_or(false) {
+            if part
+                .get("thought")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 if let Some(text) = part.get("text").and_then(Value::as_str)
-                    && !text.is_empty() {
-                        events.push(AssistantEvent::ThinkingDelta {
-                            delta: text.to_string(),
-                        });
-                    }
-                continue;
-            }
-            if let Some(text) = part.get("text").and_then(Value::as_str)
-                && !text.is_empty() {
-                    events.push(AssistantEvent::TextDelta {
+                    && !text.is_empty()
+                {
+                    events.push(AssistantEvent::ThinkingDelta {
                         delta: text.to_string(),
                     });
                 }
+                continue;
+            }
+            if let Some(text) = part.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                events.push(AssistantEvent::TextDelta {
+                    delta: text.to_string(),
+                });
+            }
             if let Some(call) = part.get("functionCall") {
                 let name = call
                     .get("name")
@@ -369,11 +379,7 @@ impl GoogleDecoder {
                 let index = self.tool_calls;
                 self.tool_calls += 1;
                 let id = format!("call_{index}");
-                events.push(AssistantEvent::ToolCallStart {
-                    index,
-                    id,
-                    name,
-                });
+                events.push(AssistantEvent::ToolCallStart { index, id, name });
                 events.push(AssistantEvent::ToolCallEnd {
                     index,
                     arguments: arguments.to_string(),
@@ -385,12 +391,7 @@ impl GoogleDecoder {
 }
 
 fn parse_usage(value: &Value) -> Usage {
-    let count = |name: &str| {
-        value
-            .get(name)
-            .and_then(Value::as_u64)
-            .unwrap_or_default()
-    };
+    let count = |name: &str| value.get(name).and_then(Value::as_u64).unwrap_or_default();
     Usage {
         input: count("promptTokenCount"),
         output: count("candidatesTokenCount"),
@@ -541,10 +542,7 @@ mod tests {
         let contents = body["contents"].as_array().unwrap();
         assert_eq!(contents.len(), 3);
         assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], "read");
-        assert_eq!(
-            contents[2]["parts"][0]["functionResponse"]["name"],
-            "read"
-        );
+        assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], "read");
     }
 
     #[test]

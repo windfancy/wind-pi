@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use wind_pi_base::plan::{GoalOutcome, Plan, PlanVerdict};
 use wind_pi_base::session::SessionManager;
 use wind_pi_base::tools::{ToolContext, ToolRegistry};
-use wind_pi_kern::ports::planner::{Objective, PlannerPort, PlanFuture};
+use wind_pi_kern::ports::planner::{Objective, PlanFuture, PlannerPort};
 
 use crate::goal_loop::GoalLoop;
 use crate::plan_driver::{DelegatePlanDriver, PlanDriver};
@@ -120,8 +120,7 @@ pub fn assemble(
     let verifier: Arc<dyn VerifierPort> = Arc::new(ToolVerifier::new(tools, tool_context));
 
     let driver = PlanDriver::new(driver_port.clone(), verifier.clone());
-    let mut goal_loop =
-        GoalLoop::new(planner, driver_port, verifier, max_revisions, goal_enabled);
+    let mut goal_loop = GoalLoop::new(planner, driver_port, verifier, max_revisions, goal_enabled);
     if let Some(plan) = driver.plan().cloned() {
         goal_loop.seed(&plan);
     }

@@ -62,7 +62,11 @@ async fn ssh_batch_attempt_reaches_auth_decision_on_live_target() {
     let hit_ok = output
         .details
         .as_ref()
-        .and_then(|d| d.get("detail").and_then(|x| x.get("value")).or_else(|| d.get("value")))
+        .and_then(|d| {
+            d.get("detail")
+                .and_then(|x| x.get("value"))
+                .or_else(|| d.get("value"))
+        })
         .and_then(|d| d.get("results"))
         .and_then(|r| r.get(0))
         .and_then(|item| item.get("evidence"))

@@ -141,9 +141,17 @@
 | --- | --- | --- | --- |
 | `memory.enabled` | bool | false | `--memory` / `--no-memory` |
 | `memory.inject_chars` | number | 4000 | — |
-| `memory.extract` | bool | true | — |
+| `memory.inject_tokens` | number | 空 | — |
+| `memory.eval_mode` | `off`/`task`/`turn` | task | — |
+| `memory.eval_every_turns` | number | 3 | — |
+| `memory.long_term_tokens` | number | 空（用注入预算） | — |
+| `memory.session_tokens` | number | 600 | — |
+| `memory.daily_tokens` | number | 500 | — |
+| `memory.days_to_inject` | number | 3 | — |
+| `memory.auto_write_session_daily` | bool | true | — |
+| `memory.inject_daily` | bool | true | — |
 
-默认关闭：开启后每条记忆都占用每次请求的 prompt token。`extract` 控制是否在 `/compact` 与 `/new` 时请模型抽取候选（花一次 provider 调用，结果只是候选，要人确认才入库）。文件位置与命令见 [memory.md](memory.md)。
+默认关闭：开启后每条记忆都占用每次请求的 prompt token。`eval_mode` 是唯一的抽取开关，同时控制分层记忆评估的时机（任务结束与压缩之后、run 内每 N 轮、或关闭）——`/compact`、`/session new` 与一次性模式结束都走同一个评估器，一次调用产出 L3 候选 + L1/L2，旧的 `memory.extract` 已移除（老配置里残留该键会被忽略）。`auto_write_session_daily` 决定任务结束后**写不写** L1/L2，`inject_daily` 决定 recall 时**能不能注入** L2——L2 不常驻，只在 `/memory recall` 之后那一次请求里出现；一次性模式没有 recall，因此只写不注入。`long_term_tokens` 与 `inject_tokens` 是同一个预算的两个名字，`set` 任一键都会同步两者。`inject_chars` 是字符口径的旧字段，只在两个 token 键都为空时按 4 字符 = 1 token 参与换算；`memory-inject-chars` 这一行可以设置，设置时会清空那两个 token 键，否则这一行会接受一个不生效的数字。`eval_every_turns` 在 `turn` 模式下按**用户轮次**计数（一次任务算一轮），未到间隔的轮次留到下一次一并评估。这些字段在设置面板的 `Memory` 页都有对应行，也可以用 `wind-pi config set memory-*` 直接改，不需要手写 `config.json`。文件位置与命令见 [memory.md](memory.md)。
 
 ### 权限与范围
 
@@ -198,8 +206,9 @@ wind-pi config set component-limits wt.sqlmap:2:256,wt.cve::512
 
 ### 不进 settings 的参数
 
-`--help`、`--version`、prompt 正文、`-c/--continue`、`--resume`、`--session`、`--fork`、`--name`、`--list-models`
-描述的是"这一次运行做什么"，不是持久配置，因此只存在于命令行。
+`--help`、`--version`、prompt 正文、`--list-models`
+描述的是"这一次运行做什么"，不是持久配置，因此只存在于命令行。会话的选择不在这里：
+它是 TUI 的 `/session`，命令行不再有 `-c/--continue`、`--resume`、`--session`、`--fork`、`--name`。
 
 ### 列表合并规则
 

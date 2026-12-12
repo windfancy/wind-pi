@@ -68,7 +68,11 @@ async fn transfer_download_preserves_binary_bytes() {
         )
         .await;
     assert!(!output.is_error, "{}", output.text);
-    let details = output.details.as_ref().expect("download details").to_string();
+    let details = output
+        .details
+        .as_ref()
+        .expect("download details")
+        .to_string();
     assert!(details.contains("\"stored\":true"), "{details}");
     assert!(details.contains("\"bytes\":8"), "{details}");
     let stored = data.join("wt.transfer/raw/downloads/blob.bin");
@@ -88,11 +92,7 @@ async fn transfer_upload_raw_sends_body() {
     std::fs::copy(&source, components.join("wt.transfer.wasm")).unwrap();
     let data = work_dir().join("data-raw");
     std::fs::create_dir_all(&data).unwrap();
-    let registry = ToolRegistry::new(load_components(
-        &components,
-        data,
-        &Scope::default(),
-    ));
+    let registry = ToolRegistry::new(load_components(&components, data, &Scope::default()));
     let (tx, rx) = std::sync::mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -103,7 +103,8 @@ async fn transfer_upload_raw_sends_body() {
         let request = String::from_utf8_lossy(&buffer[..read]).to_string();
         let body = request.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         let _ = tx.send(body);
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
     });
     let context = ToolContext::new(".");
     let output = registry

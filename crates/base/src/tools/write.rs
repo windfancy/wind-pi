@@ -4,10 +4,8 @@ use anyhow::Context;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::tools::{Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments, write_atomically};
 use crate::types::ToolSpec;
-use crate::tools::{
-    Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments, write_atomically,
-};
 
 #[derive(Debug, Deserialize)]
 struct WriteArguments {
@@ -56,7 +54,10 @@ impl Tool for WriteTool {
             // cannot land between another instance's read and replace.
             let _lease = crate::lock::acquire(&absolute).await?;
             write_atomically(absolute, args.content.into_bytes()).await?;
-            Ok(ToolOutput::ok(format!("Successfully wrote to {}", args.path)))
+            Ok(ToolOutput::ok(format!(
+                "Successfully wrote to {}",
+                args.path
+            )))
         })
     }
 }

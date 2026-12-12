@@ -51,11 +51,11 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 
 ### 会话
 
+每次运行都新建一个会话。挑选会话（继续、选择器、切换、改名、克隆、导出、导入、分享）只在 TUI 的 `/session` 里做；
+命令行不再有 `-c/--continue`、`--resume`、`--session`、`--fork`、`--name`，出现时报错并指回 `/session`。
+
 | 参数 | 说明 |
 | --- | --- |
-| `-c, --continue` | 继续当前目录最近的会话 |
-| `--resume` | 打开最近会话；TUI 中多会话时显示选择器 |
-| `--session <id\|path>` | 打开指定会话（ID 前缀或文件路径） |
 | `--no-session` | 不持久化 |
 | `--session-dir <dir>` | 会话目录（默认 `<cwd>/sessions`） |
 | `--store <backend>` | 会话后端：`sqlite`（默认，`<session_dir>/sessions.db`，WAL，多实例可同时写）或 `jsonl` |
@@ -64,8 +64,6 @@ JSON/RPC 的事件字段见 [sessions.md](sessions.md) 与 [sessions.md](session
 | `--planner-analyze` | 规划前先做一次目标分析，产出「完成定义」；`--goal` 会自动开启 |
 | `--goal` | goal 模式：以完成定义为准，未达成则带反馈重规划（自动要求 `recursive` + 分析） |
 | `--max-revisions <n>` | goal 模式的重规划轮数上限（默认 2） |
-| `--fork <id\|path>` | 从已有会话复制出新会话 |
-| `--name <name>` | 设置会话名 |
 
 ### 工具
 
@@ -148,18 +146,14 @@ wind-pi auth status [--json]
 - `check`：是否已配置；未配置时退出码 1。`--json` 输出结构化结果。
 - `status`：provider/model/base URL/掩码 key/配置路径。
 
-## sessions 子命令
+## 已删除的子命令
 
-```
-wind-pi sessions import [--from <dir>] [--into <db>] [--dry-run]
-```
-
-把 JSONL 会话目录迁入 SQLite 库（默认后端）。`--from` 默认 `<cwd>/sessions`，
-`--into` 默认 `<from>/sessions.db`；目标库里已有的 id 跳过，所以重复执行安全，
-部分失败后直接重跑即可。`--dry-run` 只报告不写。有失败文件时退出码 1。
+`wind-pi sessions import [--from <dir>] [--into <db>] [--dry-run]`（JSONL 目录→SQLite 的批量迁移）
+已删除：导入只在会话里做（TUI 的 `/session import <path>`）。旧的 JSONL 目录不需要迁移，
+`--store jsonl` 直接就能读，不会因为库里没有而看不到会话。传入 `sessions` 会报错并指回 `/session`。
 
 在还有 JSONL 文件、而库为空的目录里首次启动，会在 stderr（TUI 里是 notice）
-提醒运行这条命令，而不是静默地看起来没有会话。
+提醒用 `--store jsonl` 读取旧格式。
 
 ## config 子命令
 
@@ -203,8 +197,8 @@ wind-pi config setup
 | `WIND_PI_MODE` | 输出模式（`text`/`json`/`rpc`） |
 | `WIND_PI_SHELL` | bash 工具使用的 shell |
 | `WIND_PI_COMPONENTS` | wasm 组件目录 |
-| `GITHUB_TOKEN` / `GH_TOKEN` | `/share` 的 GitHub token |
-| `GITHUB_API_URL` | `/share` 的 API 地址覆盖 |
+| `GITHUB_TOKEN` / `GH_TOKEN` | `/session share` 的 GitHub token |
+| `GITHUB_API_URL` | `/session share` 的 API 地址覆盖 |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` | Bedrock |
 
 优先级：命令行 > 环境变量 > 项目 settings > 全局 settings > 内置默认。
@@ -233,8 +227,8 @@ wind-pi --mode json "..." | jq -r 'select(.type=="message_end")'
 # 一次性
 wind-pi "解释 src/main.rs"
 
-# 继续最近的会话
-wind-pi --continue
+# 继续最近的会话（在 TUI 里：/session continue）
+wind-pi
 
 # JSON 事件（自动化）
 wind-pi --mode json "列出 tools 目录" > events.jsonl

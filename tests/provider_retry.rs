@@ -90,7 +90,9 @@ async fn read_request(socket: &mut TcpStream) {
     }
 }
 
-async fn stream(base_url: &str) -> anyhow::Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>> {
+async fn stream(
+    base_url: &str,
+) -> anyhow::Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>> {
     let provider = OpenAiProvider::new()?;
     let model = Model {
         id: "test-model".to_string(),
@@ -151,9 +153,21 @@ async fn retries_a_rate_limit_then_a_server_error() {
 async fn gives_up_after_three_attempts_and_keeps_the_provider_message() {
     // `Retry-After: 0` keeps the test fast while still proving the header is read.
     let (base_url, used) = serve(vec![
-        reply("429 Too Many Requests", "Retry-After: 0\r\n", r#"{"error":{"message":"slow down"}}"#),
-        reply("429 Too Many Requests", "Retry-After: 0\r\n", r#"{"error":{"message":"slow down"}}"#),
-        reply("429 Too Many Requests", "Retry-After: 0\r\n", r#"{"error":{"message":"slow down"}}"#),
+        reply(
+            "429 Too Many Requests",
+            "Retry-After: 0\r\n",
+            r#"{"error":{"message":"slow down"}}"#,
+        ),
+        reply(
+            "429 Too Many Requests",
+            "Retry-After: 0\r\n",
+            r#"{"error":{"message":"slow down"}}"#,
+        ),
+        reply(
+            "429 Too Many Requests",
+            "Retry-After: 0\r\n",
+            r#"{"error":{"message":"slow down"}}"#,
+        ),
     ])
     .await;
 
@@ -176,7 +190,11 @@ async fn a_client_error_is_not_retried() {
     let events = stream(&base_url).await.expect("the channel opens");
     let message = error_event(events).await;
     assert!(message.contains("bad model"), "{message}");
-    assert_eq!(used.await.unwrap(), 1, "a rejected request must not be replayed");
+    assert_eq!(
+        used.await.unwrap(),
+        1,
+        "a rejected request must not be replayed"
+    );
 }
 
 #[tokio::test]
@@ -185,11 +203,7 @@ async fn a_silent_endpoint_is_retried() {
     // second connection is served normally. The first attempt's wait is the
     // backoff, not the timeout, so keep the timeout out of the test's path by
     // closing the first connection immediately.
-    let (base_url, used) = serve(vec![
-        reply("503 Service Unavailable", "", ""),
-        OK_STREAM,
-    ])
-    .await;
+    let (base_url, used) = serve(vec![reply("503 Service Unavailable", "", ""), OK_STREAM]).await;
 
     let mut events = stream(&base_url).await.expect("the retry succeeds");
     let mut saw_done = false;

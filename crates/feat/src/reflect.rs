@@ -176,15 +176,9 @@ mod tests {
     #[test]
     fn none_never_interferes() {
         let mut tried = Tried::default();
-        let outcome = Reflector::None.after_turn(
-            &facts(StopReason::Error, true, 0),
-            &mut tried,
-        );
+        let outcome = Reflector::None.after_turn(&facts(StopReason::Error, true, 0), &mut tried);
         assert_eq!(outcome, Reflect::Accept);
-        assert_eq!(
-            Reflector::None.repeated_call_note(5, &mut tried),
-            None
-        );
+        assert_eq!(Reflector::None.repeated_call_note(5, &mut tried), None);
     }
 
     #[test]

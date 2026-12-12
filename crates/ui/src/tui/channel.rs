@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 use wind_pi_base::ai::types::Usage;
-use wind_pi_feat::memory::MemoryEntry;
 use wind_pi_kern::ports::channel::{ChannelPort, UiCommand, UiEvent as PortEvent};
 
 use super::app::{RestoredSession, UiEvent};
@@ -49,11 +48,6 @@ pub enum RenderEvent {
     CompactionDone {
         ok: bool,
         text: String,
-    },
-    MemoryExtracted {
-        ok: bool,
-        entries: Vec<MemoryEntry>,
-        error: Option<String>,
     },
     ShellDone {
         ok: bool,
@@ -130,18 +124,7 @@ impl RenderEvent {
                 has_tool_calls,
             },
             Self::Notice { text } => UiEvent::Notice(text),
-            Self::CompactionDone { ok, text } => {
-                UiEvent::CompactionDone(result(ok, text))
-            }
-            Self::MemoryExtracted {
-                ok,
-                entries,
-                error,
-            } => UiEvent::MemoryExtracted(if ok {
-                Ok(entries)
-            } else {
-                Err(error.unwrap_or_default())
-            }),
+            Self::CompactionDone { ok, text } => UiEvent::CompactionDone(result(ok, text)),
             Self::ShellDone { ok, text } => UiEvent::ShellDone(result(ok, text)),
             Self::SessionRestored {
                 ok,
@@ -210,11 +193,6 @@ impl RenderEvent {
             UiEvent::CompactionDone(result) => Self::CompactionDone {
                 ok: result.is_ok(),
                 text: result.clone().unwrap_or_else(|error| error),
-            },
-            UiEvent::MemoryExtracted(result) => Self::MemoryExtracted {
-                ok: result.is_ok(),
-                entries: result.clone().unwrap_or_default(),
-                error: result.clone().err(),
             },
             UiEvent::ShellDone(result) => Self::ShellDone {
                 ok: result.is_ok(),
@@ -340,11 +318,6 @@ mod tests {
             RenderEvent::ShareDone {
                 ok: true,
                 text: "posted".to_string(),
-            },
-            RenderEvent::MemoryExtracted {
-                ok: true,
-                entries: Vec::new(),
-                error: None,
             },
         ] {
             assert_eq!(round_trip(event.clone()), event);

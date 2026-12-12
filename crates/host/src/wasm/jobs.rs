@@ -5,12 +5,12 @@
 //! stay in the component; this module only executes declarative HTTP/TCP work.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::wasm::Scope;
 use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
@@ -129,7 +129,8 @@ impl Job {
     }
 
     pub fn id(&self) -> String {
-        self.state.lock()
+        self.state
+            .lock()
             .map(|state| state.id.clone())
             .unwrap_or_default()
     }
@@ -157,7 +158,9 @@ impl Job {
     }
 
     fn add(&self, finding: Value) {
-        let Ok(mut state) = self.state.lock() else { return };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         state.done += 1;
         if let Some(index) = finding.get("index").and_then(Value::as_u64) {
             state.done_indexes.push(index as usize);
@@ -170,7 +173,9 @@ impl Job {
     }
 
     fn finish(&self, status: JobStatus, error: Option<String>) {
-        let Ok(mut state) = self.state.lock() else { return };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         state.status = status;
         state.error = error;
         state.finished_ms = now_ms();
@@ -327,7 +332,10 @@ impl HostState {
         if items.is_empty() {
             return Err(HostError::Invalid("job has no work items".into()));
         }
-        let adaptive = value.get("adaptive").and_then(Value::as_bool).unwrap_or(false);
+        let adaptive = value
+            .get("adaptive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let stop_after = clamp_usize(value.get("stop_after"), 0, 10_000, 0);
         let retries = clamp_usize(value.get("retries"), 0, 5, 0);
         let retry_delay_ms = value
@@ -335,8 +343,16 @@ impl HostState {
             .and_then(Value::as_u64)
             .unwrap_or(250)
             .clamp(0, 10_000);
-        let circuit_break = value.get("circuit_break").and_then(Value::as_bool).unwrap_or(false);
-        let circuit_threshold = clamp_usize(value.get("circuit_threshold"), 1, 50, CIRCUIT_DEFAULT_THRESHOLD);
+        let circuit_break = value
+            .get("circuit_break")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let circuit_threshold = clamp_usize(
+            value.get("circuit_threshold"),
+            1,
+            50,
+            CIRCUIT_DEFAULT_THRESHOLD,
+        );
         let circuit_cooldown_ms = value
             .get("circuit_cooldown_ms")
             .and_then(Value::as_u64)
@@ -402,7 +418,10 @@ impl HostState {
             .map_err(|error| HostError::Runtime(format!("checkpoint read: {error}")))?;
         let checkpoint: Value = serde_json::from_str(&text)
             .map_err(|error| HostError::Runtime(format!("checkpoint parse: {error}")))?;
-        let status = checkpoint.get("status").and_then(Value::as_str).unwrap_or("");
+        let status = checkpoint
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if status == "done" || status == "cancelled" {
             return Ok(checkpoint.to_string());
         }
@@ -577,10 +596,8 @@ fn run_job(
                 if job.cancel.load(Ordering::Relaxed) || job.should_stop() {
                     break;
                 }
-                let Some((index, mut item)) = queue
-                    .lock()
-                    .ok()
-                    .and_then(|mut queue| queue.pop_front())
+                let Some((index, mut item)) =
+                    queue.lock().ok().and_then(|mut queue| queue.pop_front())
                 else {
                     break;
                 };
@@ -637,7 +654,9 @@ fn run_job(
                         let failures = consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
                         if failures >= circuit_threshold {
                             if let Ok(mut until) = cooldown_until.lock() {
-                                *until = Some(Instant::now() + Duration::from_millis(circuit_cooldown_ms));
+                                *until = Some(
+                                    Instant::now() + Duration::from_millis(circuit_cooldown_ms),
+                                );
                             }
                             consecutive_failures.store(0, Ordering::Relaxed);
                         }
@@ -663,7 +682,11 @@ fn run_job(
                     Err(error) => json!({ "index": index, "ok": false, "error": error }),
                 };
                 job.add(finding);
-                let status = if job.cancel.load(Ordering::Relaxed) { "cancelled" } else { "running" };
+                let status = if job.cancel.load(Ordering::Relaxed) {
+                    "cancelled"
+                } else {
+                    "running"
+                };
                 let _ = write_checkpoint(&checkpoint_path, &job.checkpoint(&spec, status));
             }
         }));
@@ -677,7 +700,10 @@ fn run_job(
         JobStatus::Done
     };
     job.finish(final_status, None);
-    let _ = write_checkpoint(&checkpoint_path, &job.checkpoint(&spec, final_status.as_str()));
+    let _ = write_checkpoint(
+        &checkpoint_path,
+        &job.checkpoint(&spec, final_status.as_str()),
+    );
 }
 
 fn write_checkpoint(path: &PathBuf, value: &Value) -> Result<(), HostError> {
@@ -831,9 +857,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(checkpoint["status"], "done");
         assert_eq!(checkpoint["done_indexes"][0], 0);
-        let resumed = state
-            .op_job_resume(&json!({ "job_id": id }))
-            .unwrap();
+        let resumed = state.op_job_resume(&json!({ "job_id": id })).unwrap();
         let resumed: Value = serde_json::from_str(&resumed).unwrap();
         assert_eq!(resumed["status"], "done");
     }
@@ -1000,7 +1024,9 @@ mod tests {
             .unwrap();
         let job = state.shared.jobs.lock().unwrap().get("j1").unwrap();
         let before: Value = serde_json::from_str(
-            &state.op_job_should_stop(&json!({ "job_id": "j1" })).unwrap(),
+            &state
+                .op_job_should_stop(&json!({ "job_id": "j1" }))
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(before["stop"], false);
@@ -1008,7 +1034,9 @@ mod tests {
             .op_job_report_hit(&json!({ "job_id": "j1", "user": "admin" }))
             .unwrap();
         let after: Value = serde_json::from_str(
-            &state.op_job_should_stop(&json!({ "job_id": "j1" })).unwrap(),
+            &state
+                .op_job_should_stop(&json!({ "job_id": "j1" }))
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(after["stop"], true);
@@ -1075,10 +1103,7 @@ mod tests {
         let polled = state
             .op_job_poll(&json!({ "job_id": "p1", "wait_ms": 3000 }))
             .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&polled).unwrap()["done"],
-            2
-        );
+        assert_eq!(serde_json::from_str::<Value>(&polled).unwrap()["done"], 2);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 

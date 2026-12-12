@@ -158,15 +158,9 @@ impl Resources {
             return None;
         }
         let mut text = String::from("<skills>\n");
-        text.push_str(
-            "Load a skill with /skill:<name> when its description matches the task.\n",
-        );
+        text.push_str("Load a skill with /skill:<name> when its description matches the task.\n");
         for skill in self.skills.values() {
-            text.push_str(&format!(
-                "- {}: {}\n",
-                skill.name,
-                skill.description.trim()
-            ));
+            text.push_str(&format!("- {}: {}\n", skill.name, skill.description.trim()));
         }
         text.push_str("</skills>");
         Some(text)
@@ -212,9 +206,7 @@ impl Resources {
             .collect();
 
         let mut text = String::from("<skills>\n");
-        text.push_str(
-            "Load a skill with /skill:<name> when its description matches the task.\n",
-        );
+        text.push_str("Load a skill with /skill:<name> when its description matches the task.\n");
         text.push_str("Recalled for this task (full text):\n");
         for skill in &recalled {
             text.push_str(&format!("<skill name=\"{}\">\n", skill.name));
@@ -229,11 +221,7 @@ impl Resources {
         if !others.is_empty() {
             text.push_str("Other skills:\n");
             for skill in others {
-                text.push_str(&format!(
-                    "- {}: {}\n",
-                    skill.name,
-                    skill.description.trim()
-                ));
+                text.push_str(&format!("- {}: {}\n", skill.name, skill.description.trim()));
             }
         }
         text.push_str("</skills>");
@@ -298,14 +286,8 @@ fn read_skill(path: &Path) -> Option<Skill> {
     }
     let stem = skill_name_from_path(path);
     let (front, body) = split_frontmatter(&text);
-    let name = front
-        .get("name")
-        .cloned()
-        .unwrap_or(stem);
-    let description = front
-        .get("description")
-        .cloned()
-        .unwrap_or_default();
+    let name = front.get("name").cloned().unwrap_or(stem);
+    let description = front.get("description").cloned().unwrap_or_default();
     Some(Skill {
         name,
         description,
@@ -348,7 +330,9 @@ fn split_frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
     let Some(rest) = text.strip_prefix("---") else {
         return (front, text);
     };
-    let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'));
+    let rest = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'));
     let Some(rest) = rest else {
         return (front, text);
     };
@@ -363,7 +347,10 @@ fn split_frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
         front.insert(key.trim().to_string(), value.trim().to_string());
     }
     let after = &rest[end + 4..];
-    let body = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n')).unwrap_or(after);
+    let body = after
+        .strip_prefix("\r\n")
+        .or_else(|| after.strip_prefix('\n'))
+        .unwrap_or(after);
     (front, body)
 }
 
@@ -373,12 +360,12 @@ const RECALL_LIMIT: usize = 3;
 /// English words that say nothing about a task. Without this list a query
 /// containing "the" or "with" matches every skill that also contains it.
 const STOP_WORDS: &[&str] = &[
-    "about", "after", "also", "and", "any", "are", "been", "before", "but", "can",
-    "could", "each", "for", "from", "get", "had", "has", "have", "here", "how", "into",
-    "its", "just", "make", "more", "most", "need", "not", "only", "other", "our", "over",
-    "should", "some", "such", "than", "that", "the", "their", "them", "then", "there",
-    "these", "they", "this", "those", "very", "was", "were", "what", "when", "where",
-    "which", "while", "who", "why", "will", "with", "would", "you", "your",
+    "about", "after", "also", "and", "any", "are", "been", "before", "but", "can", "could", "each",
+    "for", "from", "get", "had", "has", "have", "here", "how", "into", "its", "just", "make",
+    "more", "most", "need", "not", "only", "other", "our", "over", "should", "some", "such",
+    "than", "that", "the", "their", "them", "then", "there", "these", "they", "this", "those",
+    "very", "was", "were", "what", "when", "where", "which", "while", "who", "why", "will", "with",
+    "would", "you", "your",
 ];
 
 /// Match keys for a recall query and for a skill's name and description:
@@ -463,11 +450,20 @@ mod tests {
             template_paths: Vec::new(),
             project: true,
         });
-        let names: Vec<&str> = resources.skills().map(|skill| skill.name.as_str()).collect();
+        let names: Vec<&str> = resources
+            .skills()
+            .map(|skill| skill.name.as_str())
+            .collect();
         assert_eq!(names, vec!["browser", "review"]);
         assert_eq!(resources.skill("browser").unwrap().body, "Use the tool.");
-        assert_eq!(resources.skill("browser").unwrap().description, "Drive a browser");
-        assert_eq!(resources.skill("review").unwrap().body, "Review the diff carefully.");
+        assert_eq!(
+            resources.skill("browser").unwrap().description,
+            "Drive a browser"
+        );
+        assert_eq!(
+            resources.skill("review").unwrap().body,
+            "Review the diff carefully."
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -517,10 +513,7 @@ mod tests {
             template.expand("/root/work", "src", ""),
             "Review src in /root/work"
         );
-        assert_eq!(
-            resources.command_names(),
-            vec!["/review".to_string()]
-        );
+        assert_eq!(resources.command_names(), vec!["/review".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

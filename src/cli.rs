@@ -11,11 +11,11 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::summary::summarize_call;
 use crate::agent::{AgentConfig, AgentContext, AgentEvent, AgentListener, run_agent_loop};
 use crate::ai::AnyProvider;
+use crate::ai::types::{AssistantMessage, Message, ToolCall, now_millis};
 use crate::channel::LineChannel;
+use crate::config::{Config, Mode};
 use crate::ports::channel::ChannelPort as _;
 use crate::ports::channel::UiEvent;
-use crate::ai::types::{AssistantMessage, Message, ToolCall, now_millis};
-use crate::config::{Config, Mode};
 use crate::session::SessionManager;
 use crate::settings::Settings;
 use crate::tools::{ToolOutput, ToolRegistry};
@@ -80,7 +80,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
         plugins,
         provider,
         resources,
-        memory,
+        mut memory,
         mcp: mcp_reports,
         components: component_reports,
         notices,
@@ -133,6 +133,7 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
                     messages,
                     session,
                     prompt,
+                    &mut memory,
                 )
                 .await
             }
@@ -167,7 +168,6 @@ pub async fn run(config: Config, mut settings: Settings) -> Result<()> {
     }
 }
 
-
 struct RunContext<'a> {
     config: &'a Config,
     settings: &'a Settings,
@@ -182,6 +182,7 @@ async fn run_once(
     messages: Vec<Message>,
     session: Option<SessionManager>,
     prompt: String,
+    memory: &mut wind_pi_feat::memory::Memory,
 ) -> Result<()> {
     let RunContext {
         config,
@@ -226,7 +227,8 @@ async fn run_once(
         queue: crate::agent::MessageQueue::new(),
         compaction: settings.compaction.clone(),
         reflector: config.reflector,
-        budget_face: faces.resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
+        budget_face: faces
+            .resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
         reflector_face: faces
             .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
         hook_registry: Some(faces.clone()),
@@ -274,7 +276,7 @@ async fn run_once(
     }
     context.messages.push(user);
 
-    run_agent_loop(
+    let outcome = run_agent_loop(
         provider,
         &model,
         tools,
@@ -282,7 +284,95 @@ async fn run_once(
         &mut context,
         &mut listener,
     )
-    .await
+    .await;
+    // The one-shot mode has no slash command, so the end of the run is the only
+    // moment it can keep what was learned. One evaluator covers every layer:
+    // L3 candidates are staged for review, L1/L2 are written when the settings
+    // allow, and a compaction boundary is just another trigger.
+    let eval_mode = wind_pi_feat::memory::eval::EvalMode::parse(&settings.memory.eval_mode);
+    if outcome.is_ok()
+        && !memory.is_disabled()
+        && eval_mode != wind_pi_feat::memory::eval::EvalMode::Off
+    {
+        // The session is owned by the listener by now; the guard is dropped
+        // before the await below.
+        let session_id = match listener.session.as_ref() {
+            Some(session) => {
+                let guard = session.lock().expect("session lock");
+                guard
+                    .path()
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("one-shot")
+                    .to_string()
+            }
+            None => "one-shot".to_string(),
+        };
+        let paths = crate::memory::MemoryPaths::for_cwd(&config.cwd);
+        let mut cursor = crate::memory::store::read_cursor(&paths);
+        // A one-shot run has no next turn, so it evaluates the whole
+        // transcript; the cursor is still advanced by the same absolute index
+        // an interactive session uses.
+        let fresh =
+            crate::memory::eval::new_messages(&cursor, &session_id, &context.messages);
+        let turn = if cursor.last_session_id == session_id {
+            cursor.last_turn + 1
+        } else {
+            1
+        };
+        let session = crate::memory::store::read_session(&paths, &session_id);
+        let known: Vec<String> = crate::memory::store::read_jsonl::<
+            crate::memory::MemoryEntry,
+        >(&paths.project.join("long-term.jsonl"))
+        .into_iter()
+        .take(50)
+        .map(|entry| format!("[{}] {} ({})", entry.id, entry.text, entry.kind.as_str()))
+        .collect();
+        let prompt = crate::memory::eval::build_prompt(
+            fresh,
+            session.as_ref(),
+            None,
+            &known,
+            8,
+            settings.context_budget() / 8,
+        );
+        match crate::memory::eval::evaluate(provider, &model, &prompt, 8).await {
+            Ok(evaluation) => {
+                match crate::memory::eval::apply(
+                    &paths,
+                    &evaluation,
+                    &mut cursor,
+                    &session_id,
+                    turn,
+                    context.messages.len(),
+                    settings.memory.auto_write_session_daily,
+                ) {
+                    Ok(outcome) if outcome.staged > 0 => eprintln!(
+                        "[{} memory candidate(s) staged; review with `wind-pi memory pending`]",
+                        outcome.staged
+                    ),
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = crate::memory::store::record_retry(
+                            &paths,
+                            &session_id,
+                            &format!("{error:#}"),
+                        );
+                        eprintln!("wind-pi: warning: memory evaluation failed: {error:#}")
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = crate::memory::store::record_retry(
+                    &paths,
+                    &session_id,
+                    &format!("{error:#}"),
+                );
+                eprintln!("wind-pi: warning: memory evaluation failed: {error:#}")
+            }
+        }
+    }
+    outcome
 }
 
 /// Writes streamed text to stdout, tool progress to stderr, and messages to
@@ -312,14 +402,15 @@ impl AgentListener for ConsoleListener {
 
     fn on_message(&mut self, message: &Message) {
         if let Some(session) = &self.session
-            && let Ok(mut guard) = session.lock() {
-                match guard.append_message(message.clone()) {
-                    Ok(()) => crate::assembly::report_fork(&mut guard),
-                    Err(error) => {
-                        eprintln!("wind-pi: warning: could not save the session: {error:#}");
-                    }
+            && let Ok(mut guard) = session.lock()
+        {
+            match guard.append_message(message.clone()) {
+                Ok(()) => crate::assembly::report_fork(&mut guard),
+                Err(error) => {
+                    eprintln!("wind-pi: warning: could not save the session: {error:#}");
                 }
             }
+        }
     }
 
     fn on_tool_start(&mut self, call: &ToolCall) {
@@ -392,7 +483,8 @@ async fn run_json(
         queue: crate::agent::MessageQueue::new(),
         compaction: settings.compaction.clone(),
         reflector: config.reflector,
-        budget_face: faces.resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
+        budget_face: faces
+            .resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
         reflector_face: faces
             .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
         hook_registry: Some(faces.clone()),
@@ -409,9 +501,9 @@ async fn run_json(
             settings.context_budget(),
         )
         .await
-        {
-            eprintln!("wind-pi: warning: compaction failed: {error:#}");
-        }
+    {
+        eprintln!("wind-pi: warning: compaction failed: {error:#}");
+    }
 
     let mut listener = JsonListener::new(session.as_ref(), LineChannel::json());
     run_agent_loop(
@@ -558,13 +650,16 @@ async fn run_rpc(
                     questions: None,
                     queue: queue.clone(),
                     compaction: settings.compaction.clone(),
-        reflector: config.reflector,
-            budget_face: faces.resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
-            reflector_face: faces
-                .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>("reflector"),
-            hook_registry: Some(faces.clone()),
-        plan_driver: None,
-        goal_loop: None,
+                    reflector: config.reflector,
+                    budget_face: faces
+                        .resolve_typed_arc::<dyn wind_pi_kern::ports::budget::BudgetPort>("budget"),
+                    reflector_face: faces
+                        .resolve_typed_arc::<dyn wind_pi_kern::ports::reflector::ReflectorPort>(
+                            "reflector",
+                        ),
+                    hook_registry: Some(faces.clone()),
+                    plan_driver: None,
+                    goal_loop: None,
                 };
                 let provider = provider.clone();
                 let tools = tools.clone();
@@ -772,11 +867,19 @@ mod output_tests {
     #[test]
     fn default_session_directory_follows_the_working_directory() {
         let cwd = crate::test_support::temp_dir("cli-sessions");
-        let dir = crate::assembly::writable_sessions_dir(SessionManager::default_sessions_dir(&cwd), &cwd);
+        let dir = crate::assembly::writable_sessions_dir(
+            SessionManager::default_sessions_dir(&cwd),
+            &cwd,
+        );
         assert_eq!(dir, cwd.join("sessions"));
         let session = SessionManager::create(&cwd, &dir, None).unwrap();
         assert_eq!(session.path().parent(), Some(dir.as_path()));
-        let name = session.path().file_name().unwrap().to_string_lossy().into_owned();
+        let name = session
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(name.starts_with(&crate::session::today_stamp()), "{name}");
         let _ = std::fs::remove_dir_all(&cwd);
     }
@@ -814,8 +917,7 @@ mod output_tests {
             "--session-dir".to_string(),
             dir.to_string_lossy().into_owned(),
         ])
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("these arguments are a run");
         };
         let store = crate::assembly::session_store(&config, &dir).unwrap();
@@ -858,6 +960,9 @@ mod json_tests {
         assert_eq!(value["assistantMessageEvent"]["delta"], "x");
         let value = event_json(&AgentEvent::ThinkingDelta { delta: "t" }).unwrap();
         assert_eq!(value["assistantMessageEvent"]["type"], "thinking_delta");
-        assert_eq!(event_json(&AgentEvent::AgentEnd).unwrap()["type"], "agent_end");
+        assert_eq!(
+            event_json(&AgentEvent::AgentEnd).unwrap()["type"],
+            "agent_end"
+        );
     }
 }

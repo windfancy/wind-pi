@@ -5,10 +5,8 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::tools::{Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments, write_atomically};
 use crate::types::ToolSpec;
-use crate::tools::{
-    Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments, write_atomically,
-};
 
 #[derive(Debug, Deserialize)]
 struct EditArguments {
@@ -200,12 +198,7 @@ struct Replacement {
     edit_index: usize,
 }
 
-fn apply_edits(
-    path: &str,
-    text: &str,
-    index: &TextIndex,
-    edits: &[EditBlock],
-) -> Result<String> {
+fn apply_edits(path: &str, text: &str, index: &TextIndex, edits: &[EditBlock]) -> Result<String> {
     for (edit_index, edit) in edits.iter().enumerate() {
         if edit.old_text.is_empty() {
             bail!("edits[{edit_index}].oldText must not be empty in {path}");
@@ -293,7 +286,10 @@ mod tests {
     fn applies_multiple_disjoint_edits() {
         let result = apply(
             "let x = 1;\nlet y = 2;\n",
-            &[edit("let x = 1;", "let x = 10;"), edit("let y = 2;", "let y = 20;")],
+            &[
+                edit("let x = 1;", "let x = 10;"),
+                edit("let y = 2;", "let y = 20;"),
+            ],
         )
         .unwrap();
         assert_eq!(result, "let x = 10;\nlet y = 20;\n");
@@ -329,11 +325,7 @@ mod tests {
 
     #[test]
     fn preserves_crlf_and_mixed_line_endings() {
-        let result = apply(
-            "one\r\ntwo\nthree\r\n",
-            &[edit("two", "TWO\ninserted")],
-        )
-        .unwrap();
+        let result = apply("one\r\ntwo\nthree\r\n", &[edit("two", "TWO\ninserted")]).unwrap();
         // Untouched lines keep their own endings; the replaced line uses its style.
         assert_eq!(result, "one\r\nTWO\ninserted\nthree\r\n");
     }

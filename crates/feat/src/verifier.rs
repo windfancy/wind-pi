@@ -16,7 +16,8 @@ use serde_json::json;
 use wind_pi_base::plan::{Acceptance, VerifyEvidence};
 use wind_pi_base::tools::{ToolContext, ToolOutput, ToolRegistry};
 
-pub type VerifyFuture<'a> = Pin<Box<dyn Future<Output = Result<VerifyEvidence, String>> + Send + 'a>>;
+pub type VerifyFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<VerifyEvidence, String>> + Send + 'a>>;
 
 /// Runs an acceptance and returns the evidence. Injected by the host; tests
 /// provide a scripted implementation. The boxed future keeps the trait dyn
@@ -41,70 +42,66 @@ impl ToolVerifier {
 impl VerifierPort for ToolVerifier {
     fn verify<'a>(&'a self, acceptance: &'a Acceptance) -> VerifyFuture<'a> {
         Box::pin(async move {
-        let started = Instant::now();
-        let elapsed = || started.elapsed().as_millis() as u64;
-        match acceptance {
-            Acceptance::Command {
-                command,
-                expect_exit,
-                stdout_contains,
-            } => {
-                let output: ToolOutput = self
-                    .tools
-                    .execute("bash", &json!({ "command": command }), &self.context)
-                    .await;
-                let exit_code = output
-                    .details
-                    .as_ref()
-                    .and_then(|details| details.get("exit_code"))
-                    .and_then(|value| value.as_i64())
-                    .map(|code| code as i32);
-                let passed = !output.is_error
-                    && exit_code == Some(*expect_exit)
-                    && stdout_contains
+            let started = Instant::now();
+            let elapsed = || started.elapsed().as_millis() as u64;
+            match acceptance {
+                Acceptance::Command {
+                    command,
+                    expect_exit,
+                    stdout_contains,
+                } => {
+                    let output: ToolOutput = self
+                        .tools
+                        .execute("bash", &json!({ "command": command }), &self.context)
+                        .await;
+                    let exit_code = output
+                        .details
                         .as_ref()
-                        .is_none_or(|needle| output.text.contains(needle));
-                Ok(VerifyEvidence {
-                    passed,
-                    detail: if passed {
-                        output.text
-                    } else {
-                        format!("check failed: {}", output.text)
-                    },
-                    exit_code,
+                        .and_then(|details| details.get("exit_code"))
+                        .and_then(|value| value.as_i64())
+                        .map(|code| code as i32);
+                    let passed = !output.is_error
+                        && exit_code == Some(*expect_exit)
+                        && stdout_contains
+                            .as_ref()
+                            .is_none_or(|needle| output.text.contains(needle));
+                    Ok(VerifyEvidence {
+                        passed,
+                        detail: if passed {
+                            output.text
+                        } else {
+                            format!("check failed: {}", output.text)
+                        },
+                        exit_code,
+                        elapsed_ms: elapsed(),
+                    })
+                }
+                Acceptance::Artifact { path, min_bytes } => {
+                    let target = self.context.resolve(path);
+                    let (passed, detail, code) = match std::fs::metadata(&target) {
+                        Ok(metadata) => {
+                            let size = metadata.len();
+                            let ok = min_bytes.is_none_or(|min| size >= min);
+                            (ok, format!("{}: {} bytes", target.display(), size), Some(0))
+                        }
+                        Err(error) => (false, format!("{}: {error}", target.display()), Some(1)),
+                    };
+                    Ok(VerifyEvidence {
+                        passed,
+                        detail,
+                        exit_code: code,
+                        elapsed_ms: elapsed(),
+                    })
+                }
+                // Deferred and Manual never self-certify: a later Check node or a
+                // human must supply the verdict.
+                Acceptance::Deferred | Acceptance::Manual => Ok(VerifyEvidence {
+                    passed: false,
+                    detail: "needs a later check or a human decision".to_string(),
+                    exit_code: None,
                     elapsed_ms: elapsed(),
-                })
+                }),
             }
-            Acceptance::Artifact { path, min_bytes } => {
-                let target = self.context.resolve(path);
-                let (passed, detail, code) = match std::fs::metadata(&target) {
-                    Ok(metadata) => {
-                        let size = metadata.len();
-                        let ok = min_bytes.is_none_or(|min| size >= min);
-                        (
-                            ok,
-                            format!("{}: {} bytes", target.display(), size),
-                            Some(0),
-                        )
-                    }
-                    Err(error) => (false, format!("{}: {error}", target.display()), Some(1)),
-                };
-                Ok(VerifyEvidence {
-                    passed,
-                    detail,
-                    exit_code: code,
-                    elapsed_ms: elapsed(),
-                })
-            }
-            // Deferred and Manual never self-certify: a later Check node or a
-            // human must supply the verdict.
-            Acceptance::Deferred | Acceptance::Manual => Ok(VerifyEvidence {
-                passed: false,
-                detail: "needs a later check or a human decision".to_string(),
-                exit_code: None,
-                elapsed_ms: elapsed(),
-            }),
-        }
         })
     }
 }

@@ -17,7 +17,9 @@ pub mod turn;
 
 pub use assembly::{Assembled, ComponentSpec, Loader, Manifest, build};
 pub use bus::{Bus, Event};
-pub use gate::{Admission, Approval, ApprovalRequest, Ceiling, Decision, Gate, Grants, Policy, Tier};
+pub use gate::{
+    Admission, Approval, ApprovalRequest, Ceiling, Decision, Gate, Grants, Policy, Tier,
+};
 pub use registry::Registry;
 pub use slot::{Extension, Kind, Slot, SlotState};
-pub use turn::{run_turn, ToolOutcome, TurnOutcome, TurnRequest};
+pub use turn::{ToolOutcome, TurnOutcome, TurnRequest, run_turn};

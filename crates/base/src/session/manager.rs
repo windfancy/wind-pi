@@ -259,9 +259,11 @@ impl SessionManager {
 
     /// Persists the active leaf through the store.
     fn sync_header(&mut self) -> Result<()> {
-        let version = self
-            .store
-            .set_leaf(&self.id, self.data.header.leaf_id.as_deref(), self.data.version)?;
+        let version = self.store.set_leaf(
+            &self.id,
+            self.data.header.leaf_id.as_deref(),
+            self.data.version,
+        )?;
         self.data.version = version;
         Ok(())
     }
@@ -317,12 +319,7 @@ impl SessionManager {
     }
 
     /// Copies the active branch up to `entry_id` into a new session.
-    pub fn fork_at(
-        source: &Path,
-        cwd: &Path,
-        sessions_dir: &Path,
-        entry_id: &str,
-    ) -> Result<Self> {
+    pub fn fork_at(source: &Path, cwd: &Path, sessions_dir: &Path, entry_id: &str) -> Result<Self> {
         let source_session = Self::open(source)?;
         let branch = source_session.branch();
         let Some(position) = branch.iter().position(|entry| entry.id == entry_id) else {
@@ -380,8 +377,9 @@ impl SessionManager {
         branch[position + 1..]
             .iter()
             .filter_map(|entry| match &entry.data {
-                EntryData::Message { message }
-                    if !matches!(message, Message::System { .. }) => Some(message.clone()),
+                EntryData::Message { message } if !matches!(message, Message::System { .. }) => {
+                    Some(message.clone())
+                }
                 _ => None,
             })
             .collect()
@@ -441,9 +439,7 @@ impl SessionManager {
         for entry in &self.data.entries {
             match &entry.data {
                 EntryData::PlanCreated { plan: created } => plan = Some(created.clone()),
-                EntryData::PlanReplaced {
-                    plan: replaced, ..
-                } => plan = Some(replaced.clone()),
+                EntryData::PlanReplaced { plan: replaced, .. } => plan = Some(replaced.clone()),
                 EntryData::PlanNodeChanged {
                     node,
                     status,
@@ -526,26 +522,28 @@ impl SessionManager {
 
     /// The latest terminal goal outcome on the active branch, if any.
     pub fn goal_outcome(&self) -> Option<crate::plan::GoalOutcome> {
-        self.branch().into_iter().rev().find_map(|entry| match &entry.data {
-            EntryData::PlanGoalOutcome { outcome } => Some(outcome.clone()),
-            _ => None,
-        })
+        self.branch()
+            .into_iter()
+            .rev()
+            .find_map(|entry| match &entry.data {
+                EntryData::PlanGoalOutcome { outcome } => Some(outcome.clone()),
+                _ => None,
+            })
     }
 
     /// The latest quantified verdict on the active branch, if any.
     pub fn plan_verdict(&self) -> Option<crate::plan::PlanVerdict> {
-        self.branch().into_iter().rev().find_map(|entry| match &entry.data {
-            EntryData::PlanVerdict { verdict } => Some(verdict.clone()),
-            _ => None,
-        })
+        self.branch()
+            .into_iter()
+            .rev()
+            .find_map(|entry| match &entry.data {
+                EntryData::PlanVerdict { verdict } => Some(verdict.clone()),
+                _ => None,
+            })
     }
 
     /// Records a replacement plan; earlier entries stay for the tree view.
-    pub fn replace_plan(
-        &mut self,
-        plan: &crate::plan::Plan,
-        reason: &str,
-    ) -> Result<()> {
+    pub fn replace_plan(&mut self, plan: &crate::plan::Plan, reason: &str) -> Result<()> {
         self.append(EntryData::PlanReplaced {
             plan: plan.clone(),
             reason: reason.to_string(),
@@ -679,8 +677,12 @@ impl SessionManager {
         let mut html = String::from(
             "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>wind-pi session</title>",
         );
-        html.push_str("<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto}");
-        html.push_str("pre{white-space:pre-wrap;background:#f6f8fa;padding:1rem;border-radius:6px}");
+        html.push_str(
+            "<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto}",
+        );
+        html.push_str(
+            "pre{white-space:pre-wrap;background:#f6f8fa;padding:1rem;border-radius:6px}",
+        );
         html.push_str("section{margin:1.5rem 0}</style></head><body><h1>wind-pi session</h1>\n");
         html.push_str(&body);
         html.push_str("</body></html>\n");
@@ -698,8 +700,17 @@ impl SessionManager {
     /// Every entry as a depth-first tree row, for the interactive `/tree` panel.
     pub fn tree_rows(&self) -> Vec<TreeRow> {
         use std::collections::HashSet;
-        let on_branch: HashSet<&str> = self.branch().iter().map(|entry| entry.id.as_str()).collect();
-        let ids: HashSet<&str> = self.data.entries.iter().map(|entry| entry.id.as_str()).collect();
+        let on_branch: HashSet<&str> = self
+            .branch()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        let ids: HashSet<&str> = self
+            .data
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
         let mut children: HashMap<&str, Vec<&SessionEntry>> = HashMap::new();
         let mut roots: Vec<&SessionEntry> = Vec::new();
         for entry in &self.data.entries {
@@ -778,14 +789,20 @@ impl SessionManager {
                     } => format!("plan: {node} -> {} (attempt {attempt})", status.as_str()),
                     EntryData::PlanReplaced { reason, .. } => format!("plan: replanned ({reason})"),
                     EntryData::PlanAnalysis { analysis } => {
-                        format!("plan: analysis ({} done criteria)", analysis.definition_of_done.len())
+                        format!(
+                            "plan: analysis ({} done criteria)",
+                            analysis.definition_of_done.len()
+                        )
                     }
                     EntryData::PlanVerdict { verdict } => format!(
                         "plan: verdict ({:.0}% complete)",
                         verdict.completion_rate() * 100.0
                     ),
                     EntryData::PlanGoalOutcome { outcome } => {
-                        format!("goal: {}", serde_json::to_string(outcome).unwrap_or_default())
+                        format!(
+                            "goal: {}",
+                            serde_json::to_string(outcome).unwrap_or_default()
+                        )
                     }
                 };
                 format!("{}  {detail}", entry.id)
@@ -874,7 +891,9 @@ mod tests {
         // 2026-01-01_09-30-15_1a2b3c4d.jsonl
         assert!(name.ends_with(".jsonl"), "{name}");
         let stamp = name.trim_end_matches(".jsonl");
-        let (head, id) = stamp.rsplit_once('_').expect("name ends with the session id");
+        let (head, id) = stamp
+            .rsplit_once('_')
+            .expect("name ends with the session id");
         assert_eq!(id.len(), 8, "id: {id}");
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
         let (date, time) = head.split_once('_').expect("date then time");
@@ -995,10 +1014,7 @@ mod tests {
             .collect();
         assert_eq!(branch.len(), 2);
         assert_eq!(session.branch()[0].parent_id, None);
-        assert_eq!(
-            session.branch()[1].parent_id.as_deref(),
-            Some(branch[0])
-        );
+        assert_eq!(session.branch()[1].parent_id.as_deref(), Some(branch[0]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1161,7 +1177,11 @@ mod export_tests {
 
         let jsonl = dir.join("out.jsonl");
         session.export_to(&jsonl).unwrap();
-        assert!(std::fs::read_to_string(&jsonl).unwrap().contains("hello <world>"));
+        assert!(
+            std::fs::read_to_string(&jsonl)
+                .unwrap()
+                .contains("hello <world>")
+        );
 
         let html = dir.join("out.html");
         session.export_to(&html).unwrap();
@@ -1270,7 +1290,10 @@ mod tree_rows_tests {
         assert_eq!(rows[0].kind, "user");
         assert_eq!(rows[0].depth, 0);
         assert!(rows[0].on_branch);
-        assert!(rows.iter().any(|row| row.kind == "assistant" && row.on_branch));
+        assert!(
+            rows.iter()
+                .any(|row| row.kind == "assistant" && row.on_branch)
+        );
         let off_branch: Vec<&TreeRow> = rows.iter().filter(|row| !row.on_branch).collect();
         assert_eq!(off_branch.len(), 2);
         assert_eq!(off_branch[0].depth, 1);
@@ -1302,7 +1325,9 @@ mod branch_summary_tests {
         assert_eq!(abandoned.len(), 2);
 
         session.checkout(&target).unwrap();
-        session.apply_branch_summary("explored two and three").unwrap();
+        session
+            .apply_branch_summary("explored two and three")
+            .unwrap();
         let messages = session.messages();
         assert_eq!(messages.len(), 2);
         let Message::User { content, .. } = &messages[1] else {
@@ -1431,12 +1456,17 @@ mod fork_on_divergence_tests {
         let dir = crate::test_support::temp_dir("session-fork-divergence");
         let db = dir.join("sessions.db");
         let store: Arc<dyn SessionStore> = Arc::new(SqliteStore::open(&db).unwrap());
-        let mut first = SessionManager::create_with(store.clone(), Path::new("/work"), None).unwrap();
+        let mut first =
+            SessionManager::create_with(store.clone(), Path::new("/work"), None).unwrap();
         let mut second = SessionManager::open_with(store.clone(), first.id()).unwrap();
 
-        first.append_message(user("from the first instance")).unwrap();
+        first
+            .append_message(user("from the first instance"))
+            .unwrap();
         // `second` still holds the version from before that append.
-        second.append_message(user("from the second instance")).unwrap();
+        second
+            .append_message(user("from the second instance"))
+            .unwrap();
 
         let notice = second.take_fork_notice().expect("the write forked");
         assert_eq!(notice.from, *first.id());
@@ -1550,9 +1580,14 @@ mod plan_entry_tests {
             .unwrap();
         let mut second = Plan::new("second", vec![node("x", &[])]);
         second.revision = 1;
-        session.replace_plan(&second, "the first approach failed").unwrap();
+        session
+            .replace_plan(&second, "the first approach failed")
+            .unwrap();
 
-        let replayed = SessionManager::open(session.path()).unwrap().plan().unwrap();
+        let replayed = SessionManager::open(session.path())
+            .unwrap()
+            .plan()
+            .unwrap();
         assert_eq!(replayed.objective, "second");
         assert_eq!(replayed.revision, 1);
         let _ = std::fs::remove_dir_all(&dir);

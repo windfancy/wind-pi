@@ -160,7 +160,10 @@ fn json_mode_emits_one_object_per_line() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let lines: Vec<&str> = stdout.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     assert!(!lines.is_empty(), "json mode printed nothing");
     let mut kinds = Vec::new();
     for line in &lines {

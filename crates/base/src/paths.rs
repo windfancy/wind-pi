@@ -56,12 +56,7 @@ pub fn config_dirs() -> Vec<PathBuf> {
     let app_data = env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
     let app_data = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    config_dirs_for(
-        exe_dir(),
-        home_dir(),
-        app_data,
-        env::current_dir().ok(),
-    )
+    config_dirs_for(exe_dir(), home_dir(), app_data, env::current_dir().ok())
 }
 
 /// The order of [`config_dirs`], with every input explicit so the precedence is
@@ -116,10 +111,7 @@ pub fn is_cargo_build_dir(dir: &Path) -> bool {
     }
     match name(dir) {
         Some("debug" | "release") => dir.parent().and_then(name) == Some("target"),
-        Some("deps") => dir
-            .parent()
-            .and_then(Path::parent)
-            .and_then(name) == Some("target"),
+        Some("deps") => dir.parent().and_then(Path::parent).and_then(name) == Some("target"),
         _ => false,
     }
 }

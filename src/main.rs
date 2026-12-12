@@ -69,6 +69,18 @@ async fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("memory") {
+        match wind_pi::memory_cli::parse_args(&args[1..])? {
+            Some(command) => {
+                let code = wind_pi::memory_cli::run(command)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            None => print!("{}", wind_pi::memory_cli::HELP),
+        }
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("auth") {
         let command = wind_pi::auth::parse_args(&args[1..])?;
         let code = wind_pi::auth::run(command)?;
@@ -78,26 +90,10 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("sessions") {
-        match args.get(1).map(String::as_str) {
-            Some("import") => {
-                let Some(command) = wind_pi::session::import::parse_args(&args[2..])? else {
-                    print!("{}", wind_pi::session::import::HELP);
-                    return Ok(());
-                };
-                let code = wind_pi::session::import::run(command)?;
-                if code != 0 {
-                    std::process::exit(code);
-                }
-            }
-            Some("-h" | "--help") | None => print!("{}", wind_pi::session::import::HELP),
-            Some(other) => {
-                anyhow::bail!(
-                    "unknown sessions command: {other}\n\n{}",
-                    wind_pi::session::import::HELP
-                );
-            }
-        }
-        return Ok(());
+        anyhow::bail!(
+            "`wind-pi sessions` is gone: import a session with `/session import <path>` \
+             in the TUI, and read an old JSONL directory with `--store jsonl`"
+        );
     }
 
     // Settings are loaded before parsing so a saved option behaves exactly like

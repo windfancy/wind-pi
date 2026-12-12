@@ -4,10 +4,10 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::types::ToolSpec;
 use crate::tools::glob::PathGlob;
 use crate::tools::walk::walk_files;
 use crate::tools::{Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments};
+use crate::types::ToolSpec;
 
 const DEFAULT_LIMIT: usize = 1_000;
 

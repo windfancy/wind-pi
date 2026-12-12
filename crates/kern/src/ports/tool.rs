@@ -9,8 +9,7 @@ use std::pin::Pin;
 
 /// A tool call in flight; the carrier decides whether it resolves inside the
 /// process or across a WASM/process boundary.
-pub type ToolFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<ToolReply, String>> + Send + 'a>>;
+pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<ToolReply, String>> + Send + 'a>>;
 
 /// The tier of one call, which a component may raise from the arguments.
 pub type RiskFuture<'a> = Pin<Box<dyn Future<Output = RiskTier> + Send + 'a>>;

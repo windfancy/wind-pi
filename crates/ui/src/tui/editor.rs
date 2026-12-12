@@ -204,7 +204,10 @@ mod tests {
         // A doubled quote inside the same kind of quote stays literal.
         assert_eq!(split_command(r#""say ""hi"""#), vec![r#"say "hi""#]);
         // An unterminated quote keeps what was collected rather than dropping it.
-        assert_eq!(split_command("\"unterminated arg"), vec!["unterminated arg"]);
+        assert_eq!(
+            split_command("\"unterminated arg"),
+            vec!["unterminated arg"]
+        );
     }
 
     #[test]

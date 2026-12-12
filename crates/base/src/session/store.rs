@@ -48,7 +48,9 @@ pub enum StoreError {
     /// The backend could not get its lock inside the deadline.
     Busy,
     /// Another writer changed the session since this one loaded it.
-    Diverged { remote_leaf: Option<String> },
+    Diverged {
+        remote_leaf: Option<String>,
+    },
     /// The stored data does not parse; the caller must not retry blindly.
     Corrupt(String),
 }

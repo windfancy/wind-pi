@@ -41,8 +41,8 @@ src/main.rs    读配置 → Assembly → 启动
 | --- | --- |
 | 工具 | 8 个内置 + `powershell`（Windows）+ `ask_question`；同批并发、同文件串行、原子写、截断提示 |
 | Provider | 11 家国内预设 + OpenAI 兼容 + Anthropic / Google / Bedrock；手写目录、启动不联网；流式重试、出站超时、思考等级 |
-| 会话 | JSONL 与 SQLite 双后端；entry 树、fork / clone / checkout、压缩与分支摘要、导入导出、`/share` |
-| 多实例 | 版本号 CAS、`Diverged` 自动分叉 + 提示、`sessions import`、`/instances` |
+| 会话 | JSONL 与 SQLite 双后端；entry 树、fork / clone / checkout、压缩与分支摘要、导入导出、`/session share` |
+| 多实例 | 版本号 CAS、`Diverged` 自动分叉 + 提示、`/session import`、`/session instances` |
 | 门禁 | 内置 / WASM / MCP 统一 `Gate`；`--allow-risk` 默认 `medium` 行为不变；Scope 白名单；审计 |
 | 组件 | WASM 宿主（fuel / epoch / 内存上限 / 实例池 / 能力白名单）、MCP stdio、编译缓存 |
 | 环 | 流式 + 工具调度 + 取消 + steering / follow-up + 压缩检查点 + `--max-turns` 软着陆 |

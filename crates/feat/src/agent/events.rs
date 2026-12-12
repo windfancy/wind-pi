@@ -1,7 +1,7 @@
 //! Agent events shared by the TUI, print mode, and the JSON/RPC interfaces.
 
-use wind_pi_base::types::{AssistantMessage, Message, ToolCall};
 use wind_pi_base::tools::ToolOutput;
+use wind_pi_base::types::{AssistantMessage, Message, ToolCall};
 
 /// One observable step of an agent run. Borrowed so event plumbing does not
 /// allocate per token.

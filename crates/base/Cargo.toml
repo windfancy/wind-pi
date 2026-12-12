@@ -15,8 +15,6 @@ sha2 = "=0.10.9"
 native-tls = "=0.2.18"
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream", "blocking", "default-tls", "native-tls", "socks"] }
 url = "=2.5.9"
-x509-parser = "=0.16.0"
-getrandom = "=0.2.17"
 anyhow = "=1.0.105"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -25,7 +23,6 @@ tokio = { version = "=1.54.1", features = ["rt", "macros", "process", "time", "i
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 regex = "=1.13.2"
 base64 = "=0.22.1"
-unicode-width = "=0.2.3"
 similar = "=3.2.1"
 tempfile = "=3.27.0"
 

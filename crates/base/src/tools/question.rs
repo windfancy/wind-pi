@@ -4,8 +4,8 @@ use anyhow::bail;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::types::ToolSpec;
 use crate::tools::{Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments};
+use crate::types::ToolSpec;
 
 const MAX_OPTIONS: usize = 9;
 
@@ -101,7 +101,10 @@ mod tests {
             let _ = request.responder.send(Some("b".to_string()));
         });
         let output = AskQuestionTool
-            .execute(&json!({"question": "Which file?", "options": ["a"]}), &context)
+            .execute(
+                &json!({"question": "Which file?", "options": ["a"]}),
+                &context,
+            )
             .await
             .unwrap();
         assert!(!output.is_error);

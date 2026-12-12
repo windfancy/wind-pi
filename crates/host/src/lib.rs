@@ -4,8 +4,8 @@
 //! base layer defines; this crate translates their protocols and nothing above
 //! it knows which carrier produced a call.
 
-pub mod mcp;
 pub mod assembly;
+pub mod mcp;
 pub mod plugin;
 pub mod wasm;
 

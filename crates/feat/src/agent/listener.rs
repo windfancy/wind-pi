@@ -1,8 +1,8 @@
 //! Callbacks a front end implements to observe an agent run.
 
 use crate::agent::events::AgentEvent;
-use wind_pi_base::types::{AssistantMessage, Message, ToolCall};
 use wind_pi_base::tools::ToolOutput;
+use wind_pi_base::types::{AssistantMessage, Message, ToolCall};
 
 /// Observes one agent run.
 ///
@@ -25,9 +25,7 @@ pub trait AgentListener: Send {
                 self.on_plan_replanned(revision, reason)
             }
             AgentEvent::GoalOutcome { outcome } => self.on_goal_outcome(outcome),
-            AgentEvent::AgentStart
-            | AgentEvent::MessageStart { .. }
-            | AgentEvent::AgentEnd => {}
+            AgentEvent::AgentStart | AgentEvent::MessageStart { .. } | AgentEvent::AgentEnd => {}
         }
     }
 

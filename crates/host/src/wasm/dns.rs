@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::state::HostState;
@@ -170,15 +170,20 @@ fn query_with_resolver(
     let id = ((std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.subsec_nanos())
-        .unwrap_or(0)) & 0xffff) as u16;
+        .unwrap_or(0))
+        & 0xffff) as u16;
     let packet = build_query(id, name, qtype).map_err(HostError::Invalid)?;
     let target = (resolver_host, resolver_port)
         .to_socket_addrs()
         .map_err(|error| HostError::Network(format!("resolve DNS server: {error}")))?
         .next()
         .ok_or_else(|| HostError::Network("DNS server has no address".into()))?;
-    let socket = UdpSocket::bind(if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })
-        .map_err(|error| HostError::Runtime(format!("DNS socket: {error}")))?;
+    let socket = UdpSocket::bind(if target.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    })
+    .map_err(|error| HostError::Runtime(format!("DNS socket: {error}")))?;
     socket
         .send_to(&packet, target)
         .map_err(|error| HostError::Network(format!("DNS send: {error}")))?;
@@ -241,7 +246,9 @@ fn parse_response(buffer: &[u8]) -> Result<Vec<Record>, HostError> {
     let flags = u16::from_be_bytes([buffer[2], buffer[3]]);
     let rcode = flags & 0x000f;
     if rcode != 0 {
-        return Err(HostError::Network(format!("DNS response error code {rcode}")));
+        return Err(HostError::Network(format!(
+            "DNS response error code {rcode}"
+        )));
     }
     let qdcount = u16::from_be_bytes([buffer[4], buffer[5]]) as usize;
     let ancount = u16::from_be_bytes([buffer[6], buffer[7]]) as usize;
@@ -358,7 +365,9 @@ fn read_name(buffer: &[u8], start: usize) -> Result<(String, usize), HostError> 
         }
         if len & 0xc0 == 0xc0 {
             if pos >= buffer.len() {
-                return Err(HostError::Network("DNS compression pointer truncated".into()));
+                return Err(HostError::Network(
+                    "DNS compression pointer truncated".into(),
+                ));
             }
             let pointer = (((len & 0x3f) as usize) << 8) | buffer[pos] as usize;
             pos += 1;
@@ -409,7 +418,10 @@ mod tests {
 
     #[test]
     fn parses_resolvers() {
-        assert_eq!(parse_resolver("8.8.8.8").unwrap(), ("8.8.8.8".to_string(), 53));
+        assert_eq!(
+            parse_resolver("8.8.8.8").unwrap(),
+            ("8.8.8.8".to_string(), 53)
+        );
         assert_eq!(
             parse_resolver("[2001:db8::1]:5353").unwrap(),
             ("2001:db8::1".to_string(), 5353)
@@ -420,9 +432,9 @@ mod tests {
 #[cfg(test)]
 mod network_tests {
     use super::*;
+    use crate::wasm::Scope;
     use crate::wasm::shared::SharedHost;
     use crate::wasm::state::HostState;
-    use crate::wasm::Scope;
     use std::collections::{HashMap, HashSet};
     use std::net::UdpSocket;
     use std::sync::Arc;
@@ -443,9 +455,8 @@ mod network_tests {
             response.extend_from_slice(&0u16.to_be_bytes());
             response.extend_from_slice(&0u16.to_be_bytes());
             response.extend_from_slice(&query[12..]);
-            response.extend_from_slice(&[
-                0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
-            ]);
+            response
+                .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
             socket.send_to(&response, peer).unwrap();
         });
         let mut state = HostState::new(

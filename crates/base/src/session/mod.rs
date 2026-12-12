@@ -3,17 +3,17 @@
 //! The shapes stay here, below the backends and the manager, so a new store
 //! implements the same entries without depending on the root crate.
 
-pub mod jsonl;
-pub mod sqlite;
 pub mod format;
+pub mod jsonl;
 pub mod manager;
+pub mod sqlite;
 pub mod store;
 
 pub use format::*;
-pub use store::{SessionData, SessionId, SessionStore, StoreError};
-pub use manager::*;
 pub use jsonl::JsonlStore;
+pub use manager::*;
 pub use sqlite::SqliteStore;
+pub use store::{SessionData, SessionId, SessionStore, StoreError};
 
 /// Current session format version.
 pub const SESSION_VERSION: u32 = 4;
@@ -22,9 +22,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{
-    BlockedPayload, GoalOutcome, NodeStatus, ObjectiveAnalysis, Plan, PlanVerdict,
-};
+use crate::plan::{BlockedPayload, GoalOutcome, NodeStatus, ObjectiveAnalysis, Plan, PlanVerdict};
 use crate::types::Message;
 
 /// First line of a session file; metadata only, not part of the entry tree.

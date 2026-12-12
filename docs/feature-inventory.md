@@ -113,10 +113,10 @@
 | SES-01 | 会话树（entry + `parentId` + `leafId`） | 现有 | 完成 | `session/mod.rs` |
 | SES-02 | SQLite 后端（WAL、CAS、逐字节等价导出） | 新增 | 完成 | `session/sqlite.rs` |
 | SES-03 | `SessionStore` 端口 + `JsonlStore` | 新增 | 完成 | `session/{store,jsonl}.rs` |
-| SES-04 | `wind-pi sessions import`（幂等迁移、`--dry-run`） | 新增 | 完成 | `session/import.rs`、`main.rs` |
-| SES-05 | 默认后端改为 SQLite（旧会话提示迁移） | 改动 | 完成 | `config.rs::StoreChoice`、`cli.rs` |
+| SES-04 | `wind-pi sessions import`（幂等迁移、`--dry-run`） | 新增 | 已删除（改用 `/session import`） | — |
+| SES-05 | 默认后端改为 SQLite（旧会话提示 `--store jsonl`） | 改动 | 完成 | `config.rs::StoreChoice`、`cli.rs` |
 | SES-06 | 会话文件硬化（`create_new`/单次写/尾部容错/唯一 tmp） | 改动 | 完成 | `session/{jsonl,mod}.rs` |
-| SES-07 | fork / clone / `--fork` / `/tree` checkout | 现有 | 完成 | `session/mod.rs` |
+| SES-07 | fork / clone / `/session clone` / `/tree` checkout | 现有 | 完成 | `session/mod.rs` |
 | SES-08 | 压缩条目与分支摘要 | 现有 | 完成 | `session/mod.rs`、`compaction.rs` |
 | SES-09 | 导入导出（JSONL/HTML/Markdown）、`/share` gist | 现有 | 完成 | `session/mod.rs`、`share.rs` |
 | SES-10 | 会话选择器显示可读标签（非 UUID） | 新增 | 完成 | `SessionSummary.label`、`tui/ui.rs` |
@@ -124,7 +124,7 @@
 | SES-12 | 计划节点自动推进 | 新增 | 完成 | 2026-12-11 撤销「不做」：goal 模式下由 `PlanDriver` 在 turn 边界依据客观验收证据推进（非盲勾）；配套 `plan_verdict`/`plan_goal_outcome` entry。原「不做」理由是「按轮盲勾会与实际进度错位」——现改为按检查点证据推进，理由不再成立 |
 | SES-13 | 计划表 SQLite 投影（`plans`/`plan_nodes`） | 新增 | 不做 | entry 即权威，无按节点查询需求；投影是第二份状态 |
 | SES-14 | store 改为 `store` 插件面 | 新增 | 完成 | `session/store.rs` 端口 + SQLite/JSONL 两实现 + `wit/plugin/store.wit`；WASM 载体见 WASM-07 |
-| SES-15 | TUI 切换会话时释放旧登记并登记新会话 | 新增 | 完成 | `tui/mod.rs::replace_session`：`/new`、`/resume`、`/import`、`/clone`、`/fork` 全覆盖 |
+| SES-15 | TUI 切换会话时释放旧登记并登记新会话 | 新增 | 完成 | `tui/mod.rs::replace_session`：`/session new`、`/session resume`、`/session import`、`/session clone`、`/fork` 全覆盖 |
 
 ## 5. 多实例
 

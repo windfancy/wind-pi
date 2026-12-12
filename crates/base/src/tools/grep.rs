@@ -7,10 +7,10 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::types::ToolSpec;
 use crate::tools::glob::PathGlob;
 use crate::tools::walk::walk_files;
 use crate::tools::{Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments};
+use crate::types::ToolSpec;
 
 const DEFAULT_LIMIT: usize = 500;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -91,9 +91,10 @@ impl Tool for GrepTool {
                             return;
                         }
                         if let Some(glob) = &glob
-                            && !glob.is_match(relative) {
-                                return;
-                            }
+                            && !glob.is_match(relative)
+                        {
+                            return;
+                        }
                         search_file(absolute, relative, &regex, limit, &mut results);
                     });
                 }
@@ -147,11 +148,7 @@ fn search_file(
             return;
         }
         if regex.is_match(line) {
-            results.push(format!(
-                "{relative}:{}: {}",
-                index + 1,
-                truncate_line(line)
-            ));
+            results.push(format!("{relative}:{}: {}", index + 1, truncate_line(line)));
         }
     }
 }

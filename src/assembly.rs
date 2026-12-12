@@ -11,9 +11,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 
 use crate::agent::planner::{self, Planner};
 use crate::ai::types::{Message, now_millis};
@@ -53,8 +52,7 @@ pub async fn build_tools(settings: &Settings, config: &Config, trusted: bool) ->
 
     let mut servers = Vec::new();
     if !config.no_tools && !config.no_mcp {
-        let loaded =
-            crate::mcp::load(&config.cwd, &config_directory(), trusted).await;
+        let loaded = crate::mcp::load(&config.cwd, &config_directory(), trusted).await;
         warnings.extend(loaded.warnings);
         servers = loaded.servers;
         registry.extend(loaded.tools);
@@ -81,7 +79,8 @@ pub async fn build_tools(settings: &Settings, config: &Config, trusted: bool) ->
     }
 
     if !config.no_tools && !config.tools.is_empty() {
-        let (selected, selection_warnings) = registry.select(&normalized_selection(&config.tools))?;
+        let (selected, selection_warnings) =
+            registry.select(&normalized_selection(&config.tools))?;
         warnings.extend(selection_warnings);
         registry = selected;
     }
@@ -121,26 +120,13 @@ pub struct Assembled {
 
 /// Builds the whole run: backend, session, tools, provider, resources, memory,
 /// and the system prompt the first request will carry.
-pub async fn assemble(
-    config: &Config,
-    settings: &Settings,
-    trusted: bool,
-) -> Result<Assembled> {
+pub async fn assemble(config: &Config, settings: &Settings, trusted: bool) -> Result<Assembled> {
     let sessions_dir = match config.session_dir.clone() {
         Some(dir) => dir,
         None => writable_sessions_dir(
             SessionManager::default_sessions_dir(&config.cwd),
             &config.cwd,
         ),
-    };
-    // A fresh database on a directory that still holds JSONL sessions would
-    // look like "all my sessions are gone". Import is explicit, so say so.
-    let fresh_database =
-        config.store == StoreChoice::Sqlite && !sessions_dir.join("sessions.db").exists();
-    let legacy_sessions = if fresh_database {
-        legacy_session_count(&sessions_dir)
-    } else {
-        0
     };
     // A `store=wasm:<path>` plugin backs real sessions: load it once here so
     // the session manager and the registry share one instance.
@@ -149,19 +135,27 @@ pub async fn assemble(
         .as_ref()
         .and_then(|faces| faces.get("store"))
         .and_then(|spec| spec.strip_prefix("wasm:"))
-        .map(|path| {
-            wind_pi_host::wasm::faces::load_store_port(std::path::Path::new(path))
-        })
+        .map(|path| wind_pi_host::wasm::faces::load_store_port(std::path::Path::new(path)))
         .transpose()?;
     let store: Arc<dyn SessionStore> = match &preloaded_store {
         Some(port) => Arc::new(crate::store_bridge::PortSessionStore::new(port.clone())),
         None => session_store(config, &sessions_dir)?,
     };
+    // A fresh database on a directory that still holds JSONL sessions looks
+    // like "all my sessions are gone". There is no import command any more, so
+    // the hint names the flag that still reads them.
+    let fresh_database =
+        config.store == StoreChoice::Sqlite && !sessions_dir.join("sessions.db").exists();
+    let legacy_sessions = if fresh_database {
+        legacy_session_count(&sessions_dir)
+    } else {
+        0
+    };
     let mut notices: Vec<String> = (legacy_sessions > 0)
         .then(|| {
             format!(
                 "{legacy_sessions} JSONL session(s) in {} are not in the database; \
-                 run `wind-pi sessions import` to copy them",
+                 run with `--store jsonl` to read them",
                 sessions_dir.display()
             )
         })
@@ -171,12 +165,7 @@ pub async fn assemble(
         eprintln!("wind-pi: warning: {notice}");
     }
 
-    let mut session = open_session(config, &sessions_dir, store.clone())?;
-    if let Some(name) = &config.session_name
-        && let Some(session) = &mut session
-    {
-        session.set_name(name)?;
-    }
+    let mut session = open_session(config, store.clone())?;
 
     let built = build_tools(settings, config, trusted).await?;
     for warning in &built.warnings {
@@ -233,13 +222,15 @@ pub async fn assemble(
         && let Some(objective) = config.prompt.clone()
     {
         let model = settings.to_model();
-        let generated = match crate::plugin_assembly::plan_via_face(faces.as_ref(), &objective).await {
-            Some(port_result) => port_result
-                .and_then(|text| planner::parse_plan(&text, &objective).map_err(|e| format!("{e:#}"))),
-            None => planner::generate(provider.as_ref(), &model, &objective)
-                .await
-                .map_err(|e| format!("{e:#}")),
-        };
+        let generated =
+            match crate::plugin_assembly::plan_via_face(faces.as_ref(), &objective).await {
+                Some(port_result) => port_result.and_then(|text| {
+                    planner::parse_plan(&text, &objective).map_err(|e| format!("{e:#}"))
+                }),
+                None => planner::generate(provider.as_ref(), &model, &objective)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            };
         match generated {
             Ok(plan) => {
                 if let Some(session) = &mut session {
@@ -259,20 +250,44 @@ pub async fn assemble(
 
     let resources = Resources::load(&crate::resources::LoadOptions::from_config(config, trusted));
     // Memory is opt-in: an unasked-for store would add prompt tokens on every
-    // request, and a wrong fact is worse than a missing one.
-    let memory = if config.memory {
-        Memory::load(crate::memory::MemoryPaths::for_cwd(&config.cwd))
-    } else {
-        Memory::disabled()
-    };
-    crate::context::append_system_sections(
+    // request, and a wrong fact is worse than a missing one. Off still knows
+    // where the store is, so `/memory on` can switch it on without a restart.
+    let memory = Memory::for_run(
+        crate::memory::MemoryPaths::for_cwd(&config.cwd),
+        config.memory,
+        config.no_memory,
+    );
+    let layer_paths = crate::memory::MemoryPaths::for_cwd(&config.cwd);
+    let session_id = session
+        .as_ref()
+        .map(|manager| manager.id().to_string())
+        .unwrap_or_else(|| "unsaved".to_string());
+    let session_section = crate::memory::store::read_session(&layer_paths, &session_id)
+        .map(|summary| {
+            (
+                crate::memory::store::render_session_summary(&summary),
+                settings.memory.session_tokens,
+            )
+        });
+    // L2 is recall-only: the day summaries enter a prompt when someone asks
+    // for them (`/memory recall` in the interface). The one-shot mode has no
+    // such command, so it never injects L2 — it still writes it, so a later
+    // interactive session can recall the day.
+    let daily_section = None;
+    crate::context::append_system_sections_with_layers(
         &mut system_prompt,
-        &resources,
-        &tools,
-        &memory,
-        settings.memory.inject_chars,
-        config.prompt.as_deref(),
-        settings.context_budget(),
+        crate::context::SystemSections {
+            resources: &resources,
+            tools: &tools,
+            memory: &memory,
+            memory_budget: settings.memory.budget_tokens(),
+            query: config.prompt.as_deref(),
+            context_tokens: settings.context_budget(),
+            layers: crate::context::LayerSections {
+                session: session_section,
+                daily: daily_section,
+            },
+        },
     );
     if let Some(session) = &mut session
         && session.system_prompt().is_none()
@@ -329,13 +344,15 @@ pub(crate) fn writable_sessions_dir(
 ) -> std::path::PathBuf {
     let probe = |dir: &Path| {
         std::fs::create_dir_all(dir).is_ok()
-            && std::fs::write(dir.join(format!(".write-probe-{}", std::process::id())), b"")
-                .map(|()| {
-                    let _ = std::fs::remove_file(
-                        dir.join(format!(".write-probe-{}", std::process::id())),
-                    );
-                })
-                .is_ok()
+            && std::fs::write(
+                dir.join(format!(".write-probe-{}", std::process::id())),
+                b"",
+            )
+            .map(|()| {
+                let _ =
+                    std::fs::remove_file(dir.join(format!(".write-probe-{}", std::process::id())));
+            })
+            .is_ok()
     };
     if probe(&preferred) {
         return preferred;
@@ -360,16 +377,16 @@ fn legacy_session_count(dir: &Path) -> usize {
     entries
         .filter_map(Result::ok)
         .filter(|entry| {
-            entry.path().extension().and_then(|extension| extension.to_str()) == Some("jsonl")
+            entry
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                == Some("jsonl")
         })
         .count()
 }
-
 /// The session backend selected on the command line or in settings.
-pub(crate) fn session_store(
-    config: &Config,
-    sessions_dir: &Path,
-) -> Result<Arc<dyn SessionStore>> {
+pub(crate) fn session_store(config: &Config, sessions_dir: &Path) -> Result<Arc<dyn SessionStore>> {
     match config.store {
         StoreChoice::Jsonl => Ok(Arc::new(JsonlStore::new(sessions_dir))),
         StoreChoice::Sqlite => Ok(Arc::new(SqliteStore::open(
@@ -378,89 +395,16 @@ pub(crate) fn session_store(
     }
 }
 
-/// Opens or creates the session selected on the command line.
-fn open_session(
-    config: &Config,
-    sessions_dir: &Path,
-    store: Arc<dyn SessionStore>,
-) -> Result<Option<SessionManager>> {
-    // The backend is already built by the caller; the directory is kept for
-    // the JSONL default and for the error path below.
-    let _ = sessions_dir;
-    let cwd = config.cwd.to_string_lossy();
-    if config.fork.is_some() {
-        let source_id = match &config.session {
-            SessionChoice::Open(open) => store.find(&cwd, open)?,
-            SessionChoice::None => bail!("--fork cannot be used with --no-session"),
-            _ => store
-                .last(&cwd)?
-                .context("no session to fork in this directory")?,
-        };
-        let source = SessionManager::open_with(store.clone(), &source_id)?;
-        return source.fork_to(store, &config.cwd).map(Some);
-    }
+/// Opens or creates the session this run uses.
+///
+/// There are two cases left: persist a new session, or `--no-session`. Picking
+/// an existing one (and the takeover request that used to come with it) is
+/// `/session <id>` in the TUI.
+fn open_session(config: &Config, store: Arc<dyn SessionStore>) -> Result<Option<SessionManager>> {
     match &config.session {
         SessionChoice::None => Ok(None),
         SessionChoice::New => SessionManager::create_with(store, &config.cwd, None).map(Some),
-        SessionChoice::Continue | SessionChoice::Resume => match store.last(&cwd)? {
-            Some(id) => open_shared_session(&store, &id, &config.cwd).map(Some),
-            None => SessionManager::create_with(store, &config.cwd, None).map(Some),
-        },
-        SessionChoice::Open(reference) => {
-            let id = store.find(&cwd, reference)?;
-            open_shared_session(&store, &id, &config.cwd).map(Some)
-        }
     }
-}
-
-/// Opens a session that another instance may have announced it holds.
-///
-/// Asking the holder first is what keeps two instances from silently editing
-/// one session. A refusal or a missed answer falls back to a fork, matching the
-/// automatic fork a diverged write already triggers.
-fn open_shared_session(
-    store: &Arc<dyn SessionStore>,
-    id: &str,
-    cwd: &Path,
-) -> Result<SessionManager> {
-    let id = id.to_string();
-    let manager = SessionManager::open_with(store.clone(), &id)?;
-    if let Some(requester) = store.instance_id().as_deref()
-        && let Some(holder) = store.session_holder(&id)?
-        && holder != requester
-    {
-        let Some(request) = store.request_takeover(&id, requester)? else {
-            manager.announce()?;
-            return Ok(manager);
-        };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match store.takeover_answer(request.seq)? {
-                Some(true) => break,
-                Some(false) => {
-                    eprintln!(
-                        "wind-pi: instance {} refused the takeover; continuing on a fork",
-                        request.holder
-                    );
-                    let forked = manager.fork_to(store.clone(), cwd)?;
-                    forked.announce()?;
-                    return Ok(forked);
-                }
-                None if Instant::now() >= deadline => {
-                    eprintln!(
-                        "wind-pi: no answer from instance {}; continuing on a fork",
-                        request.holder
-                    );
-                    let forked = manager.fork_to(store.clone(), cwd)?;
-                    forked.announce()?;
-                    return Ok(forked);
-                }
-                None => std::thread::sleep(Duration::from_millis(50)),
-            }
-        }
-    }
-    manager.announce()?;
-    Ok(manager)
 }
 
 /// Builds the provider selected by the settings.

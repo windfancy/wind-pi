@@ -475,7 +475,10 @@ fn user_content(value: Option<&Value>) -> (String, Vec<Image>) {
                             .unwrap_or_default(),
                     ),
                     Some("image") => {
-                        let data = block.get("data").and_then(Value::as_str).unwrap_or_default();
+                        let data = block
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
                         if !data.is_empty() {
                             images.push(Image {
                                 data: data.to_string(),
@@ -608,7 +611,6 @@ mod tests {
         );
     }
 }
-
 
 #[cfg(test)]
 mod image_tests {

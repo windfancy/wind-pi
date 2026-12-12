@@ -59,16 +59,17 @@ pub fn build(manifest: &Manifest, loader: &dyn Loader) -> Assembled {
     let mut registry = Registry::new();
     let mut warnings = Vec::new();
 
-    let load = |spec: &ComponentSpec, registry: &mut Registry, warnings: &mut Vec<String>| {
-        match loader.load(spec) {
+    let load =
+        |spec: &ComponentSpec, registry: &mut Registry, warnings: &mut Vec<String>| match loader
+            .load(spec)
+        {
             Ok(slots) => {
                 for slot in slots {
                     registry.install(slot);
                 }
             }
             Err(error) => warnings.push(format!("{}: {error}", spec.id)),
-        }
-    };
+        };
 
     for component in manifest.components.iter().filter(|spec| spec.enabled) {
         load(component, &mut registry, &mut warnings);
@@ -137,8 +138,14 @@ mod tests {
             components: vec![ComponentSpec::enabled("git-guard", 5)],
         };
         let assembled = build(&manifest, &Table);
-        assert_eq!(assembled.registry.resolve("tool").unwrap().id, "builtin.tool");
-        assert_eq!(assembled.registry.resolve("planner").unwrap().id, "builtin.static");
+        assert_eq!(
+            assembled.registry.resolve("tool").unwrap().id,
+            "builtin.tool"
+        );
+        assert_eq!(
+            assembled.registry.resolve("planner").unwrap().id,
+            "builtin.static"
+        );
         assert_eq!(assembled.warnings.len(), 1);
         assert!(assembled.warnings[0].contains("git-guard"));
     }
@@ -164,8 +171,7 @@ mod tests {
 
         impl Loader for Counting {
             fn load(&self, spec: &ComponentSpec) -> Result<Vec<Slot>, String> {
-                self.0
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Table.load(spec)
             }
         }

@@ -36,11 +36,13 @@ impl ProxyConfig {
             .filter(|host| !host.is_empty())
             .ok_or_else(|| "proxy URL has no host".to_string())?
             .to_string();
-        let port = parsed.port_or_known_default().unwrap_or(match scheme.as_str() {
-            "https" => 443,
-            "socks4" | "socks4a" | "socks5" => 1080,
-            _ => 8080,
-        });
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(match scheme.as_str() {
+                "https" => 443,
+                "socks4" | "socks4a" | "socks5" => 1080,
+                _ => 8080,
+            });
         let username = (!parsed.username().is_empty()).then(|| parsed.username().to_string());
         let password = parsed.password().map(str::to_string);
         Ok(Self {
@@ -57,7 +59,10 @@ impl ProxyConfig {
     pub fn reqwest_url(&self) -> String {
         match (&self.username, &self.password) {
             (Some(user), Some(pass)) => {
-                format!("{}://{}:{}@{}:{}", self.scheme, user, pass, self.host, self.port)
+                format!(
+                    "{}://{}:{}@{}:{}",
+                    self.scheme, user, pass, self.host, self.port
+                )
             }
             (Some(user), None) => {
                 format!("{}://{}@{}:{}", self.scheme, user, self.host, self.port)
@@ -65,7 +70,6 @@ impl ProxyConfig {
             _ => format!("{}://{}:{}", self.scheme, self.host, self.port),
         }
     }
-
 }
 
 /// Connect to `target` directly or through `proxy`.
@@ -269,7 +273,9 @@ fn socks4(
             request.push(0);
         }
         Err(_) => {
-            return Err("socks4: target must be an IPv4 address (use socks4a for names)".to_string());
+            return Err(
+                "socks4: target must be an IPv4 address (use socks4a for names)".to_string(),
+            );
         }
     }
     stream

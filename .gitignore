@@ -2,7 +2,12 @@
 # 样例组件各自是独立 workspace，各有自己的 target
 samples/*/target
 /dist
-.wind-pi/
+# .wind-pi/ 里混着两样东西：wasmtime-cache 是可丢弃的缓存，memory/ 是跨会话
+# 的事实库（见 docs/memory.md）。整体忽略会把记忆一起挡掉，所以逐项放行。
+/.wind-pi/*
+!/.wind-pi/.gitignore
+!/.wind-pi/memory/
+!/.wind-pi/memory/**
 /config.json
 # 运行输出落在工作目录（会话与组件报告），本仓库自己跑起来时不应入库
 /sessions

@@ -40,39 +40,40 @@ pub fn expand(cwd: &Path, text: &str) -> ExpandedInput {
         if metadata.is_file() {
             if let Some(mime_type) = image_mime(reference) {
                 if metadata.len() <= MAX_IMAGE_BYTES
-                    && let Ok(bytes) = std::fs::read(&path) {
-                        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                        images.push(Image {
-                            data,
-                            mime_type: mime_type.to_string(),
-                        });
-                        references.push(format!("<image path=\"{reference}\" />"));
-                    }
-            } else if metadata.len() <= MAX_REFERENCED_FILE_BYTES
-                && let Ok(content) = std::fs::read_to_string(&path) {
-                    references.push(format!(
-                        "<file path=\"{reference}\">\n{content}\n</file>"
-                    ));
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    images.push(Image {
+                        data,
+                        mime_type: mime_type.to_string(),
+                    });
+                    references.push(format!("<image path=\"{reference}\" />"));
                 }
-        } else if metadata.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&path) {
-                let mut names: Vec<String> = entries
-                    .filter_map(Result::ok)
-                    .map(|entry| {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-                            format!("{name}/")
-                        } else {
-                            name
-                        }
-                    })
-                    .collect();
-                names.sort();
-                references.push(format!(
-                    "<directory path=\"{reference}\">\n{}\n</directory>",
-                    names.join("\n")
-                ));
+            } else if metadata.len() <= MAX_REFERENCED_FILE_BYTES
+                && let Ok(content) = std::fs::read_to_string(&path)
+            {
+                references.push(format!("<file path=\"{reference}\">\n{content}\n</file>"));
             }
+        } else if metadata.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&path)
+        {
+            let mut names: Vec<String> = entries
+                .filter_map(Result::ok)
+                .map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                        format!("{name}/")
+                    } else {
+                        name
+                    }
+                })
+                .collect();
+            names.sort();
+            references.push(format!(
+                "<directory path=\"{reference}\">\n{}\n</directory>",
+                names.join("\n")
+            ));
+        }
     }
 
     let text = if references.is_empty() {
@@ -105,7 +106,11 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "hello").unwrap();
         let expanded = expand(&dir, "look at @a.txt please");
         assert!(expanded.text.starts_with("look at @a.txt please"));
-        assert!(expanded.text.contains("<file path=\"a.txt\">\nhello\n</file>"));
+        assert!(
+            expanded
+                .text
+                .contains("<file path=\"a.txt\">\nhello\n</file>")
+        );
         assert!(expanded.images.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

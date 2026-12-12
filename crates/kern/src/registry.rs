@@ -31,10 +31,7 @@ impl Registry {
 
     /// The slot a call for `kind` goes to, if any answers it.
     pub fn resolve(&self, kind: &str) -> Option<&Slot> {
-        self.slots
-            .get(kind)?
-            .iter()
-            .find(|slot| slot.is_ready())
+        self.slots.get(kind)?.iter().find(|slot| slot.is_ready())
     }
 
     /// The strongly-typed view of the slot answering `kind`, when it has one.

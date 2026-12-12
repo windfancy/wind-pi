@@ -12,30 +12,52 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Paragraph, Wrap};
 use tokio_util::sync::CancellationToken;
 
-use wind_pi_feat::agent::MessageQueue;
-use wind_pi_feat::agent::summary::summarize_call;
+use crate::keybindings::{Action as KeyAction, KeyBindings};
 use wind_pi_base::ai::types::{Message, Usage, now_millis};
 use wind_pi_base::session::SessionSummary;
-use crate::keybindings::{Action as KeyAction, KeyBindings};
-use wind_pi_feat::resources::Resources;
 use wind_pi_base::settings::{Group, SettingKey, Settings, SettingsDraft};
 use wind_pi_base::tools::{ApprovalDecision, ApprovalRequest, Grants, QuestionRequest};
+use wind_pi_feat::agent::MessageQueue;
+use wind_pi_feat::agent::summary::summarize_call;
+use wind_pi_feat::resources::Resources;
 
 use super::markdown;
 use super::theme::Theme;
 
 const COMMANDS: &[&str] = &[
-    "/help", "/settings", "/config", "/model", "/models", "/thinking", "/theme",
-    "/hotkeys", "/copy", "/resume", "/reload", "/fork", "/scoped-models",
-    "/compact", "/session", "/name", "/new", "/clone", "/export", "/import",
-    "/tree", "/tree-summary", "/share", "/clear", "/quit", "/exit", "/skills", "/mcp",
-    "/tools", "/components", "/plusin", "/plan", "/goal", "/instances", "/cd", "/trust",
-    "/remember", "/memory",
+    "/help",
+    "/settings",
+    "/config",
+    "/model",
+    "/models",
+    "/thinking",
+    "/theme",
+    "/hotkeys",
+    "/copy",
+    "/reload",
+    "/fork",
+    "/scoped-models",
+    "/compact",
+    "/session",
+    "/tree",
+    "/tree-summary",
+    "/clear",
+    "/quit",
+    "/exit",
+    "/skills",
+    "/mcp",
+    "/tools",
+    "/components",
+    "/plusin",
+    "/plan",
+    "/goal",
+    "/cd",
+    "/trust",
+    "/remember",
+    "/memory",
 ];
 
-const THINKING_LEVELS: [&str; 7] = [
-    "off", "minimal", "low", "medium", "high", "xhigh", "max",
-];
+const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const HELP: &str = "\
 Commands:
@@ -55,13 +77,20 @@ Commands:
   /thinking set the thinking level (/thinking <level>)
   /theme   set the theme (/theme <dark|light|none>)
   /compact summarize older context
-  /resume  open the session picker (Up/Down, Enter)
-  /session show session path and name (/session list | /session continue)
-  /name    name the session (/name <name>)
-  /new     start a new session
-  /clone   copy the current session into a new one
-  /export  export as JSONL or HTML (/export <path.html>)
-  /import  import a session file (/import <path>)
+Sessions:
+  /session           this session: path, name, and the forms below
+  /session list      recent sessions in this directory (10)
+  /session resume    open the session picker (Up/Down, Enter)
+  /session <id>      switch to that session (an id prefix is enough)
+  /session continue  switch to the most recent other session
+  /session new       start a new session
+  /session rename <name>  name this session
+  /session clone     copy this session into a new one
+  /session export [path]  export as JSONL or HTML
+  /session import <path>  import a session file
+  /session share     upload as a secret GitHub gist
+  /session instances other wind-pi processes writing here
+Branches:
   /tree    open the session tree (Enter checkout); /tree <id> checks out directly
   /tree-summary <id>  check out an entry and summarize it into the context
   /fork [id]  branch from the latest user message or from an entry id
@@ -71,16 +100,17 @@ Commands:
   /plusin unload <id> unload a loaded plugin
   /plan    show the plan this session is following, if any
   /goal [on|off|status]  run until the objective is met, re-planning on failure
-  /instances  other wind-pi processes writing to this database
   /mcp reload  reconnect MCP servers
   /trust [on|off]  show, grant, or revoke project trust
   /cd <dir>  change the working directory
-  /share   upload the session as a secret GitHub gist
   /skills  list loaded skills and prompt templates
   /mcp     list MCP servers, their tool counts, and errors
   /remember <text>  keep one fact for this project across sessions
-  /memory  list remembered facts; /memory pending accepts or rejects candidates
-           (/memory accept <id|all>, /memory reject <id|all>, /memory forget <id>)
+  /memory  list remembered facts; /memory long|session|day|stats shows the other layers
+           (/memory on|off, find <text>, note <text>, eval-now,
+            edit <id> <text>, accept <id|all>, reject <id|all>, forget <id>;
+            recall <text> also carries this session's summary and the recent
+            day summaries into the next request)
   /skill:<name>  load a skill from <exe>/skills or .wind-pi/skills
   /<template> [args]  expand a prompt template (prompt-templates/*.md)
   !command run a shell command and add its output to the context
@@ -116,7 +146,10 @@ const HOTKEYS: &str = "Keys:
 #[derive(Debug, Clone)]
 pub enum Item {
     User(String),
-    Assistant { text: String, done: bool },
+    Assistant {
+        text: String,
+        done: bool,
+    },
     Tool {
         id: String,
         name: String,
@@ -308,8 +341,6 @@ pub enum UiEvent {
     },
     Notice(String),
     CompactionDone(Result<String, String>),
-    /// Candidates from an automatic extraction; nothing is stored yet.
-    MemoryExtracted(Result<Vec<wind_pi_feat::memory::MemoryEntry>, String>),
     ShellDone(Result<String, String>),
     SessionRestored(Result<RestoredSession, String>),
     ShareDone(Result<String, String>),
@@ -341,7 +372,10 @@ pub enum Action {
     Import(String),
     Checkout(String),
     DeleteSession(PathBuf),
-    RenameSession { path: PathBuf, name: String },
+    RenameSession {
+        path: PathBuf,
+        name: String,
+    },
     CheckoutWithSummary(String),
     Resume,
     Reload,
@@ -351,10 +385,15 @@ pub enum Action {
     SessionList,
     /// `/session continue`: switch to the most recently used other session.
     SessionContinue,
+    /// `/session <id>`: switch to the session whose id (or id prefix) matches.
+    SessionSwitch(String),
     TrustState,
     SetTrust(bool),
     ListTools,
-    SetTools { enabled: bool, names: Vec<String> },
+    SetTools {
+        enabled: bool,
+        names: Vec<String>,
+    },
     ListComponents,
     ShowPlan,
     ListInstances,
@@ -371,6 +410,24 @@ pub enum Action {
     MemoryReject(String),
     /// `/memory forget <id>`: delete a stored fact.
     MemoryForget(String),
+    /// `/memory edit <id> <text>`: reword a stored fact, keeping its id.
+    MemoryEdit {
+        id: String,
+        text: String,
+    },
+    /// `/memory on|off`: inject and write facts, or stop doing both.
+    MemorySetEnabled(bool),
+    /// `/memory recall <text>`: search the layers and carry L1/L2 into the
+    /// next prompt.
+    RecallMemory(String),
+    /// `/memory session edit` or `/memory day <date> edit`: edit one layer file.
+    MemoryEditFile {
+        path: PathBuf,
+        /// L1 files are JSON; a malformed edit is refused instead of written.
+        json: bool,
+    },
+    /// `/memory eval-now`: run the layered evaluator once, ignoring the mode.
+    MemoryEvalNow,
 }
 
 /// What kind of completion is open.
@@ -398,7 +455,7 @@ pub struct RestoredSession {
     pub notice: String,
 }
 
-/// Session picker state for `--resume`.
+/// Session picker state for `/session resume`.
 #[derive(Debug, Clone)]
 pub struct ResumeState {
     pub sessions: Vec<SessionSummary>,
@@ -475,6 +532,10 @@ pub struct App {
     /// Set on the first submission of a session: the prompt is built before
     /// any message exists, so that is the first moment a query is available.
     pub recall_query: Option<String>,
+    /// Set by `/memory recall <text>`: the next prompt carries the L1/L2
+    /// sections once, then this clears. L2 is not injected on ordinary turns —
+    /// a daily summary is cheap per line but it is not free per request.
+    pub recall_inject: bool,
     /// Steering and follow-up messages queued for the running turn.
     pub queue: MessageQueue,
     /// Skills and prompt templates loaded from disk.
@@ -494,6 +555,14 @@ pub struct App {
     pub tokens_per_second: Option<f64>,
     response_started: Option<Instant>,
     dirty: bool,
+    /// A repaint is owed to the event loop.
+    ///
+    /// Kept apart from `dirty`: that flag means "the cached transcript lines
+    /// are stale" and `lines()` clears it while rendering, so it cannot also
+    /// answer "does the screen need another frame". Any change to something
+    /// visible sets this, and the loop spends it (see `take_paint`), which is
+    /// what lets a repaint be asked for without drawing one per event.
+    needs_paint: bool,
     cached_lines: Vec<Line<'static>>,
     /// Wrapped line count of `cached_lines` at the width it was measured at.
     /// The renderer asks for it every frame, and measuring wraps the whole
@@ -533,6 +602,7 @@ impl App {
             grants: Grants::new(),
             question: None,
             recall_query: None,
+            recall_inject: false,
             queue: MessageQueue::new(),
             resources: Resources::default(),
             memory: wind_pi_feat::memory::Memory::disabled(),
@@ -544,6 +614,7 @@ impl App {
             tokens_per_second: None,
             response_started: None,
             dirty: true,
+            needs_paint: true,
             cached_lines: Vec::new(),
             count_cache: None,
         }
@@ -705,7 +776,9 @@ impl App {
                 Action::None
             }
             KeyCode::Enter
-                if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) =>
             {
                 self.input.insert_newline();
                 Action::None
@@ -744,7 +817,8 @@ impl App {
                 self.input.backspace();
                 self.update_completion();
                 Action::None
-            }            KeyCode::Delete => {
+            }
+            KeyCode::Delete => {
                 self.input.delete();
                 self.update_completion();
                 Action::None
@@ -804,7 +878,10 @@ impl App {
             // A command bound to a key runs before character input: a binding
             // on a plain character must reach the command, not the editor.
             _ if bound_command.is_some() => {
-                self.submit(format!("/{}", bound_command.unwrap_or_default()))
+                match bound_command.and_then(crate::keybindings::command_line) {
+                    Some(line) => self.submit(line.to_string()),
+                    None => Action::None,
+                }
             }
             // Character input comes last: a binding the user moved onto a plain
             // character (`k` for line-up, say) has to reach its action, and an
@@ -871,40 +948,17 @@ impl App {
                 return Action::None;
             }
             "/thinking" => {
-                let level = self
-                    .settings
-                    .thinking
-                    .as_deref()
-                    .unwrap_or("off");
+                let level = self.settings.thinking.as_deref().unwrap_or("off");
                 self.items
                     .push(Item::Notice(format!("thinking level: {level}")));
                 self.mark_dirty();
                 return Action::None;
             }
             "/session" => {
-                let mut summary = self.session_summary();
-                summary.push_str("\n  /session list      recent sessions in this directory (10)");
-                summary.push_str("\n  /session continue  switch to the most recent other session");
-                self.items.push(Item::Notice(summary));
-                self.mark_dirty();
+                self.push_session_help();
                 return Action::None;
             }
-            "/name" => {
-                self.items.push(Item::Notice(match &self.session_name {
-                    Some(name) => format!("session name: {name}"),
-                    None => "this session has no name (use /name <name>)".to_string(),
-                }));
-                self.mark_dirty();
-                return Action::None;
-            }
-            "/new" => return Action::NewSession,
             "/compact" => return Action::Compact,
-            "/clone" => return Action::Clone,
-            "/export" => return Action::Export(None),
-            "/import" => {
-                self.push_notice("usage: /import <path>".to_string());
-                return Action::None;
-            }
             "/tree-summary" => {
                 self.push_notice("usage: /tree-summary <id>".to_string());
                 return Action::None;
@@ -944,8 +998,10 @@ impl App {
                         templates.join(", ")
                     }
                 ));
-                self.items.push(Item::Notice(lines.join("
-")));
+                self.items.push(Item::Notice(lines.join(
+                    "
+",
+                )));
                 self.mark_dirty();
                 return Action::None;
             }
@@ -972,11 +1028,11 @@ impl App {
                     };
                     lines.push(format!("  {:<20} {state}", server.name));
                 }
-                lines.push(
-                    "  disable a server with \"enabled\": false and restart".to_string(),
-                );
-                self.items.push(Item::Notice(lines.join("
-")));
+                lines.push("  disable a server with \"enabled\": false and restart".to_string());
+                self.items.push(Item::Notice(lines.join(
+                    "
+",
+                )));
                 self.mark_dirty();
                 return Action::None;
             }
@@ -992,37 +1048,8 @@ impl App {
                 self.set_goal_mode(next);
                 return Action::None;
             }
-            "/instances" => return Action::ListInstances,
             "/memory" => {
-                let mut lines = vec!["Memory:".to_string()];
-                if self.memory.is_disabled() {
-                    lines.push(
-                        "  disabled; start with --memory or set \"memory\": {\"enabled\": true}"
-                            .to_string(),
-                    );
-                }
-                lines.push(format!("  stored: {}", self.memory.entries().len()));
-                for entry in self.memory.entries() {
-                    lines.push(format!(
-                        "    {}  {}  ({})",
-                        entry.line(),
-                        entry.scope.as_str(),
-                        if entry.source.is_empty() {
-                            "unknown source"
-                        } else {
-                            entry.source.as_str()
-                        }
-                    ));
-                }
-                if !self.memory.pending().is_empty() {
-                    lines.push(format!("  pending review: {}", self.memory.pending().len()));
-                    lines.push(
-                        "    /memory accept <id|all> or /memory reject <id|all>".to_string(),
-                    );
-                }
-                lines.push(
-                    "  /remember <text> keeps a fact; /memory forget <id> drops one".to_string(),
-                );
+                let lines = self.long_term_report();
                 self.items.push(Item::Notice(lines.join("\n")));
                 self.mark_dirty();
                 return Action::None;
@@ -1033,12 +1060,12 @@ impl App {
             }
             "/components" => return Action::ListComponents,
             "/trust" => return Action::TrustState,
-            "/share" => return Action::Share,
-            "/resume" => return Action::Resume,
             "/copy" => {
                 match self.last_assistant_text() {
                     Some(text) => match copy_to_clipboard(&text) {
-                        Ok(()) => self.push_notice(format!("copied {} chars", text.chars().count())),
+                        Ok(()) => {
+                            self.push_notice(format!("copied {} chars", text.chars().count()))
+                        }
                         Err(error) => self.push_error(error),
                     },
                     None => self.push_notice("no assistant message to copy"),
@@ -1056,13 +1083,19 @@ impl App {
                 return Action::None;
             }
             "/hotkeys" => {
-                let mut text = String::from("Active keys (from keybindings.json):
-");
-                text.push_str(&self.keys.describe().join("
-"));
-                text.push_str("
+                let mut text = String::from(
+                    "Active keys (from keybindings.json):
+",
+                );
+                text.push_str(&self.keys.describe().join(
+                    "
+",
+                ));
+                text.push_str(
+                    "
 
-");
+",
+                );
                 text.push_str(HOTKEYS);
                 self.items.push(Item::Notice(text));
                 self.mark_dirty();
@@ -1083,7 +1116,9 @@ impl App {
                 .map(str::to_string)
                 .collect();
             self.settings.scoped_models = if patterns.is_empty()
-                || patterns.iter().any(|pattern| pattern.eq_ignore_ascii_case("all"))
+                || patterns
+                    .iter()
+                    .any(|pattern| pattern.eq_ignore_ascii_case("all"))
             {
                 None
             } else {
@@ -1127,17 +1162,7 @@ impl App {
             };
         }
         if let Some(rest) = text.strip_prefix("/session ") {
-            return match rest.trim() {
-                "list" => Action::SessionList,
-                "continue" => Action::SessionContinue,
-                _ => {
-                    self.push_notice("usage: /session [list|continue]".to_string());
-                    Action::None
-                }
-            };
-        }
-        if let Some(name) = text.strip_prefix("/name ") {
-            return Action::SetName(name.trim().to_string());
+            return self.session_command(rest);
         }
         if let Some(fact) = text.strip_prefix("/remember ") {
             return Action::Remember(fact.trim().to_string());
@@ -1149,6 +1174,96 @@ impl App {
                 None => (rest, ""),
             };
             return match (command, argument) {
+                ("long", "") | ("list", "") => {
+                    let lines = self.long_term_report();
+                    self.items.push(Item::Notice(lines.join("\n")));
+                    self.mark_dirty();
+                    Action::None
+                }
+                ("session", "") => {
+                    let lines = self.session_memory_report();
+                    self.items.push(Item::Notice(lines.join("\n")));
+                    self.mark_dirty();
+                    Action::None
+                }
+                ("session", "edit") => {
+                    let paths = self.memory_paths();
+                    let id = self.memory_session_id();
+                    if !wind_pi_feat::memory::store::session_path(&paths, &id).exists() {
+                        self.push_notice(
+                            "no session summary yet; finish one task and it appears".to_string(),
+                        );
+                        return Action::None;
+                    }
+                    Action::MemoryEditFile {
+                        path: wind_pi_feat::memory::store::session_path(&paths, &id),
+                        json: true,
+                    }
+                }
+                ("day", rest) => {
+                    let (date, action) = match rest.split_once(' ') {
+                        Some((date, action)) => (date, action.trim()),
+                        None => (rest, ""),
+                    };
+                    let date = if date.trim().is_empty() {
+                        super::local_day()
+                    } else {
+                        date.trim().to_string()
+                    };
+                    match action {
+                        "" => {
+                            let lines = self.day_memory_report(&date);
+                            self.items.push(Item::Notice(lines.join("\n")));
+                            self.mark_dirty();
+                            Action::None
+                        }
+                        "edit" => {
+                            let paths = self.memory_paths();
+                            Action::MemoryEditFile {
+                                path: wind_pi_feat::memory::store::day_path(&paths, &date),
+                                json: false,
+                            }
+                        }
+                        _ => {
+                            self.push_notice("usage: /memory day [YYYY-MM-DD] [edit]".to_string());
+                            Action::None
+                        }
+                    }
+                }
+                ("stats", "") => {
+                    let lines = self.memory_stats_report();
+                    self.items.push(Item::Notice(lines.join("\n")));
+                    self.mark_dirty();
+                    Action::None
+                }
+                ("recall", needle) => {
+                    if needle.is_empty() {
+                        self.push_notice("usage: /memory recall <text>".to_string());
+                        return Action::None;
+                    }
+                    let lines = self.memory_recall_report(needle);
+                    self.items.push(Item::Notice(lines.join("\n")));
+                    self.mark_dirty();
+                    // Recall is also the only door L1/L2 come through: the
+                    // next prompt carries the session summary and the day
+                    // summaries, then the door closes again.
+                    Action::RecallMemory(needle.to_string())
+                }
+                ("note", text) => {
+                    let text = text.trim();
+                    if text.is_empty() {
+                        self.push_notice("usage: /memory note <text>".to_string());
+                        return Action::None;
+                    }
+                    match self.note_today(text) {
+                        Ok(path) => {
+                            self.push_notice(format!("noted in {}", path.display()));
+                        }
+                        Err(error) => self.push_error(error),
+                    }
+                    Action::None
+                }
+                ("eval-now", "") => Action::MemoryEvalNow,
                 ("pending", "") => {
                     let mut lines = vec!["Pending memory candidates:".to_string()];
                     if self.memory.pending().is_empty() {
@@ -1182,20 +1297,49 @@ impl App {
                 ("accept", id) => Action::MemoryAccept(id.to_string()),
                 ("reject", id) => Action::MemoryReject(id.to_string()),
                 ("forget", id) => Action::MemoryForget(id.to_string()),
+                ("on", "") => Action::MemorySetEnabled(true),
+                ("off", "") => Action::MemorySetEnabled(false),
+                ("find", needle) => {
+                    if needle.is_empty() {
+                        self.push_notice("usage: /memory find <text>".to_string());
+                        return Action::None;
+                    }
+                    let mut lines = vec![format!("Memory matching {needle:?}:")];
+                    let matches = self.memory.find(needle);
+                    if matches.is_empty() {
+                        lines.push("  none".to_string());
+                    }
+                    let now = wind_pi_base::types::now_millis();
+                    for entry in matches {
+                        lines.push(format!(
+                            "    {}  {}  unused {}d",
+                            entry.line(),
+                            entry.scope.as_str(),
+                            entry.unused_days(now)
+                        ));
+                    }
+                    self.items.push(Item::Notice(lines.join("\n")));
+                    self.mark_dirty();
+                    Action::None
+                }
+                ("edit", rest) => match rest.split_once(' ') {
+                    Some((id, text)) if !text.trim().is_empty() => Action::MemoryEdit {
+                        id: id.to_string(),
+                        text: text.trim().to_string(),
+                    },
+                    _ => {
+                        self.push_notice("usage: /memory edit <id> <text>".to_string());
+                        Action::None
+                    }
+                },
                 _ => {
                     self.push_notice(
-                        "usage: /memory [pending|accept <id|all>|reject <id|all>|forget <id>]"
+                        "usage: /memory [long|session [edit]|day [YYYY-MM-DD] [edit]|stats|recall <text>|note <text>|eval-now|pending|on|off|find <text>|edit <id> <text>|accept <id|all>|reject <id|all>|forget <id>]"
                             .to_string(),
                     );
                     Action::None
                 }
             };
-        }
-        if let Some(path) = text.strip_prefix("/export ") {
-            return Action::Export(Some(path.trim().to_string()));
-        }
-        if let Some(path) = text.strip_prefix("/import ") {
-            return Action::Import(path.trim().to_string());
         }
         if let Some(rest) = text.strip_prefix("/tools ") {
             let (enabled, rest) = if let Some(names) = rest.strip_prefix("off ") {
@@ -1277,10 +1421,13 @@ impl App {
                 return self.start_prompt(body);
             }
         }
+        if let Some(hint) = moved_to_session(&text) {
+            self.push_notice(hint);
+            return Action::None;
+        }
         if text.starts_with('/') && !text.contains(char::is_whitespace) {
-            self.items.push(Item::Notice(format!(
-                "unknown command: {text}. Try /help."
-            )));
+            self.items
+                .push(Item::Notice(format!("unknown command: {text}. Try /help.")));
             return Action::None;
         }
 
@@ -1314,7 +1461,12 @@ impl App {
     pub fn handle_ui_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::TextDelta(delta) => self.push_text(&delta),
-            UiEvent::ToolStart { id, name, summary, args } => {
+            UiEvent::ToolStart {
+                id,
+                name,
+                summary,
+                args,
+            } => {
                 self.items.push(Item::Tool {
                     id,
                     name,
@@ -1334,7 +1486,11 @@ impl App {
             } => {
                 self.finish_tool(
                     &id,
-                    ToolOutcome { ok, elapsed, summary },
+                    ToolOutcome {
+                        ok,
+                        elapsed,
+                        summary,
+                    },
                     detail,
                 );
             }
@@ -1353,6 +1509,11 @@ impl App {
                 }
                 if !has_tool_calls {
                     self.finish_assistant();
+                } else {
+                    // The footer's token and speed readouts moved; without a
+                    // repaint request they would wait for the next event that
+                    // happens to ask for one.
+                    self.mark_dirty();
                 }
             }
             UiEvent::Notice(message) => {
@@ -1365,23 +1526,6 @@ impl App {
                 match result {
                     Ok(message) => self.items.push(Item::Notice(message)),
                     Err(message) => self.items.push(Item::Error(message)),
-                }
-                self.mark_dirty();
-            }
-            UiEvent::MemoryExtracted(result) => {
-                match result {
-                    // Staging is a disk write, so it happens on the UI thread;
-                    // the extraction task only brings the candidates back.
-                    Ok(candidates) => match self.memory.stage(candidates) {
-                        Ok(0) => {}
-                        Ok(count) => self.items.push(Item::Notice(format!(
-                            "{count} memory candidate(s) to review: /memory pending"
-                        ))),
-                        Err(error) => {
-                            self.items.push(Item::Error(format!("memory: {error:#}")))
-                        }
-                    },
-                    Err(message) => self.items.push(Item::Error(format!("memory: {message}"))),
                 }
                 self.mark_dirty();
             }
@@ -1451,7 +1595,7 @@ impl App {
         }
     }
 
-    /// Replaces the transcript and session display after `/new`.
+    /// Replaces the transcript and session display after `/session new`.
     pub fn reset_transcript(&mut self, session_path: Option<PathBuf>, name: Option<String>) {
         self.items.clear();
         self.usage = Usage::default();
@@ -1482,7 +1626,223 @@ impl App {
         self.mark_dirty();
     }
 
-    /// The `<memory>` section for the current budget, if memory is on.
+    /// One word for the `/memory` header: the state the next prompt will see.
+    fn memory_state(&self) -> &'static str {
+        if self.memory.is_locked_off() {
+            "off for this run (--no-memory)"
+        } else if self.memory.is_disabled() {
+            "off"
+        } else {
+            "on"
+        }
+    }
+
+    /// Paths of this project's layered store (`memory/` beside the checkout).
+    fn memory_paths(&self) -> wind_pi_feat::memory::MemoryPaths {
+        wind_pi_feat::memory::MemoryPaths::for_cwd(&self.cwd)
+    }
+
+    /// The L1 file stem for the session currently open.
+    fn memory_session_id(&self) -> String {
+        self.session_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("unsaved")
+            .to_string()
+    }
+
+    /// `/memory` and `/memory long`: every stored fact, with ids and ages.
+    fn long_term_report(&self) -> Vec<String> {
+        let mut lines = vec![format!("Memory: {}", self.memory_state())];
+        if self.memory.is_locked_off() {
+            lines.push("  --no-memory: nothing is read or written this run".to_string());
+        } else if self.memory.can_enable() && !self.memory.is_loaded() {
+            lines.push("  /memory on loads this project's facts and injects them".to_string());
+        } else if !self.memory.can_enable() {
+            lines.push("  no store is configured for this run".to_string());
+        }
+        lines.push(format!("  stored: {}", self.memory.entries().len()));
+        let now = wind_pi_base::types::now_millis();
+        for entry in self.memory.entries() {
+            lines.push(format!(
+                "    {}  {}  ({})  unused {}d",
+                entry.line(),
+                entry.scope.as_str(),
+                if entry.source.is_empty() {
+                    "unknown source"
+                } else {
+                    entry.source.as_str()
+                },
+                entry.unused_days(now)
+            ));
+        }
+        if !self.memory.pending().is_empty() {
+            lines.push(format!("  pending review: {}", self.memory.pending().len()));
+            lines.push("    /memory accept <id|all> or /memory reject <id|all>".to_string());
+        }
+        lines.push("  /remember <text> keeps a fact; /memory forget <id> drops one".to_string());
+        lines.push("  /memory on|off switches the store for this session".to_string());
+        lines.push("  /memory find <text> searches; /memory edit <id> <text> rewords one".to_string());
+        lines.push("  /memory session|day|stats|recall show the other layers".to_string());
+        lines.push(
+            "  /memory recall <text> also puts this session's summary and the recent \
+             day summaries into the next request"
+                .to_string(),
+        );
+        lines
+    }
+
+    /// `/memory session`: the summary the next prompt would inject.
+    fn session_memory_report(&self) -> Vec<String> {
+        let paths = self.memory_paths();
+        let id = self.memory_session_id();
+        let file = wind_pi_feat::memory::store::session_path(&paths, &id);
+        let mut lines = vec![format!("Session memory: {id}")];
+        match wind_pi_feat::memory::store::read_session(&paths, &id) {
+            Some(summary) => {
+                for line in
+                    wind_pi_feat::memory::store::render_session_summary(&summary).lines()
+                {
+                    lines.push(format!("  {line}"));
+                }
+                lines.push(format!("  updated {} message(s) in view", summary.source_messages));
+                // Keywords are the search index for L1, not prompt context:
+                // shown here so a recall can be aimed at them.
+                if !summary.keywords.is_empty() {
+                    lines.push(format!("  keywords: {}", summary.keywords.join(", ")));
+                }
+            }
+            None => lines.push("  no summary yet; one is written when a task finishes".to_string()),
+        }
+        lines.push(format!("  file: {}", file.display()));
+        lines
+    }
+
+    /// `/memory day [date]`: one day's summary, defaulting to today.
+    fn day_memory_report(&self, date: &str) -> Vec<String> {
+        let paths = self.memory_paths();
+        let date = if date.trim().is_empty() {
+            super::local_day()
+        } else {
+            date.trim().to_string()
+        };
+        let daily = wind_pi_feat::memory::store::read_day(&paths, &date);
+        let mut lines = vec![format!("Daily memory: {date}")];
+        let empty = daily.sessions.is_empty()
+            && daily.highlights.is_empty()
+            && daily.decisions.is_empty()
+            && daily.carried_forward.is_empty();
+        if empty {
+            lines.push("  nothing recorded for this day".to_string());
+        } else {
+            for line in wind_pi_feat::memory::store::render_day(&daily).lines() {
+                lines.push(format!("  {line}"));
+            }
+        }
+        lines.push(format!(
+            "  file: {}",
+            wind_pi_feat::memory::store::day_path(&paths, &date).display()
+        ));
+        lines
+    }
+
+    /// `/memory stats`: layer sizes against the configured budgets.
+    fn memory_stats_report(&self) -> Vec<String> {
+        let paths = self.memory_paths();
+        let id = self.memory_session_id();
+        let memory = &self.settings.memory;
+        let sessions = wind_pi_feat::memory::store::read_session_index(&paths).len();
+        let days = day_files(&paths).len();
+        let mut lines = vec![format!("Layers ({})", paths.project.display())];
+        lines.push(format!(
+            "  L3 long-term  {} fact(s), {} pending, budget {} tok",
+            self.memory.entries().len(),
+            self.memory.pending().len(),
+            memory.budget_tokens()
+        ));
+        lines.push(format!(
+            "  L1 sessions   {sessions} summarised, this one: {}, budget {} tok",
+            if wind_pi_feat::memory::store::session_path(&paths, &id).exists() {
+                "present"
+            } else {
+                "none"
+            },
+            memory.session_tokens
+        ));
+        lines.push(format!(
+            "  L2 days       {days} day file(s), inject {} recent, budget {} tok",
+            memory.days_to_inject, memory.daily_tokens
+        ));
+        lines.push(format!(
+            "  evaluator     {}, every {} turn(s)",
+            memory.eval_mode, memory.eval_every_turns
+        ));
+        // A failed evaluation does not advance the cursor, so it retries on the
+        // next boundary; showing it here is what keeps a silent failure from
+        // looking like "there was nothing to remember".
+        let cursor = wind_pi_feat::memory::store::read_cursor(&paths);
+        let waiting = wind_pi_feat::memory::store::pending_retries(&cursor);
+        if let Some(last) = waiting.last() {
+            let reason: String = last.reason.chars().take(80).collect();
+            lines.push(format!(
+                "  retry         {} task(s) failed, newest: {reason}",
+                waiting.len()
+            ));
+        }
+        lines
+    }
+
+    /// `/memory recall <text>`: the same needle across L1, L2, and L3.
+    ///
+    /// The report is printed here; the caller turns the command into
+    /// [`Action::RecallMemory`], which is what actually injects L1/L2 into the
+    /// next request.
+    fn memory_recall_report(&self, needle: &str) -> Vec<String> {
+        let needle = needle.trim();
+        let mut lines = vec![format!("Memory matching {needle:?}:")];
+        let paths = self.memory_paths();
+        for entry in self.memory.find(needle) {
+            lines.push(format!("  L3  {}  {}", entry.id, entry.text));
+        }
+        for date in day_files(&paths).into_iter().take(30) {
+            let daily = wind_pi_feat::memory::store::read_day(&paths, &date);
+            let text = wind_pi_feat::memory::store::render_day(&daily);
+            if wind_pi_feat::memory::store::matches_text(&text, needle) {
+                lines.push(format!("  L2  {date}  (day summary)"));
+            }
+        }
+        for id in wind_pi_feat::memory::store::read_session_index(&paths) {
+            let Some(summary) = wind_pi_feat::memory::store::read_session(&paths, &id) else {
+                continue;
+            };
+            // Keywords and key-turn notes are searchable even though they are
+            // not part of the injected body.
+            let text = wind_pi_feat::memory::store::session_search_text(&summary);
+            if wind_pi_feat::memory::store::matches_text(&text, needle) {
+                lines.push(format!("  L1  {id}  (session summary)"));
+            }
+        }
+        if lines.len() == 1 {
+            lines.push("  none".to_string());
+        }
+        lines
+    }
+
+    /// `/memory note <text>`: add one highlight to today's L2 file by hand.
+    fn note_today(&self, text: &str) -> std::result::Result<PathBuf, String> {
+        let paths = self.memory_paths();
+        let date = super::local_day();
+        let mut daily = wind_pi_feat::memory::store::read_day(&paths, &date);
+        if !daily.highlights.iter().any(|line| line == text) {
+            daily.highlights.push(text.to_string());
+        }
+        daily.updated = wind_pi_base::types::now_millis();
+        wind_pi_feat::memory::store::write_day(&paths, &daily)
+            .map_err(|error| format!("could not write the day file: {error:#}"))?;
+        Ok(wind_pi_feat::memory::store::day_path(&paths, &date))
+    }
+
     /// Rebuilds the visible transcript from restored session messages.
     pub fn restore_transcript(&mut self, messages: &[Message]) {
         self.items.clear();
@@ -1537,6 +1897,129 @@ impl App {
     pub fn push_notice(&mut self, message: impl Into<String>) {
         self.items.push(Item::Notice(message.into()));
         self.mark_dirty();
+    }
+
+    /// The `/session` panel's help: this session, then every form of the
+    /// command.
+    fn push_session_help(&mut self) {
+        let mut summary = self.session_summary();
+        summary.push_str("\n  /session list      recent sessions in this directory (10)");
+        summary.push_str("\n  /session resume    open the session picker (Up/Down, Enter)");
+        summary.push_str("\n  /session <id>      switch to that session (a prefix is enough)");
+        summary.push_str("\n  /session continue  switch to the most recent other session");
+        summary.push_str("\n  /session new       start a new session");
+        summary.push_str("\n  /session rename <name>  name this session");
+        summary.push_str("\n  /session clone     copy this session into a new one");
+        summary.push_str("\n  /session export [path]  export as JSONL or HTML");
+        summary.push_str("\n  /session import <path>  import a session file");
+        summary.push_str("\n  /session share     upload as a secret GitHub gist");
+        summary.push_str("\n  /session instances other wind-pi processes writing here");
+        summary.push_str("\n  /session summary   what the next prompt remembers about this task");
+        summary.push_str("\n  /session summary edit  reword that summary in $EDITOR");
+        self.push_notice(summary);
+    }
+
+    /// Prints the session's name; `/session rename` with no argument asks,
+    /// because the name has no other readout.
+    fn show_session_name(&mut self) {
+        let message = match &self.session_name {
+            Some(name) => format!("session name: {name}"),
+            None => "this session has no name (use /session rename <name>)".to_string(),
+        };
+        self.push_notice(message);
+    }
+
+    /// Routes `/session <subcommand>` to the action it names.
+    ///
+    /// The session verbs exist only here: `/new`, `/name`, `/clone`, `/export`,
+    /// `/import`, `/share`, `/instances` and `/resume` were removed so there is
+    /// one entry point per action. `keybindings.json` ids (`cmd.new`, ...) are
+    /// unaffected — they submit the `/session` form.
+    fn session_command(&mut self, rest: &str) -> Action {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            self.push_session_help();
+            return Action::None;
+        }
+        let (word, argument) = match rest.split_once(char::is_whitespace) {
+            Some((word, argument)) => (word, argument.trim()),
+            None => (rest, ""),
+        };
+        // Only a known word is a subcommand. Everything else is an id or a
+        // session file, which may contain spaces, so the whole line is resolved.
+        let known = matches!(
+            word,
+            "list"
+                | "continue"
+                | "resume"
+                | "new"
+                | "clone"
+                | "share"
+                | "instances"
+                | "rename"
+                | "name"
+                | "export"
+                | "import"
+                | "summary"
+        );
+        if !known {
+            return Action::SessionSwitch(rest.to_string());
+        }
+        match (word, argument.is_empty()) {
+            ("list", true) => Action::SessionList,
+            ("continue", true) => Action::SessionContinue,
+            ("resume", true) => Action::Resume,
+            ("new", true) => Action::NewSession,
+            ("clone", true) => Action::Clone,
+            ("share", true) => Action::Share,
+            ("instances", true) => Action::ListInstances,
+            ("rename" | "name", true) => {
+                self.show_session_name();
+                Action::None
+            }
+            ("export", true) => Action::Export(None),
+            ("import", true) => {
+                self.push_notice("usage: /session import <path>".to_string());
+                Action::None
+            }
+            ("rename" | "name", false) => Action::SetName(argument.to_string()),
+            ("export", false) => Action::Export(Some(argument.to_string())),
+            ("import", false) => Action::Import(argument.to_string()),
+            ("summary", true) => {
+                // The L1 summary, not the token counters: `/session summary`
+                // answers "what will the next prompt remember about this task".
+                let lines = self.session_memory_report();
+                self.items.push(Item::Notice(lines.join("\n")));
+                self.mark_dirty();
+                Action::None
+            }
+            ("summary", false) => match argument {
+                "edit" => {
+                    let paths = self.memory_paths();
+                    let id = self.memory_session_id();
+                    if !wind_pi_feat::memory::store::session_path(&paths, &id).exists() {
+                        self.push_notice(
+                            "no session summary yet; finish one task and it appears".to_string(),
+                        );
+                        return Action::None;
+                    }
+                    Action::MemoryEditFile {
+                        path: wind_pi_feat::memory::store::session_path(&paths, &id),
+                        json: true,
+                    }
+                }
+                _ => {
+                    self.push_notice("usage: /session summary [edit]".to_string());
+                    Action::None
+                }
+            },
+            // A bare subcommand with a stray argument (`/session new x`) is a
+            // typo, not an id: say what the forms are.
+            _ => {
+                self.push_session_help();
+                Action::None
+            }
+        }
     }
 
     fn session_summary(&self) -> String {
@@ -1597,7 +2080,11 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
 
         // Rename mode: characters go to the new name.
-        if let Some(renaming) = self.resume.as_mut().and_then(|state| state.renaming.as_mut()) {
+        if let Some(renaming) = self
+            .resume
+            .as_mut()
+            .and_then(|state| state.renaming.as_mut())
+        {
             match key.code {
                 KeyCode::Esc => {
                     if let Some(state) = &mut self.resume {
@@ -1606,7 +2093,11 @@ impl App {
                 }
                 KeyCode::Enter => {
                     let name = renaming.clone();
-                    let path = self.resume.as_ref().and_then(ResumeState::current).map(|summary| summary.path.clone());
+                    let path = self
+                        .resume
+                        .as_ref()
+                        .and_then(ResumeState::current)
+                        .map(|summary| summary.path.clone());
                     if let Some(state) = &mut self.resume {
                         state.renaming = None;
                     }
@@ -1766,11 +2257,9 @@ impl App {
             return;
         }
         match self.settings.active_profile().cloned() {
-            Some(profile) if profile.has_key() => self.push_notice(format!(
-                "model: {} · {}",
-                profile.name,
-                profile.summary()
-            )),
+            Some(profile) if profile.has_key() => {
+                self.push_notice(format!("model: {} · {}", profile.name, profile.summary()))
+            }
             Some(profile) => {
                 let env = profile
                     .preset
@@ -1780,8 +2269,7 @@ impl App {
                     .unwrap_or_default();
                 self.push_notice(format!(
                     "model: {} · {} — no API key yet; /settings row API Key{env}",
-                    profile.name,
-                    profile.model
+                    profile.name, profile.model
                 ));
             }
             None => self.push_notice(format!("profile: {name}")),
@@ -1792,7 +2280,11 @@ impl App {
     ///
     /// `configure` 为真时直接把面板停在 API Key 一行（用户刚在列表里挑了这条，
     /// 下一步就是填 Key）；为假时只留一条提示，免得 Ctrl+P 循环时抢屏幕。
-    fn add_profile_from_preset(&mut self, model: &wind_pi_base::models::ModelInfo, configure: bool) {
+    fn add_profile_from_preset(
+        &mut self,
+        model: &wind_pi_base::models::ModelInfo,
+        configure: bool,
+    ) {
         let profile = wind_pi_base::profiles::ModelProfile::from_catalog(
             model,
             &self.settings.model_profiles,
@@ -1946,7 +2438,10 @@ impl App {
                         return None;
                     }
                     let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-                    Some(format!("{directory}{name}{}", if is_dir { "/" } else { "" }))
+                    Some(format!(
+                        "{directory}{name}{}",
+                        if is_dir { "/" } else { "" }
+                    ))
                 })
                 .collect();
             items.sort();
@@ -1963,8 +2458,46 @@ impl App {
 
     fn argument_candidates(&self, command: &str) -> Vec<String> {
         match command {
-            "/thinking" => THINKING_LEVELS.iter().map(|level| level.to_string()).collect(),
-            "/session" => vec!["list".to_string(), "continue".to_string()],
+            "/thinking" => THINKING_LEVELS
+                .iter()
+                .map(|level| level.to_string())
+                .collect(),
+            "/session" => [
+                "list",
+                "resume",
+                "continue",
+                "new",
+                "rename",
+                "clone",
+                "export",
+                "import",
+                "share",
+                "instances",
+                "summary",
+            ]
+            .iter()
+            .map(|word| word.to_string())
+            .collect(),
+            "/memory" => [
+                "long",
+                "session",
+                "day",
+                "stats",
+                "recall",
+                "note",
+                "eval-now",
+                "pending",
+                "on",
+                "off",
+                "find",
+                "edit",
+                "accept",
+                "reject",
+                "forget",
+            ]
+            .iter()
+            .map(|word| word.to_string())
+            .collect(),
             "/goal" => vec!["on".to_string(), "off".to_string(), "status".to_string()],
             "/theme" => Theme::names().iter().map(|name| name.to_string()).collect(),
             "/model" => {
@@ -2049,14 +2582,12 @@ impl App {
     fn cycle_model(&mut self, forward: bool) {
         let names = self.settings.profile_names();
         if !names.is_empty() {
-            let current = names
-                .iter()
-                .position(|name| {
-                    self.settings
-                        .model_profile
-                        .as_deref()
-                        .is_some_and(|active| active.eq_ignore_ascii_case(name))
-                });
+            let current = names.iter().position(|name| {
+                self.settings
+                    .model_profile
+                    .as_deref()
+                    .is_some_and(|active| active.eq_ignore_ascii_case(name))
+            });
             let index = match (current, forward) {
                 (Some(index), true) => (index + 1) % names.len(),
                 (Some(index), false) => (index + names.len() - 1) % names.len(),
@@ -2101,7 +2632,9 @@ impl App {
             }
             pattern.eq_ignore_ascii_case(id)
                 || pattern.eq_ignore_ascii_case(&format!("{provider}/{id}"))
-                || id.to_ascii_lowercase().contains(&pattern.to_ascii_lowercase())
+                || id
+                    .to_ascii_lowercase()
+                    .contains(&pattern.to_ascii_lowercase())
                 || provider.eq_ignore_ascii_case(pattern)
         })
     }
@@ -2120,9 +2653,7 @@ impl App {
 
     /// Sets the thinking level and persists it.
     fn switch_thinking(&mut self, level: &str) {
-        const LEVELS: [&str; 7] = [
-            "off", "minimal", "low", "medium", "high", "xhigh", "max",
-        ];
+        const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
         if !LEVELS.contains(&level) {
             self.push_error(format!("unknown thinking level: {level}"));
             return;
@@ -2253,7 +2784,12 @@ impl App {
             self.queue.steer(message);
             "steering"
         };
-        self.items.push(Item::Notice(format!("{kind} queued: {text}")));
+        self.items
+            .push(Item::Notice(format!("{kind} queued: {text}")));
+        // Queuing is the only thing Enter does mid-run, so it must be visible.
+        // While scrolled up it was not: the box emptied, the transcript did not
+        // move, and the prompt looked broken until the program was closed.
+        self.follow = true;
         self.mark_dirty();
     }
 
@@ -2522,8 +3058,10 @@ impl App {
                     _ => None,
                 })
                 .collect::<Vec<_>>()
-                .join("
-");
+                .join(
+                    "
+",
+                );
             self.input.insert_str(&text);
         }
     }
@@ -2575,6 +3113,42 @@ impl App {
     pub(crate) fn mark_dirty(&mut self) {
         self.dirty = true;
         self.count_cache = None;
+        self.needs_paint = true;
+    }
+
+    /// Takes the pending repaint request, if any.
+    ///
+    /// The event loop calls this instead of drawing once per event: a model
+    /// that streams a thousand deltas a second then costs one frame per tick,
+    /// not a thousand full transcript re-layouts.
+    pub(crate) fn take_paint(&mut self) -> bool {
+        std::mem::take(&mut self.needs_paint)
+    }
+
+    /// Whole seconds since the running turn started.
+    ///
+    /// The elapsed readout is the only thing on screen that changes without an
+    /// event, so it decides how often the loop repaints while a turn is in
+    /// flight. It is rounded here rather than in the renderer for that reason:
+    /// a tenth-of-a-second label would force ten repaints a second, and each
+    /// repaint re-lays out the whole transcript and moves the terminal cursor.
+    pub fn elapsed_seconds(&self) -> u64 {
+        self.run_started
+            .map_or(0, |started| started.elapsed().as_secs())
+    }
+
+    /// Whether a panel owns the keyboard right now.
+    ///
+    /// `handle_key` routes every keystroke to the frontmost panel while one is
+    /// open, so the prompt box takes no input; the renderer says so instead of
+    /// leaving a prompt that looks alive and drops what is typed into it.
+    pub fn panel_open(&self) -> bool {
+        self.settings_open
+            || self.resume.is_some()
+            || self.model_picker.is_some()
+            || self.tree.is_some()
+            || !self.approvals.is_empty()
+            || self.question.is_some()
     }
 
     /// Wrapped line count of the transcript at `width`.
@@ -2650,16 +3224,17 @@ impl App {
                             Style::new().fg(self.theme.error)
                         };
                         lines.push(Line::styled(
-                            format!(
-                                "← {name} ({}, {:.1}s)",
-                                outcome.summary, outcome.elapsed
-                            ),
+                            format!("← {name} ({}, {:.1}s)", outcome.summary, outcome.elapsed),
                             style,
                         ));
                     }
                     if !detail.is_empty() {
                         let detail_lines: Vec<&str> = detail.lines().collect();
-                        let limit = if self.expand_tools { detail_lines.len() } else { 8 };
+                        let limit = if self.expand_tools {
+                            detail_lines.len()
+                        } else {
+                            8
+                        };
                         for line in detail_lines.iter().take(limit) {
                             lines.push(Line::styled(
                                 format!("  {line}"),
@@ -2668,10 +3243,7 @@ impl App {
                         }
                         if detail_lines.len() > limit {
                             lines.push(Line::styled(
-                                format!(
-                                    "  … {} more lines (Ctrl+O)",
-                                    detail_lines.len() - limit
-                                ),
+                                format!("  … {} more lines (Ctrl+O)", detail_lines.len() - limit),
                                 Style::new().fg(self.theme.dim),
                             ));
                         }
@@ -2704,11 +3276,12 @@ impl App {
             self.response_started = Some(Instant::now());
         }
         if let Some(Item::Assistant { text, done }) = self.items.last_mut()
-            && !*done {
-                text.push_str(delta);
-                self.mark_dirty();
-                return;
-            }
+            && !*done
+        {
+            text.push_str(delta);
+            self.mark_dirty();
+            return;
+        }
         self.items.push(Item::Assistant {
             text: delta.to_string(),
             done: false,
@@ -2731,14 +3304,40 @@ impl App {
                 detail: stored_detail,
                 ..
             } = item
-                && tool_id == id && result.is_none() {
-                    *result = Some(outcome);
-                    *stored_detail = detail;
-                    self.mark_dirty();
-                    return;
-                }
+                && tool_id == id
+                && result.is_none()
+            {
+                *result = Some(outcome);
+                *stored_detail = detail;
+                self.mark_dirty();
+                return;
+            }
         }
     }
+}
+
+/// Day files under `days/`, newest first. Names are the dates themselves, so a
+/// reverse lexical sort is a reverse chronological one.
+fn day_files(paths: &wind_pi_feat::memory::MemoryPaths) -> Vec<String> {
+    let dir = wind_pi_feat::memory::store::days_dir(paths);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dates: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                return None;
+            }
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_string)
+        })
+        .collect();
+    dates.sort_unstable();
+    dates.reverse();
+    dates
 }
 
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
@@ -2747,10 +3346,8 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
     #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-    ];
+    let candidates: &[(&str, &[&str])] =
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])];
     for (program, args) in candidates {
         if let Ok(mut child) = Command::new(program)
             .args(*args)
@@ -2801,9 +3398,38 @@ fn split_command_argument(text: &str) -> Option<(&str, &str)> {
 fn command_takes_argument(command: &str) -> bool {
     matches!(
         command,
-        "/thinking" | "/theme" | "/model" | "/export" | "/import" | "/name" | "/tree"
-            | "/session" | "/tree-summary"
+        "/thinking"
+            | "/theme"
+            | "/model"
+            | "/tree"
+            | "/session"
+            | "/memory"
+            | "/tree-summary"
     )
+}
+
+/// Top-level commands retired in favour of their `/session` form.
+///
+/// They are no longer commands, but typing one must not become a prompt: an
+/// unrecognised `/word` with an argument used to fall through to the model.
+const MOVED_TO_SESSION: &[&str] = &[
+    "new",
+    "name",
+    "clone",
+    "export",
+    "import",
+    "share",
+    "instances",
+    "resume",
+];
+
+/// Points a retired top-level command at its `/session` form.
+fn moved_to_session(text: &str) -> Option<String> {
+    let rest = text.strip_prefix('/')?;
+    let word = rest.split_whitespace().next()?;
+    MOVED_TO_SESSION
+        .contains(&word)
+        .then(|| format!("/{word} is under the session panel now: /session {rest}"))
 }
 
 /// A multi-line editor with a line/column cursor.
@@ -2905,8 +3531,7 @@ impl Input {
             .chars()
             .last()
             .map_or(0, char::len_utf8);
-        self.lines[self.line]
-            .replace_range(index - previous..index, "");
+        self.lines[self.line].replace_range(index - previous..index, "");
         self.column -= 1;
         true
     }
@@ -2918,8 +3543,7 @@ impl Input {
                 .chars()
                 .next()
                 .map_or(0, char::len_utf8);
-            self.lines[self.line]
-                .replace_range(index..index + next, "");
+            self.lines[self.line].replace_range(index..index + next, "");
             return true;
         }
         if self.line + 1 < self.lines.len() {
@@ -3235,7 +3859,10 @@ mod tests {
         app.open_settings();
         app.settings_field = SettingKey::ApiKey.index();
         app.handle_paste("sk-pasted\r\n");
-        assert_eq!(app.settings_draft.field(SettingKey::ApiKey.index()), "sk-pasted");
+        assert_eq!(
+            app.settings_draft.field(SettingKey::ApiKey.index()),
+            "sk-pasted"
+        );
         assert!(app.input.is_empty());
         app.settings_open = false;
         app.handle_paste("hello");
@@ -3403,16 +4030,14 @@ mod tests {
             Action::ResumeSession(PathBuf::from("/b.jsonl"))
         );
 
-        app.open_resume_panel(vec![
-            SessionSummary {
-                path: PathBuf::from("/a.jsonl"),
-                label: "s".to_string(),
-                id: "aaa".to_string(),
-                name: Some("alpha".to_string()),
-                messages: 1,
-                modified_ms: 1,
-            },
-        ]);
+        app.open_resume_panel(vec![SessionSummary {
+            path: PathBuf::from("/a.jsonl"),
+            label: "s".to_string(),
+            id: "aaa".to_string(),
+            name: Some("alpha".to_string()),
+            messages: 1,
+            modified_ms: 1,
+        }]);
         assert_eq!(
             app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
             Action::DeleteSession(PathBuf::from("/a.jsonl"))
@@ -3504,7 +4129,11 @@ mod approval_tests {
         )
     }
 
-    fn push_approval(mut app: App, tool: &str, risk: &str) -> (App, oneshot::Receiver<ApprovalDecision>) {
+    fn push_approval(
+        mut app: App,
+        tool: &str,
+        risk: &str,
+    ) -> (App, oneshot::Receiver<ApprovalDecision>) {
         let (tx, rx) = oneshot::channel();
         app.approvals.push_back(ApprovalRequest {
             tool: tool.to_string(),
@@ -3743,7 +4372,10 @@ Follow the helper steps.",
         for character in "/rev".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
         }
-        let items = app.completion.as_ref().map(|completion| completion.items.clone());
+        let items = app
+            .completion
+            .as_ref()
+            .map(|completion| completion.items.clone());
         assert_eq!(items, Some(vec!["/review".to_string()]));
     }
 }
@@ -3817,7 +4449,10 @@ mod command_tests {
             }
         );
         assert_eq!(app.submit("/tools".to_string()), Action::ListTools);
-        assert_eq!(app.submit("/components".to_string()), Action::ListComponents);
+        assert_eq!(
+            app.submit("/components".to_string()),
+            Action::ListComponents
+        );
         assert_eq!(
             app.submit("/plusin load wt.crypto".to_string()),
             Action::Plugin("load wt.crypto".to_string())
@@ -3833,7 +4468,10 @@ mod command_tests {
         let mut app = new_app();
         assert_eq!(app.submit("/trust".to_string()), Action::TrustState);
         assert_eq!(app.submit("/trust on".to_string()), Action::SetTrust(true));
-        assert_eq!(app.submit("/trust off".to_string()), Action::SetTrust(false));
+        assert_eq!(
+            app.submit("/trust off".to_string()),
+            Action::SetTrust(false)
+        );
         assert_eq!(
             app.submit("/cd /tmp".to_string()),
             Action::ChangeDir("/tmp".to_string())
@@ -3854,11 +4492,19 @@ mod command_tests {
         let Item::Notice(text) = app.items.last().expect("a notice") else {
             panic!("expected a notice");
         };
-        assert!(text.contains("disabled"), "{text}");
+        assert!(text.starts_with("Memory: off"), "{text}");
 
         assert_eq!(
             app.submit("/remember the API needs a token".to_string()),
             Action::Remember("the API needs a token".to_string())
+        );
+        assert_eq!(
+            app.submit("/memory on".to_string()),
+            Action::MemorySetEnabled(true)
+        );
+        assert_eq!(
+            app.submit("/memory off".to_string()),
+            Action::MemorySetEnabled(false)
         );
         assert_eq!(
             app.submit("/memory accept all".to_string()),
@@ -3878,16 +4524,105 @@ mod command_tests {
     }
 
     #[test]
+    fn layered_memory_commands_read_each_layer() {
+        use wind_pi_feat::memory::{store, DailyMemory, MemoryPaths, SessionMemory};
+
+        let dir = crate::test_support::temp_dir("memory-layers");
+        let mut app = App::new(Settings::default(), dir.clone(), dir.join("config.json"));
+        let paths = MemoryPaths::for_cwd(&dir);
+
+        let mut daily = DailyMemory::new("2026-12-12", 0);
+        daily
+            .highlights
+            .push("lease merge keeps two instances apart".to_string());
+        store::write_day(&paths, &daily).unwrap();
+        let mut summary = SessionMemory::new("sess-1", 0);
+        summary.goal = "finish the layered store".to_string();
+        store::write_session(&paths, &summary).unwrap();
+        app.session_path = Some(dir.join("sessions").join("sess-1.jsonl"));
+
+        app.submit("/memory day 2026-12-12".to_string());
+        let Item::Notice(text) = app.items.last().expect("a notice") else {
+            panic!("expected a notice");
+        };
+        assert!(text.contains("lease merge"), "{text}");
+        assert!(text.contains("2026-12-12"), "{text}");
+
+        app.submit("/memory session".to_string());
+        let Item::Notice(text) = app.items.last().expect("a notice") else {
+            panic!("expected a notice");
+        };
+        assert!(text.contains("finish the layered store"), "{text}");
+
+        app.submit("/session summary".to_string());
+        let Item::Notice(text) = app.items.last().expect("a notice") else {
+            panic!("expected a notice");
+        };
+        assert!(text.contains("finish the layered store"), "{text}");
+
+        app.submit("/memory stats".to_string());
+        let Item::Notice(text) = app.items.last().expect("a notice") else {
+            panic!("expected a notice");
+        };
+        assert!(text.contains("L1 sessions"), "{text}");
+        assert!(text.contains("1 day file(s)"), "{text}");
+
+        app.submit("/memory recall lease".to_string());
+        let Item::Notice(text) = app.items.last().expect("a notice") else {
+            panic!("expected a notice");
+        };
+        assert!(text.contains("L2  2026-12-12"), "{text}");
+        // Recall is what opens the L1/L2 door; the event loop performs the
+        // prompt rebuild this action asks for.
+        assert_eq!(
+            app.submit("/memory recall lease".to_string()),
+            Action::RecallMemory("lease".to_string())
+        );
+
+        // A hand-written highlight lands in the day file.
+        app.submit("/memory note hand written line".to_string());
+        let stored = store::read_day(
+            &paths,
+            &wind_pi_feat::memory::store::today(),
+        );
+        assert!(
+            stored.highlights.iter().any(|line| line == "hand written line"),
+            "{:?}",
+            stored.highlights
+        );
+
+        assert_eq!(
+            app.submit("/memory eval-now".to_string()),
+            Action::MemoryEvalNow
+        );
+        assert_eq!(
+            app.submit("/memory day 2026-12-12 edit".to_string()),
+            Action::MemoryEditFile {
+                path: store::day_path(&paths, "2026-12-12"),
+                json: false,
+            }
+        );
+        assert_eq!(
+            app.submit("/session summary edit".to_string()),
+            Action::MemoryEditFile {
+                path: store::session_path(&paths, "sess-1"),
+                json: true,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn remembering_a_fact_regenerates_the_prompt_section() {
         let dir = crate::test_support::temp_dir("memory-section");
         let mut app = new_app();
         app.set_memory(wind_pi_feat::memory::Memory::load(
             wind_pi_feat::memory::MemoryPaths::new(&dir, &dir.join("config")),
         ));
-        app.settings.memory.inject_chars = 1_000;
+        app.settings.memory.inject_tokens = Some(1_000);
         assert!(
             app.memory
-                .prompt_section(app.settings.memory.inject_chars)
+                .prompt_section(app.settings.memory.budget_tokens())
                 .is_none()
         );
         app.memory
@@ -3900,10 +4635,57 @@ mod command_tests {
             .unwrap();
         let section = app
             .memory
-            .prompt_section(app.settings.memory.inject_chars)
+            .prompt_section(app.settings.memory.budget_tokens())
             .expect("section");
         assert!(section.starts_with("<memory>"), "{section}");
         assert!(section.contains("cargo test --lib"), "{section}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_switch_shows_in_the_listing_and_stops_the_section() {
+        let dir = crate::test_support::temp_dir("memory-switch-listing");
+        let mut app = new_app();
+        let paths = wind_pi_feat::memory::MemoryPaths::new(&dir, &dir.join("config"));
+        // Started without `--memory`: the location is known, nothing is read.
+        app.set_memory(wind_pi_feat::memory::Memory::inactive(paths));
+        app.memory
+            .remember(
+                "a fact",
+                Vec::new(),
+                "user",
+                wind_pi_feat::memory::MemoryScope::Project,
+            )
+            .unwrap_err();
+
+        app.submit("/memory".to_string());
+        let Item::Notice(text) = app.items.last().expect("a notice") else {
+            panic!("expected a notice");
+        };
+        assert!(text.starts_with("Memory: off"), "{text}");
+        assert!(text.contains("/memory on"), "{text}");
+
+        app.memory
+            .set_enabled(true)
+            .expect("the store can be switched on");
+        app.memory
+            .remember(
+                "a fact",
+                Vec::new(),
+                "user",
+                wind_pi_feat::memory::MemoryScope::Project,
+            )
+            .expect("writable once on");
+        assert!(app.memory.prompt_section(10_000).is_some());
+
+        app.memory.set_enabled(false).expect("switch off");
+        assert!(app.memory.prompt_section(10_000).is_none());
+        app.submit("/memory".to_string());
+        let Item::Notice(text) = app.items.last().expect("a notice") else {
+            panic!("expected a notice");
+        };
+        assert!(text.starts_with("Memory: off"), "{text}");
+        assert!(text.contains("stored: 1"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3914,7 +4696,10 @@ mod command_tests {
         std::fs::write(&path, r##"{"accent":"#112233"}"##).unwrap();
         let mut app = new_app();
         app.submit(format!("/theme {}", path.display()));
-        assert_eq!(app.theme.accent, ratatui::style::Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(
+            app.theme.accent,
+            ratatui::style::Color::Rgb(0x11, 0x22, 0x33)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -4075,13 +4860,21 @@ mod completion_tests {
     #[test]
     fn resume_and_hotkeys_commands_are_available() {
         let mut app = new_app();
-        type_text(&mut app, "/resume");
+        type_text(&mut app, "/session resume");
+        // Every panel form is offered while typing; Esc drops the popup so the
+        // Enter below dispatches the command instead of completing it.
+        assert!(app.completion.is_some());
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::None);
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Resume);
 
         let mut app = new_app();
         type_text(&mut app, "/hotkeys");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
-        assert!(app.items.iter().any(|item| matches!(item, Item::Notice(text) if text.contains("Ctrl+P"))));
+        assert!(
+            app.items
+                .iter()
+                .any(|item| matches!(item, Item::Notice(text) if text.contains("Ctrl+P")))
+        );
 
         let mut app = new_app();
         type_text(&mut app, "/reload");
@@ -4179,7 +4972,10 @@ mod completion_tests {
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.model_picker.as_ref().unwrap().mode, PickMode::Presets);
         app.handle_key(key(KeyCode::Esc));
-        let picker = app.model_picker.as_ref().expect("back to configured models");
+        let picker = app
+            .model_picker
+            .as_ref()
+            .expect("back to configured models");
         assert_eq!(picker.mode, PickMode::Profiles);
         // 再 Esc 才关掉。
         app.handle_key(key(KeyCode::Esc));
@@ -4255,17 +5051,15 @@ mod completion_tests {
         let mut app = new_app();
         type_text(&mut app, "/copy");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
-        assert!(app.items.iter().any(|item| matches!(item, Item::Notice(text) if text.contains("no assistant message"))));
+        assert!(app.items.iter().any(
+            |item| matches!(item, Item::Notice(text) if text.contains("no assistant message"))
+        ));
     }
 
     #[test]
     fn scoped_models_limit_cycling() {
         let dir = crate::test_support::temp_dir("scoped-models");
-        let mut app = App::new(
-            Settings::default(),
-            dir.clone(),
-            dir.join("config.json"),
-        );
+        let mut app = App::new(Settings::default(), dir.clone(), dir.join("config.json"));
         type_text(&mut app, "/scoped-models qwen");
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
@@ -4293,7 +5087,26 @@ mod completion_tests {
         app.set_keybindings(keys);
         app.handle_key(key(KeyCode::Char('n')));
         assert_eq!(app.scroll, 10);
-        assert!(app.input.text().is_empty(), "the prompt must not eat the key");
+        assert!(
+            app.input.text().is_empty(),
+            "the prompt must not eat the key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bound_session_verb_runs_the_session_form() {
+        // `cmd.new` predates the move under `/session`. The id still works, and
+        // it must run the command the panel owns rather than an unknown token.
+        let dir = crate::test_support::temp_dir("app-session-binding");
+        let path = dir.join("keybindings.json");
+        std::fs::write(&path, r#"{"cmd.new": "ctrl+n"}"#).unwrap();
+        let (keys, warnings) = KeyBindings::load(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut app = new_app();
+        app.set_keybindings(keys);
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(action, Action::NewSession);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4339,9 +5152,9 @@ mod command_audit_tests {
         for command in COMMANDS {
             let mut app = new_app();
             let action = app.submit((*command).to_string());
-            let unknown = app.items.iter().any(|item| {
-                matches!(item, Item::Notice(text) if text.starts_with("unknown command"))
-            });
+            let unknown = app.items.iter().any(
+                |item| matches!(item, Item::Notice(text) if text.starts_with("unknown command")),
+            );
             assert!(!unknown, "{command} is listed but not handled");
             assert!(
                 !matches!(action, Action::Submit { .. }),
@@ -4352,7 +5165,7 @@ mod command_audit_tests {
 
     #[test]
     fn bare_commands_that_need_an_argument_print_usage() {
-        for command in ["/import", "/tree-summary", "/cd", "/remember", "/plusin"] {
+        for command in ["/tree-summary", "/cd", "/remember", "/plusin"] {
             let notice = notice_after(&mut new_app(), command);
             assert!(
                 notice.starts_with("usage:"),
@@ -4369,8 +5182,82 @@ mod command_audit_tests {
             app.submit("/session continue".to_string()),
             Action::SessionContinue
         );
-        let notice = notice_after(&mut app, "/session nope");
-        assert!(notice.starts_with("usage:"), "got {notice:?}");
+        assert_eq!(
+            app.submit("/session 2026-01-01_09-30_abc".to_string()),
+            Action::SessionSwitch("2026-01-01_09-30_abc".to_string())
+        );
+        // The panel's own forms, each ending in the action it names.
+        assert_eq!(app.submit("/session resume".to_string()), Action::Resume);
+        assert_eq!(app.submit("/session new".to_string()), Action::NewSession);
+        assert_eq!(app.submit("/session clone".to_string()), Action::Clone);
+        assert_eq!(app.submit("/session share".to_string()), Action::Share);
+        assert_eq!(
+            app.submit("/session instances".to_string()),
+            Action::ListInstances
+        );
+        assert_eq!(
+            app.submit("/session rename nightly".to_string()),
+            Action::SetName("nightly".to_string())
+        );
+        assert_eq!(
+            app.submit("/session export out.html".to_string()),
+            Action::Export(Some("out.html".to_string()))
+        );
+        assert_eq!(
+            app.submit("/session import in.jsonl".to_string()),
+            Action::Import("in.jsonl".to_string())
+        );
+    }
+
+    #[test]
+    fn a_session_reference_may_contain_spaces() {
+        // Only a known word is a subcommand: everything else is a path, and a
+        // path with spaces must still resolve instead of being split in two.
+        let mut app = new_app();
+        assert_eq!(
+            app.submit("/session C:\\Users\\me\\my sessions\\a.jsonl".to_string()),
+            Action::SessionSwitch("C:\\Users\\me\\my sessions\\a.jsonl".to_string())
+        );
+        // A subcommand word with a stray argument is a typo, not an id.
+        assert_eq!(app.submit("/session new now".to_string()), Action::None);
+    }
+
+    #[test]
+    fn the_session_panel_is_the_only_way_to_the_picker() {
+        // `/resume` used to be a second entry point; it now goes through the
+        // panel, so the two cannot drift.
+        let mut app = new_app();
+        assert_eq!(app.submit("/session resume".to_string()), Action::Resume);
+        assert_eq!(app.submit("/session new".to_string()), Action::NewSession);
+        let notice = notice_after(&mut app, "/resume");
+        assert!(notice.contains("/session resume"), "got {notice:?}");
+        // Bare `/session rename` asks instead of acting.
+        assert_eq!(app.submit("/session rename".to_string()), Action::None);
+        let notice = notice_after(&mut app, "/session rename");
+        assert!(notice.contains("no name"), "got {notice:?}");
+    }
+
+    #[test]
+    fn retired_top_level_verbs_point_at_the_session_panel() {
+        // The eight removed commands must not fall through to a prompt: an
+        // unrecognised `/word` with an argument used to become model input.
+        let mut app = new_app();
+        for text in [
+            "/new",
+            "/name",
+            "/name nightly",
+            "/clone",
+            "/export",
+            "/export out.html",
+            "/import in.jsonl",
+            "/share",
+            "/instances",
+            "/resume",
+        ] {
+            assert_eq!(app.submit(text.to_string()), Action::None, "{text}");
+            let notice = notice_after(&mut app, text);
+            assert!(notice.contains("/session"), "{text} => {notice:?}");
+        }
     }
 
     #[test]
@@ -4378,6 +5265,17 @@ mod command_audit_tests {
         let notice = notice_after(&mut new_app(), "/session");
         assert!(notice.contains("/session list"), "got {notice:?}");
         assert!(notice.contains("/session continue"), "got {notice:?}");
+        assert!(notice.contains("/session <id>"), "got {notice:?}");
+        // The forms the panel took over are listed here, not in the flat help.
+        for form in ["/session new", "/session rename", "/session resume"] {
+            assert!(notice.contains(form), "{form} missing: {notice:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_session_import_explains_itself() {
+        let notice = notice_after(&mut new_app(), "/session import");
+        assert!(notice.starts_with("usage:"), "got {notice:?}");
     }
 
     #[test]
@@ -4390,9 +5288,39 @@ mod command_audit_tests {
         assert_eq!(completion.kind, CompletionKind::Argument);
         assert_eq!(
             completion.items,
-            vec!["list".to_string(), "continue".to_string()]
+            vec![
+                "list",
+                "resume",
+                "continue",
+                "new",
+                "rename",
+                "clone",
+                "export",
+                "import",
+                "share",
+                "instances",
+                "summary",
+            ]
         );
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.input.text(), "/session list");
+    }
+
+    #[test]
+    fn memory_arguments_complete_without_typing_them() {
+        let mut app = new_app();
+        for character in "/memory ".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        let completion = app.completion.as_ref().expect("argument completion");
+        assert_eq!(completion.kind, CompletionKind::Argument);
+        for expected in ["session", "day", "stats", "recall", "eval-now"] {
+            assert!(
+                completion.items.iter().any(|item| item == expected),
+                "missing {expected}"
+            );
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.input.text(), "/memory long");
     }
 }

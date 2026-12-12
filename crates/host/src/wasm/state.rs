@@ -13,7 +13,7 @@ use serde_json::Value;
 use wasmtime::component::ResourceTable;
 use wasmtime::{StoreLimits, StoreLimitsBuilder};
 
-use crate::wasm::bindings::wt::windtoolkit::wt as wt;
+use crate::wasm::bindings::wt::windtoolkit::wt;
 use crate::wasm::scope::Scope;
 use crate::wasm::shared::SharedHost;
 
@@ -142,9 +142,8 @@ impl HostState {
 
     /// The single gate + dispatch path all typed domains funnel into.
     fn dispatch(&mut self, method: &str, payload: Value) -> Result<String, HostError> {
-        let capability = capability_for(method).ok_or_else(|| {
-            HostError::Denied(format!("unknown host method: {method}"))
-        })?;
+        let capability = capability_for(method)
+            .ok_or_else(|| HostError::Denied(format!("unknown host method: {method}")))?;
         self.require(capability)?;
         self.audit(
             "host.call",
@@ -193,7 +192,10 @@ impl HostState {
             "kv_put" => self.op_kv_put(&payload),
             "audit" => {
                 self.audit(
-                    payload.get("event").and_then(Value::as_str).unwrap_or("component"),
+                    payload
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .unwrap_or("component"),
                     payload.get("payload").cloned().unwrap_or(Value::Null),
                 );
                 Ok("{}".to_string())
@@ -216,7 +218,6 @@ impl HostState {
     fn text(&mut self, method: &str, payload: Value) -> Result<String, HostError> {
         self.dispatch(method, payload)
     }
-
 }
 
 fn value<T: serde::Serialize>(input: &T) -> Result<Value, HostError> {
@@ -225,7 +226,8 @@ fn value<T: serde::Serialize>(input: &T) -> Result<Value, HostError> {
 }
 
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value, HostError> {
-    v.get(key).ok_or_else(|| HostError::Invalid(format!("missing field: {key}")))
+    v.get(key)
+        .ok_or_else(|| HostError::Invalid(format!("missing field: {key}")))
 }
 
 /// The legacy host returns headers as a JSON object; the WIT contract uses a
@@ -297,14 +299,20 @@ impl wt::audit::Host for HostState {
     fn emit(&mut self, event: String, payload: String) -> Result<(), HostError> {
         let payload: Value = serde_json::from_str(&payload)
             .map_err(|error| HostError::Invalid(format!("payload is not JSON: {error}")))?;
-        self.call_unit("audit", serde_json::json!({ "event": event, "payload": payload }))
+        self.call_unit(
+            "audit",
+            serde_json::json!({ "event": event, "payload": payload }),
+        )
     }
 }
 
 // ---------------------------------------------------------------- http
 
 impl wt::http::Host for HostState {
-    fn request(&mut self, req: wt::host_types::HttpRequest) -> Result<wt::host_types::HttpResponse, HostError> {
+    fn request(
+        &mut self,
+        req: wt::host_types::HttpRequest,
+    ) -> Result<wt::host_types::HttpResponse, HostError> {
         self.http_call("http", value(&req)?)
     }
 
@@ -323,40 +331,45 @@ impl wt::http::Host for HostState {
             }
         }
         let out: Value = self.call("http_batch", payload)?;
-        let results = out.get("results").and_then(Value::as_array).ok_or_else(|| {
-            HostError::Runtime("http_batch did not return results".to_string())
-        })?;
+        let results = out
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| HostError::Runtime("http_batch did not return results".to_string()))?;
         results
             .iter()
-            .map(|item| -> Result<Result<wt::host_types::HttpResponse, String>, HostError> {
-                if item.get("ok").and_then(Value::as_bool) == Some(false) {
-                    Ok(Err(item
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("请求失败")
-                        .to_string()))
-                } else {
-                    let mut response = item.clone();
-                    normalize_http_headers(&mut response);
-                    let parsed: wt::host_types::HttpResponse =
-                        serde_json::from_value(response).map_err(|error| {
-                            HostError::Runtime(format!("bad http response: {error}"))
-                        })?;
-                    Ok(Ok(parsed))
-                }
-            })
+            .map(
+                |item| -> Result<Result<wt::host_types::HttpResponse, String>, HostError> {
+                    if item.get("ok").and_then(Value::as_bool) == Some(false) {
+                        Ok(Err(item
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("请求失败")
+                            .to_string()))
+                    } else {
+                        let mut response = item.clone();
+                        normalize_http_headers(&mut response);
+                        let parsed: wt::host_types::HttpResponse = serde_json::from_value(response)
+                            .map_err(|error| {
+                                HostError::Runtime(format!("bad http response: {error}"))
+                            })?;
+                        Ok(Ok(parsed))
+                    }
+                },
+            )
             .collect()
     }
 
-    fn session_open(&mut self, name: String, base_url: String, ua: String) -> Result<String, HostError> {
+    fn session_open(
+        &mut self,
+        name: String,
+        base_url: String,
+        ua: String,
+    ) -> Result<String, HostError> {
         let out: Value = self.call(
             "session_open",
             serde_json::json!({ "name": name, "base_url": base_url, "ua": ua }),
         )?;
-        Ok(field(&out, "session")?
-            .as_str()
-            .unwrap_or("")
-            .to_string())
+        Ok(field(&out, "session")?.as_str().unwrap_or("").to_string())
     }
 
     fn session_request(
@@ -388,9 +401,12 @@ impl wt::http::Host for HostState {
 
     fn session_cookies(&mut self, session: String) -> Result<Vec<String>, HostError> {
         let out: Value = self.call("session_cookies", serde_json::json!({ "session": session }))?;
-        let cookies = out.get("cookies").and_then(Value::as_array).ok_or_else(|| {
-            HostError::Runtime("session_cookies did not return cookies".to_string())
-        })?;
+        let cookies = out
+            .get("cookies")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                HostError::Runtime("session_cookies did not return cookies".to_string())
+            })?;
         Ok(cookies
             .iter()
             .map(|cookie| serde_json::to_string(cookie).unwrap_or_else(|_| "{}".to_string()))
@@ -405,7 +421,10 @@ impl wt::http::Host for HostState {
 // ---------------------------------------------------------------- net
 
 impl wt::net_tcp::Host for HostState {
-    fn probe(&mut self, req: wt::host_types::TcpRequest) -> Result<wt::host_types::TcpResponse, HostError> {
+    fn probe(
+        &mut self,
+        req: wt::host_types::TcpRequest,
+    ) -> Result<wt::host_types::TcpResponse, HostError> {
         self.call("tcp", value(&req)?)
     }
 
@@ -418,9 +437,10 @@ impl wt::net_tcp::Host for HostState {
             "tcp_batch",
             serde_json::json!({ "targets": targets, "concurrency": concurrency }),
         )?;
-        let results = out.get("results").and_then(Value::as_array).ok_or_else(|| {
-            HostError::Runtime("tcp_batch did not return results".to_string())
-        })?;
+        let results = out
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| HostError::Runtime("tcp_batch did not return results".to_string()))?;
         results
             .iter()
             .map(|item| serde_json::from_value(item.clone()))
@@ -473,7 +493,10 @@ impl wt::net_tcp::Host for HostState {
 }
 
 impl wt::net_udp::Host for HostState {
-    fn probe(&mut self, req: wt::host_types::UdpRequest) -> Result<wt::host_types::UdpResponse, HostError> {
+    fn probe(
+        &mut self,
+        req: wt::host_types::UdpRequest,
+    ) -> Result<wt::host_types::UdpResponse, HostError> {
         self.call("udp", value(&req)?)
     }
 }
@@ -484,7 +507,12 @@ impl wt::net_dns::Host for HostState {
         Ok(out
             .get("records")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -535,7 +563,10 @@ impl wt::net_listen::Host for HostState {
     }
 
     fn poll(&mut self, id: String, wait_ms: u64) -> Result<String, HostError> {
-        self.text("listener_poll", serde_json::json!({ "id": id, "wait_ms": wait_ms }))
+        self.text(
+            "listener_poll",
+            serde_json::json!({ "id": id, "wait_ms": wait_ms }),
+        )
     }
 
     fn close(&mut self, id: String) -> Result<String, HostError> {
@@ -556,7 +587,12 @@ impl wt::tls::Host for HostState {
         )
     }
 
-    fn identity_set(&mut self, name: String, cert_b64: String, key_b64: String) -> Result<String, HostError> {
+    fn identity_set(
+        &mut self,
+        name: String,
+        cert_b64: String,
+        key_b64: String,
+    ) -> Result<String, HostError> {
         self.text(
             "tls_identity_set",
             serde_json::json!({ "name": name, "cert_b64": cert_b64, "key_b64": key_b64 }),
@@ -607,8 +643,15 @@ impl wt::fs::Host for HostState {
 }
 
 impl wt::store::Host for HostState {
-    fn kb_search(&mut self, query: String, top: u32) -> Result<Vec<wt::host_types::KbHit>, HostError> {
-        let out: Value = self.call("kb_search", serde_json::json!({ "query": query, "top": top }))?;
+    fn kb_search(
+        &mut self,
+        query: String,
+        top: u32,
+    ) -> Result<Vec<wt::host_types::KbHit>, HostError> {
+        let out: Value = self.call(
+            "kb_search",
+            serde_json::json!({ "query": query, "top": top }),
+        )?;
         out.get("hits")
             .and_then(Value::as_array)
             .ok_or_else(|| HostError::Runtime("kb_search did not return hits".to_string()))?
@@ -629,11 +672,22 @@ impl wt::store::Host for HostState {
     fn kv_put(&mut self, ns: String, key: String, value: String) -> Result<(), HostError> {
         let value: Value = serde_json::from_str(&value)
             .map_err(|error| HostError::Invalid(format!("payload is not JSON: {error}")))?;
-        self.call_unit("kv_put", serde_json::json!({ "ns": ns, "key": key, "value": value }))
+        self.call_unit(
+            "kv_put",
+            serde_json::json!({ "ns": ns, "key": key, "value": value }),
+        )
     }
 
-    fn raw_store(&mut self, name: String, content: String, mime: String) -> Result<String, HostError> {
-        self.text("raw_store", serde_json::json!({ "name": name, "content": content, "mime": mime }))
+    fn raw_store(
+        &mut self,
+        name: String,
+        content: String,
+        mime: String,
+    ) -> Result<String, HostError> {
+        self.text(
+            "raw_store",
+            serde_json::json!({ "name": name, "content": content, "mime": mime }),
+        )
     }
 
     fn raw_write(
@@ -656,7 +710,12 @@ impl wt::store::Host for HostState {
         self.text("raw_store", payload)
     }
 
-    fn raw_store_bytes(&mut self, name: String, content_b64: String, mime: String) -> Result<String, HostError> {
+    fn raw_store_bytes(
+        &mut self,
+        name: String,
+        content_b64: String,
+        mime: String,
+    ) -> Result<String, HostError> {
         self.text(
             "raw_store_bytes",
             serde_json::json!({ "name": name, "content_b64": content_b64, "mime": mime }),
@@ -664,14 +723,22 @@ impl wt::store::Host for HostState {
     }
 
     fn raw_stat(&mut self, file: String, digest: bool) -> Result<String, HostError> {
-        self.text("raw_stat", serde_json::json!({ "file": file, "digest": digest }))
+        self.text(
+            "raw_stat",
+            serde_json::json!({ "file": file, "digest": digest }),
+        )
     }
 }
 
 // ---------------------------------------------------------------- jobs / wordlist / sysinfo
 
 impl wt::jobs::Host for HostState {
-    fn start(&mut self, spec: String, concurrency: u32, rate_per_sec: u32) -> Result<String, HostError> {
+    fn start(
+        &mut self,
+        spec: String,
+        concurrency: u32,
+        rate_per_sec: u32,
+    ) -> Result<String, HostError> {
         let mut payload: Value = serde_json::from_str(&spec)
             .map_err(|error| HostError::Invalid(format!("job spec is not JSON: {error}")))?;
         if let Value::Object(map) = &mut payload {
@@ -696,7 +763,10 @@ impl wt::jobs::Host for HostState {
             map.insert("job_id".into(), Value::String(job_id));
         }
         let out: Value = self.call("job_report_hit", payload)?;
-        Ok(out.get("stop_triggered").and_then(Value::as_bool).unwrap_or(false))
+        Ok(out
+            .get("stop_triggered")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
     }
 
     fn resume(&mut self, job_id: String) -> Result<String, HostError> {
@@ -704,7 +774,10 @@ impl wt::jobs::Host for HostState {
     }
 
     fn poll(&mut self, job_id: String, wait_ms: u64) -> Result<String, HostError> {
-        self.text("job_poll", serde_json::json!({ "job_id": job_id, "wait_ms": wait_ms }))
+        self.text(
+            "job_poll",
+            serde_json::json!({ "job_id": job_id, "wait_ms": wait_ms }),
+        )
     }
 
     fn cancel(&mut self, job_id: String) -> Result<(), HostError> {
@@ -717,26 +790,46 @@ impl wt::wordlist::Host for HostState {
         self.call("wordlist_open", serde_json::json!({ "path": path }))
     }
 
-    fn open_words(&mut self, words: Vec<String>) -> Result<wt::host_types::WordlistInfo, HostError> {
+    fn open_words(
+        &mut self,
+        words: Vec<String>,
+    ) -> Result<wt::host_types::WordlistInfo, HostError> {
         self.call("wordlist_open", serde_json::json!({ "words": words }))
     }
 
-    fn open_pairs(&mut self, pairs: Vec<String>) -> Result<wt::host_types::WordlistInfo, HostError> {
+    fn open_pairs(
+        &mut self,
+        pairs: Vec<String>,
+    ) -> Result<wt::host_types::WordlistInfo, HostError> {
         self.call("wordlist_open", serde_json::json!({ "pairs": pairs }))
     }
 
     fn next(&mut self, handle: String, n: u32) -> Result<(Vec<String>, bool), HostError> {
-        let out: Value = self.call("wordlist_next", serde_json::json!({ "handle": handle, "n": n }))?;
+        let out: Value = self.call(
+            "wordlist_next",
+            serde_json::json!({ "handle": handle, "n": n }),
+        )?;
         let items = out
             .get("items")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default();
-        Ok((items, out.get("done").and_then(Value::as_bool).unwrap_or(true)))
+        Ok((
+            items,
+            out.get("done").and_then(Value::as_bool).unwrap_or(true),
+        ))
     }
 
     fn seek(&mut self, handle: String, position: u32) -> Result<(), HostError> {
-        self.call_unit("wordlist_seek", serde_json::json!({ "handle": handle, "position": position }))
+        self.call_unit(
+            "wordlist_seek",
+            serde_json::json!({ "handle": handle, "position": position }),
+        )
     }
 
     fn close(&mut self, handle: String) -> Result<(), HostError> {
@@ -761,8 +854,8 @@ fn capability_for(method: &str) -> Option<&'static str> {
         | "session_close" => Some("session"),
         "tcp" | "tcp_batch" => Some("tcp"),
         "tcp_open" | "tcp_step" | "tcp_close" => Some("tcp_stream"),
-        "job_start" | "job_resume" | "job_poll" | "job_cancel"
-        | "job_should_stop" | "job_report_hit" => Some("job"),
+        "job_start" | "job_resume" | "job_poll" | "job_cancel" | "job_should_stop"
+        | "job_report_hit" => Some("job"),
         "wordlist_open" | "wordlist_next" | "wordlist_seek" | "wordlist_close" => Some("wordlist"),
         "udp" => Some("udp"),
         "dns" | "dns_query" => Some("dns"),
@@ -790,10 +883,7 @@ mod tests {
             std::path::PathBuf::from("."),
             Scope::default(),
             HashSet::from(["http".to_string(), "tcp".to_string()]),
-            HashMap::from([(
-                "tool.a".to_string(),
-                HashSet::from(["tcp".to_string()]),
-            )]),
+            HashMap::from([("tool.a".to_string(), HashSet::from(["tcp".to_string()]))]),
             Arc::new(SharedHost::default()),
         );
         state.current_tool = Some("tool.a".to_string());

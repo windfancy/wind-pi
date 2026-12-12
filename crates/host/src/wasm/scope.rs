@@ -96,9 +96,7 @@ fn is_private_ip(host: &str) -> bool {
         Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local(),
         Ok(std::net::IpAddr::V6(ip)) => {
             let segments = ip.segments();
-            ip.is_loopback()
-                || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80
+            ip.is_loopback() || (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
         }
         Err(_) => false,
     }

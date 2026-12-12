@@ -6,6 +6,276 @@ All notable changes to wind-pi are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Layered memory has an interface and a command line. The settings panel gained
+  a sixth page, `Memory`, with eleven keys (`memory-enabled`, `memory-auto-write`,
+  `memory-inject-daily`, `memory-eval-mode`, `memory-eval-every-turns`,
+  `memory-inject-tokens`, `memory-long-term-tokens`, `memory-inject-chars`,
+  `memory-session-tokens`, `memory-daily-tokens`, `memory-days-to-inject`), all
+  reachable through `wind-pi config get/set memory-*` as well, so nothing about
+  the four layers needs a hand-edited `config.json`. `memory-inject-chars` is the
+  legacy character budget made settable: writing it clears the two token keys
+  that outrank it, so the row cannot accept a number that changes nothing.
+- `/memory long|session|day [date]|stats|recall <text>|note <text>|eval-now`
+  read and edit each layer: L1 renders the summary the next prompt injects, L2
+  renders one day (today by default), `stats` prints sizes against budgets,
+  `recall` searches all three, `note` appends a hand-written highlight, and
+  `eval-now` runs the evaluator once even when the mode or the turn interval
+  would have skipped it. `/session summary [edit]` is the same L1 entry point
+  under the session panel; `edit` goes through `$VISUAL`/`$EDITOR`, and a
+  malformed L1 JSON edit is refused instead of silently dropping the summary
+  on the next load.
+- `wind-pi memory day [YYYY-MM-DD]|stats|recall <text>` do the same without the
+  interface, using the same `store` functions and the same day key
+  (`store::today()`), so the two cannot disagree about which day a summary
+  belongs to. The L1 verbs (`memory sessions`, `memory session <id>`) are not
+  here: they were a second door to what `/session list` and `/session summary`
+  already answer, and the store is reached by session id from the panel.
+
+- A failed evaluation is now visible and self-healing. The cursor already did
+  not advance on failure, so the next boundary retried the same messages — but
+  nothing showed that a task's memory was never written, which looked exactly
+  like a task with nothing worth remembering. Failures are recorded in
+  `state.json`'s `retry_queue` (one line per session, at most five, dropped after
+  24 hours), printed as `retry N task(s) failed` by `/memory stats` and
+  `wind-pi memory stats`, and cleared as soon as that session writes successfully.
+- `/memory accept` records the accepted ids in today's L2 `## Promoted` section,
+  so the day file answers "when was this long-term fact accepted" — a date the
+  candidate's own source string never carried.
+- The L1 summary injected into the prompt now includes `key_turns`; keywords stay
+  out of the prompt (they are an index, and the layer budget is the scarcest
+  thing here) but are shown by `/memory session` and matched by recall.
+
+- `tests/memory_layers.rs` holds the four layers to an acceptance matrix
+  (A1-A10): one evaluation in, three files out, and the prompt carrying them.
+  It runs the real path — parse the reply, apply it, read it back from disk,
+  inject it — against a throwaway project, with no provider call. It covers the
+  candidate gates (L3 waits for review), L1/L2 merge and dedupe, section order
+  in the prompt, `--no-memory` writing nothing, credentials filtered out of
+  every layer with the refusal kept in `skips.jsonl`, idempotent re-application,
+  a cursor that only advances when every write succeeded, and two operating
+  system processes writing one store. The cross-process case is adversarial on
+  purpose: the child reads the store, waits for the parent to write, then writes
+  from its now-stale snapshot, so a replace-instead-of-merge write loses the
+  parent's fact. `docs/memory.md` maps each item to its test.
+
+- `/session` is now the session panel: `list`, `resume`, `<id>`, `continue`,
+  `new`, `rename <name>`, `clone`, `export [path]`, `import <path>`, `share`,
+  and `instances`. Only a known word is a subcommand: anything else, spaces
+  included, is an id or a session file, so
+  `/session C:\Users\me\my sessions\a.jsonl` still resolves. Typing `/session `
+  completes all ten forms, which is what makes the panel discoverable, and
+  `/help` now groups sessions and branches instead of listing them flat. A bare
+  subcommand that needs an argument (`/session import`, `/session rename`)
+  explains itself; `/session rename` with no argument prints the name.
+
+### Changed
+
+- There is one extractor now. `/compact`, `/session new` and the end of a
+  one-shot run all call the layered evaluator instead of the old
+  `memory::extract`, which asked the same question in a second provider call and
+  staged a second, overlapping batch of candidates into the same review queue.
+  A compaction runs the evaluator on the *compacted* transcript, on the
+  `CompactionDone` event, so the turns that were just dropped still get
+  summarised. The evaluator's prompt is windowed like the old extractor's was
+  (head and tail inside `context_budget / 8`) — that budget was computed and
+  then discarded, so a long session could fail the call outright.
+
+- `memory-auto-write` now governs what its name says: whether a finished task
+  writes L1/L2. It used to gate the *injection* of the L2 section instead, so
+  turning it off kept writing day summaries while silently dropping them from
+  the prompt — the opposite of the label. Injection has its own key now,
+  `memory-inject-daily` (a kill switch; L2 is recall-only), and `eval::apply`
+  takes a `write_layers` flag the callers fill from the setting.
+
+- `memory-long-term-tokens` was a dead key: only its own get/set read it, while
+  the L3 budget came from `memory-inject-tokens`. Both names now address one
+  number (`long_term_tokens`, with `inject_tokens` kept as the older spelling);
+  either key writes both fields, either key reads the same value back, and
+  `budget_tokens()` prefers the canonical one. `inject-chars` still converts at
+  4 characters per token when neither is set.
+
+- `eval_mode = turn` now fires inside a run. The only trigger used to be the end
+  of the task, with `is_end` hardcoded to true, which made `turn` behave exactly
+  like `task` and left `eval-every-turns` with nothing to space out. Each
+  assistant message that still carries tool calls is a turn boundary, so a long
+  run is summarised while it happens instead of only at the end. Evaluations are
+  single-flight: a second one cannot start while the first is reading the store,
+  and the claim is released even when an evaluation returns early.
+
+- `/memory recall <text>` does more than search: it also asks for the L1/L2
+  sections in the next request. Daily memory is no longer injected on ordinary
+  turns — a day summary is cheap per line but not free per request — so recall
+  is the door, `memory-inject-daily` is the veto, and the door closes again once
+  the prompt is rebuilt. The one-shot mode has no recall command, so it writes
+  L2 without ever injecting it; `docs/memory.md` says so.
+
+- The session verbs have one entry point: `/new`, `/name`, `/clone`, `/export`,
+  `/import`, `/share` and `/instances` are gone, leaving `/session new`,
+  `/session rename`, `/session clone`, `/session export`, `/session import`,
+  `/session share` and `/session instances`. `/resume` stays — it is what the
+  picker is known by, and it runs the same action as `/session resume`.
+  `keybindings.json` ids are unchanged (`cmd.new` still binds, it now submits
+  `/session new`), so an existing keybindings file keeps working. A retired
+  command typed anyway points at its panel form instead of being sent to the
+  model as a prompt, which is what an unrecognised `/word <args>` used to do.
+
+- `/session <id>`: switch to a named session without going through the picker.
+  The id is resolved by the store's `find`, so an id prefix works and the eight
+  characters `/session list` prints are enough; the target's transcript, name,
+  and system prompt are restored, and the session being left is released and
+  the new one announced so another instance sees the handover. Switching to the
+  session already in use says so instead of silently doing nothing. `/session`
+  with no argument and `/session list` now mention the new form, and the list
+  gained an id column.
+
+- `/memory on|off`: the cross-session store can be switched during a session
+  instead of only at startup. Off stops injection and writes at once (the
+  prompt is rebuilt), keeps the loaded entries so `/memory` still lists them,
+  and stages no candidates. A run with `--no-memory` stays blocked, and `/cd`
+  and `/reload` keep the switch as it was. `Config` gains `no_memory` so
+  "off, but switchable" and "off for this run" are no longer the same state.
+
+- `/memory find <text>` and `/memory edit <id> <text>`: search the store, and
+  reword a fact without losing its id and its session trace. `/memory` also
+  shows how long ago each fact was last injected (`unused Nd`), so a stale one
+  can be found instead of remembered by luck.
+
+- `wind-pi memory list|pending|find|accept|reject|forget|paths`: the whole store
+  from the command line, for scripts, CI, and the one-shot mode. It shares the
+  `Memory` type with the TUI, so the two cannot disagree about what a candidate
+  is.
+
+- The one-shot mode (`wind-pi "..."`) now stages memory candidates when the run
+  ends. It had no slash command, so it could read memory but never contribute.
+
+- Memory budgets are measured in **tokens** (`wind_pi_base::tokens`, also used
+  for the shared section budget). A CJK character is about one token, so the old
+  character budget let a Chinese store take four times the context it promised.
+  `memory.inject_tokens` is the new key; `inject_chars` is converted at four
+  characters per token and kept for old files.
+
+- The `<memory>` section is now sent newest first, and its section budget is
+  reserved: the skill list (recallable) gives up its room before the memory
+  facts do, while placement still follows priority.
+
+- Memory writes take a cross-process lease and merge what another instance added
+  before rewriting, so two wind-pi instances in one checkout no longer lose each
+  other's facts. Deletions are recorded so a merge cannot resurrect them.
+
+- The review queue is bounded: 32 candidates at most (oldest dropped) and any
+  candidate older than 14 days is dropped when the store loads. A queue nobody
+  reads otherwise grows forever.
+
+- Extraction windows a long transcript to half the context budget, keeping the
+  opening and the end. Handing a whole long session to the extractor used to
+  overflow the request and fail with a provider error.
+
+### Fixed
+
+- `eval_mode = turn` never fired inside a run. `should_evaluate` compared
+  `turn > last_turn && turn % every == 0` with `turn = last_turn + 1`, and the
+  cursor only advanced after a successful write, so `turn` was stuck at 1 and
+  the interval could never be reached — the mode silently degraded to `task`.
+  The count is now the session's user-turn count, read from the transcript, and
+  `turn` evaluates only at a task boundary whose turn count is a multiple of the
+  interval. Messages a skipped window carried are not lost: the next evaluation
+  reads them.
+- Two evaluations in one session sent the whole transcript again. The cursor was
+  written (`last_message_index`, `last_session_id`) but never read, so each task
+  boundary re-sent every message and paid for it. Evaluation now reads
+  `messages[last_message_index..]`, resets when the session changes or when
+  compaction shrank the transcript below the old index, and skips the call
+  entirely when there is nothing new.
+- The turn number in `state.json` kept counting across sessions, because the
+  cursor is per project. A cursor left by another session now restarts the
+  count instead of continuing it.
+- `memory-days-to-inject = 0` still injected one day (`.max(1)`), so the setting
+  could not turn L2 off short of `memory-inject-daily`. Zero now means zero,
+  and the value is capped at 365 so a typo cannot walk every file ever written.
+- `SessionMemory.key_turns` and `keywords` were written by the evaluator and
+  merged into the file, but `render_session_summary` never printed them: they
+  reached neither the prompt nor `/memory session`, and recall could not find
+  them. Key turns are now injected; both are searchable.
+- `DailyMemory.promoted` had no producer: the store read and wrote the
+  `## Promoted` section but nothing ever appended to it.
+- Recall on L1/L2 was one `contains` on the raw string, so
+  `/memory recall lease 合并` found nothing unless those words appeared in that
+  order. Search now requires every whitespace-separated word, case folded, and
+  reads L1's keywords and key-turn notes too.
+- The prompt box flickered and looked like it was eating keystrokes while a
+  turn ran, and the frame after the turn ended was often missing until the next
+  key press. Both came from one line: the 100 ms tick set `redraw = app.running`,
+  so the whole frame — every transcript line re-laid out, plus a cursor move and
+  a fresh `show_cursor` from ratatui — was rebuilt ten times a second for the
+  entire turn, and then not at all once `running` went false, even though
+  `mark_dirty` had asked for the last frame. Repaints are now requested by the
+  change (`App::take_paint`) and coalesced by the tick, so streaming costs at
+  most ten frames a second instead of one per delta, an idle turn (waiting for
+  the first token, or on a slow tool) costs none, and the end of a turn is
+  always painted. The tick is now only a state check: it still repairs the
+  Windows console input mode and still moves the elapsed readout on, and the
+  readout is whole seconds because a tenth-of-a-second label is what forced the
+  ten repaints a second.
+- While a panel owned the keyboard (settings, resume, model picker, tree, an
+  approval, a question), the prompt box still looked live and took no input, so
+  the interface read as broken. The box is now titled ` prompt (panel open) `
+  and dimmed whenever `handle_key` would route every keystroke elsewhere.
+- A turn's token and speed readouts in the footer could wait for the next event
+  that happened to repaint, because `AssistantMessage` only marked the screen
+  dirty when the message carried no tool calls.
+- The prompt looked dead after scrolling up during a run: PageUp stopped the
+  transcript from following, Enter only queues while a turn is in flight, and
+  the queue notice landed off screen — so the box emptied and nothing moved,
+  with quitting as the only way out. Enter while scrolled now follows again, and
+  the status line says `scrolled (Ctrl+End follows)` whenever it is.
+- A run whose task died without sending `PromptDone` left `running` true forever,
+  which has the same symptom (Enter only queues). A guard now always reports the
+  end of the turn.
+- Memory: every writer used the same `memory.jsonl.tmp`, so two instances could
+  delete each other's file between the write and the rename. The temp name now
+  carries the pid and a sequence, matching `session/jsonl.rs`.
+- Memory: a budget smaller than the `<memory>` header injected the header alone.
+  Such a section is now dropped whole.
+- Memory: candidate ids were unique only within one extraction, so a second
+  batch could reuse an id and `accept <id>` could never reach the newer one.
+- Memory: `source` never gained the `#<id>` suffix the docs promised, and
+  accepting a candidate renamed its id. A fact is now traceable to the
+  candidate it came from, and keeps the id a human saw in `/memory pending`.
+- Memory: project facts landed in `<cwd>/.wind-pi/`, which every sane
+  `.gitignore` excludes wholesale, so "the memory travels with the checkout"
+  did not hold. The first project write now leaves a `.wind-pi/.gitignore`
+  that keeps the cache out and `memory/` in.
+
+### Removed
+
+- `memory::extract` and the `memory-extract` setting. The layered evaluator
+  covers every trigger with one call (and adds redaction, L1/L2 and the skip
+  log), so the second extractor was only a way to pay twice for the same
+  transcript. Old `config.json` files that still carry `"extract": ...` load
+  fine — the field is ignored — but `wind-pi config set memory-extract` now
+  reports an unknown key. `max-candidates` stays an internal constant.
+- `UiEvent::MemoryExtracted` and its render-channel twin: nothing produces the
+  event once the extractor is gone, and the evaluator reports staged candidates
+  with a notice instead.
+- Every top-level entry that duplicated a `/session` subcommand, in one pass.
+  `/resume` was the last slash-command alias (`/session resume` is the picker;
+  `cmd.resume` in `keybindings.json` now submits that form, so an existing
+  keybindings file keeps working), and `-c/--continue`, `--resume`,
+  `--session <id|path>`, `--fork <id|path>`, `--name <name>` are gone from the
+  command line: each one named a verb `/session` already owns, and a flag that
+  can only start a fresh session was the wrong place to pick one. Passing a
+  removed flag is an error that points at `/session`, not `unknown option`.
+  `wind-pi sessions import` is gone with them (a bulk JSONL→SQLite migration
+  whose per-session counterpart is `/session import <path>`); the fresh-database
+  notice now suggests `--store jsonl` instead of a command that no longer exists.
+  `wind-pi memory sessions|session <id>` goes too, for the same reason.
+  Cost, stated plainly: a non-interactive run always starts a new session, and
+  requester-side takeover (opening a session another instance holds) is no longer
+  reachable — it only ever ran from `--session`/`--resume` at startup, and the
+  TUI's switch path never asked.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

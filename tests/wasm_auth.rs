@@ -52,12 +52,8 @@ async fn auth_ftp_completes_a_real_login() {
     std::fs::create_dir_all(&components).unwrap();
     std::fs::copy(&source, components.join("wt.auth.wasm")).unwrap();
     let port = spawn_ftp();
-    let registry = ToolRegistry::new(load_components(
-        &components,
-        data_dir(),
-        &Scope::default(),
-    ))
-    .with_risk_limit(RiskLevel::High);
+    let registry = ToolRegistry::new(load_components(&components, data_dir(), &Scope::default()))
+        .with_risk_limit(RiskLevel::High);
     let context = ToolContext::new(".");
     let output = registry
         .execute(
@@ -131,7 +127,6 @@ fn spawn_http() -> u16 {
         }
     });
     port
-
 }
 
 fn spawn_mysql() -> u16 {
@@ -170,4 +165,3 @@ fn spawn_mysql() -> u16 {
     });
     port
 }
-

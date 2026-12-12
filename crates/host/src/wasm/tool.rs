@@ -7,10 +7,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::Value;
 
-use wind_pi_base::types::ToolSpec;
-use wind_pi_base::tools::{Tool, ToolContext, ToolOutput};
 use crate::wasm::RiskLevel;
 use crate::wasm::runtime::{CallReply, WasmComponent};
+use wind_pi_base::tools::{Tool, ToolContext, ToolOutput};
+use wind_pi_base::types::ToolSpec;
 
 /// Maps a component tool id (`scan.web-banner`) to a provider-safe name
 /// (`scan_web_banner`). OpenAI/Anthropic-style function names do not accept
@@ -189,12 +189,14 @@ fn into_output(reply: CallReply) -> ToolOutput {
 mod tests {
     use super::provider_name;
 
-
     #[test]
     fn maps_component_ids_to_provider_safe_names() {
         assert_eq!(provider_name("scan.web-banner"), "scan_web_banner");
         assert_eq!(provider_name("hash.identify"), "hash_identify");
-        assert_eq!(provider_name("payload.reverse-shell"), "payload_reverse_shell");
+        assert_eq!(
+            provider_name("payload.reverse-shell"),
+            "payload_reverse_shell"
+        );
         assert_eq!(provider_name("a/b c"), "a_b_c");
         assert_eq!(provider_name(""), "wasm_tool");
         assert_eq!(provider_name("9tool"), "w9tool");

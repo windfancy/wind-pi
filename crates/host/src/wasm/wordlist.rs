@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
 use crate::wasm::state::HostState;
@@ -97,9 +97,7 @@ impl HostState {
             let items = string_array(pairs)?;
             ("pairs", items)
         } else {
-            return Err(HostError::Invalid(
-                "missing path, words or pairs".into(),
-            ));
+            return Err(HostError::Invalid("missing path, words or pairs".into()));
         };
 
         let total = items.len();
@@ -148,10 +146,7 @@ impl HostState {
 
     pub fn op_wordlist_seek(&mut self, value: &Value) -> Result<String, HostError> {
         let handle = required_str(value, "handle")?;
-        let position = value
-            .get("position")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+        let position = value.get("position").and_then(Value::as_u64).unwrap_or(0) as usize;
         let mut table = self
             .shared
             .wordlists

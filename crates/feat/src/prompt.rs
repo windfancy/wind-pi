@@ -24,7 +24,9 @@ fn tool_guidelines(name: &str) -> &'static [&'static str] {
     match name {
         "read" => &["Use read to examine files instead of cat or sed."],
         "write" => &["Use write only for new files or complete rewrites."],
-        "edit" => &["Use edit for targeted changes; every edits[].oldText must match a unique region."],
+        "edit" => {
+            &["Use edit for targeted changes; every edits[].oldText must match a unique region."]
+        }
         "bash" => &["Use bash for commands that file tools do not cover."],
         "grep" => &["Use grep to search file contents instead of bash rg or grep."],
         "find" => &["Use find to locate files instead of bash find."],
@@ -34,7 +36,11 @@ fn tool_guidelines(name: &str) -> &'static [&'static str] {
 }
 
 /// Builds the system prompt: preamble, tools, rules, working directory, project context.
-pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], context_files: &[(PathBuf, String)]) -> String {
+pub fn build_system_prompt(
+    cwd: &Path,
+    tools: &[ToolSpec],
+    context_files: &[(PathBuf, String)],
+) -> String {
     let mut sections = vec![
         "You are a coding assistant running inside wind-pi, a minimal coding agent harness. \
          Help users inspect files, run commands, and modify code."
@@ -44,7 +50,11 @@ pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], context_files: &[(Pat
     let tool_lines: Vec<String> = tools
         .iter()
         .map(|tool| {
-            if let Some(brief) = tool.brief.as_deref().filter(|brief| !brief.trim().is_empty()) {
+            if let Some(brief) = tool
+                .brief
+                .as_deref()
+                .filter(|brief| !brief.trim().is_empty())
+            {
                 return format!("- {}: {brief}", tool.name);
             }
             match tool_snippet(&tool.name) {
@@ -100,13 +110,13 @@ pub fn build_system_prompt(cwd: &Path, tools: &[ToolSpec], context_files: &[(Pat
 /// resources and tools, which the builder does not see, and because a custom
 /// `--system-prompt` still gets them. The sources live in [`crate::context`].
 ///
-/// `budget` caps the characters the sections may add (0 = unlimited): when the
-/// total does not fit, sections are considered by descending priority and the
-/// ones that do not fit are dropped whole. A section whose opening tag is
-/// already in the prompt is skipped: a session resumed from disk carries the
-/// system prompt it was created with, sections included, and appending again
-/// would put two copies in front of the model (two `<memory>` blocks with
-/// different facts).
+/// `budget` caps the tokens the sections may add (0 = unlimited): when the
+/// total does not fit, reserved sections are placed first, then the rest by
+/// descending priority, and the ones that do not fit are dropped whole. A
+/// section whose opening tag is already in the prompt is skipped: a session
+/// resumed from disk carries the system prompt it was created with, sections
+/// included, and appending again would put two copies in front of the model
+/// (two `<memory>` blocks with different facts).
 ///
 /// A later section with the same tag replaces an earlier one, so a plugin can
 /// take over `<skills>`. Accepted sections are written in priority order.
@@ -133,13 +143,22 @@ pub fn append_sections(
     order.sort_by(|a, b| kept[*b].priority.cmp(&kept[*a].priority).then(a.cmp(b)));
     let mut used = 0usize;
     let mut accepted = Vec::with_capacity(kept.len());
-    for index in order {
-        let cost = kept[index].content.chars().count();
-        if budget > 0 && used + cost > budget {
-            continue;
+    // Two passes over the same priority order: the reserved sections first, so
+    // the skill list cannot eat the room the memory section needs. A reserved
+    // section is still dropped when it does not fit by itself — reserving is a
+    // place in the queue, not a promise.
+    for reserved in [true, false] {
+        for index in &order {
+            if kept[*index].reserved != reserved || accepted.contains(index) {
+                continue;
+            }
+            let cost = wind_pi_base::tokens::estimate(&kept[*index].content);
+            if budget > 0 && used + cost > budget {
+                continue;
+            }
+            used += cost;
+            accepted.push(*index);
         }
-        used += cost;
-        accepted.push(index);
     }
     accepted.sort_unstable_by_key(|index| std::cmp::Reverse(kept[*index].priority));
     for index in accepted {
@@ -148,17 +167,19 @@ pub fn append_sections(
     }
 }
 
-/// The characters the system-prompt sections may take: an eighth of the
-/// context window, at the usual four characters per token. 0 (pruning
-/// disabled) means unlimited, matching `--context-tokens 0`.
+/// The tokens the system-prompt sections may take: an eighth of the context
+/// window. 0 (pruning disabled) means unlimited, matching `--context-tokens 0`.
+///
+/// Measured in tokens, not characters: a CJK section costs one token per
+/// character, so the old four-characters-per-token rule let it take four times
+/// the room it was allowed.
 pub fn section_budget(context_tokens: usize) -> usize {
     if context_tokens == 0 {
         0
     } else {
-        context_tokens / 8 * 4
+        context_tokens / 8
     }
 }
-
 
 /// The opening tag of a rendered section (`<skills>`, `<memory>`, ...).
 fn section_tag(section: &str) -> &str {
@@ -177,9 +198,10 @@ pub fn load_context_files(cwd: &Path) -> Vec<(PathBuf, String)> {
         for name in NAMES {
             let path = dir.join(name);
             if let Ok(content) = std::fs::read_to_string(&path)
-                && !content.trim().is_empty() {
-                    return vec![(path, content)];
-                }
+                && !content.trim().is_empty()
+            {
+                return vec![(path, content)];
+            }
         }
         current = dir.parent();
     }
@@ -207,6 +229,14 @@ mod tests {
             tag: Some(tag.to_string()),
             priority,
             content: content.to_string(),
+            reserved: false,
+        }
+    }
+
+    fn reserved(id: &str, tag: &str, priority: u8, content: &str) -> Section {
+        Section {
+            reserved: true,
+            ..section(id, tag, priority, content)
         }
     }
     use serde_json::json;
@@ -222,7 +252,8 @@ mod tests {
 
     #[test]
     fn includes_tools_rules_and_cwd() {
-        let prompt = build_system_prompt(Path::new("/work/dir"), &[spec("read"), spec("bash")], &[]);
+        let prompt =
+            build_system_prompt(Path::new("/work/dir"), &[spec("read"), spec("bash")], &[]);
         assert!(prompt.contains("- read: Read file contents"));
         assert!(prompt.contains("- bash: Execute shell commands"));
         assert!(prompt.contains("Use read to examine files"));
@@ -232,7 +263,10 @@ mod tests {
 
     #[test]
     fn renders_project_instructions() {
-        let files = vec![(PathBuf::from("/work/dir/AGENTS.md"), "# Rules\nBe direct.".to_string())];
+        let files = vec![(
+            PathBuf::from("/work/dir/AGENTS.md"),
+            "# Rules\nBe direct.".to_string(),
+        )];
         let prompt = build_system_prompt(Path::new("/work/dir"), &[spec("read")], &files);
         assert!(prompt.contains("<project_instructions path=\"/work/dir/AGENTS.md\">"));
         assert!(prompt.contains("Be direct."));
@@ -270,26 +304,52 @@ mod tests {
     #[test]
     fn the_budget_drops_the_lowest_priority_section_whole() {
         let mut prompt = String::from("base");
-        let tools = format!("<tools>\n{}\n</tools>", "t".repeat(50));
-        let memory = format!("<memory>\n{}\n</memory>", "m".repeat(50));
+        let tools = format!("<tools>\n{}\n</tools>", "t".repeat(200));
+        let memory = format!("<memory>\n{}\n</memory>", "m".repeat(200));
         append_sections(
             &mut prompt,
-            [section("tools", "tools", 40, &tools), section("memory", "memory", 20, &memory)],
-            tools.chars().count() + 5,
+            [
+                section("tools", "tools", 40, &tools),
+                section("memory", "memory", 20, &memory),
+            ],
+            wind_pi_base::tokens::estimate(&tools) + 5,
         );
         assert!(prompt.contains(&tools), "tools are kept first");
         assert!(!prompt.contains("<memory>"), "memory did not fit");
     }
 
     #[test]
+    fn a_reserved_section_is_allocated_before_the_optional_ones() {
+        let mut prompt = String::from("base");
+        // A skill list big enough to eat the whole budget, and a memory section
+        // that must survive it: the skill list is recallable, the memory is not.
+        let skills = format!("<skills>\n{}\n</skills>", "s".repeat(400));
+        let memory = format!("<memory>\n{}\n</memory>", "m".repeat(40));
+        append_sections(
+            &mut prompt,
+            [
+                section("skills", "skills", 30, &skills),
+                reserved("memory", "memory", 20, &memory),
+            ],
+            wind_pi_base::tokens::estimate(&memory) + 20,
+        );
+        assert!(
+            prompt.contains("<memory>"),
+            "the reserved section was dropped"
+        );
+        assert!(
+            !prompt.contains("<skills>"),
+            "the optional section took the room"
+        );
+        // Placement still follows priority: memory last.
+        assert!(prompt.starts_with("base\n\n<memory>"));
+    }
+
+    #[test]
     fn a_zero_budget_keeps_everything() {
         let mut prompt = String::from("base");
         let memory = format!("<memory>\n{}\n</memory>", "m".repeat(5000));
-        append_sections(
-            &mut prompt,
-            [section("memory", "memory", 20, &memory)],
-            0,
-        );
+        append_sections(&mut prompt, [section("memory", "memory", 20, &memory)], 0);
         assert!(prompt.contains(&memory));
     }
 
@@ -309,9 +369,9 @@ mod tests {
     }
 
     #[test]
-    fn section_budget_follows_the_context_window() {
+    fn section_budget_is_an_eighth_of_the_window_in_tokens() {
         assert_eq!(section_budget(0), 0);
-        assert_eq!(section_budget(128_000), 128_000 / 8 * 4);
+        assert_eq!(section_budget(128_000), 128_000 / 8);
     }
 
     #[test]
@@ -321,7 +381,12 @@ mod tests {
         let mut prompt = String::from("base\n\n<memory>\nold fact\n</memory>");
         append_sections(
             &mut prompt,
-            [section("memory", "memory", 20, "<memory>\nnew fact\n</memory>")],
+            [section(
+                "memory",
+                "memory",
+                20,
+                "<memory>\nnew fact\n</memory>",
+            )],
             0,
         );
         assert_eq!(prompt, "base\n\n<memory>\nold fact\n</memory>");

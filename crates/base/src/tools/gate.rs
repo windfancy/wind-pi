@@ -69,11 +69,7 @@ impl Policy<'_> {
 }
 
 impl<'a> Gate<'a> {
-    pub fn new(
-        limit: RiskLevel,
-        grants: &'a Grants,
-        approval: Option<&'a ApprovalHandle>,
-    ) -> Self {
+    pub fn new(limit: RiskLevel, grants: &'a Grants, approval: Option<&'a ApprovalHandle>) -> Self {
         Self {
             policy: Policy::Ceiling(limit),
             grants,
@@ -137,12 +133,7 @@ impl<'a> Gate<'a> {
             );
         };
         let decision = approval
-            .request(
-                tool.to_string(),
-                risk.as_str().to_string(),
-                summary,
-                cancel,
-            )
+            .request(tool.to_string(), risk.as_str().to_string(), summary, cancel)
             .await;
         if decision.is_allowed() {
             return Admission::Allow;
@@ -235,7 +226,13 @@ mod tests {
         let gate = Gate::new(RiskLevel::Medium, &grants, Some(&approval));
         let cancel = CancellationToken::new();
         match gate
-            .admit("bash", RiskLevel::Medium, "run a command", &arguments(), &cancel)
+            .admit(
+                "bash",
+                RiskLevel::Medium,
+                "run a command",
+                &arguments(),
+                &cancel,
+            )
             .await
         {
             Admission::Allow => {}
@@ -249,12 +246,22 @@ mod tests {
         let gate = Gate::new(RiskLevel::Low, &grants, None);
         let cancel = CancellationToken::new();
         match gate
-            .admit("bash", RiskLevel::Medium, "run a command", &arguments(), &cancel)
+            .admit(
+                "bash",
+                RiskLevel::Medium,
+                "run a command",
+                &arguments(),
+                &cancel,
+            )
             .await
         {
             Admission::Deny(output) => {
                 assert!(output.is_error);
-                assert!(output.text.contains("--allow-risk medium"), "{}", output.text);
+                assert!(
+                    output.text.contains("--allow-risk medium"),
+                    "{}",
+                    output.text
+                );
                 let details = output.details.unwrap();
                 assert_eq!(details["needs_approval"], true);
                 assert_eq!(details["approval_channel"], false);

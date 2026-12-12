@@ -140,9 +140,7 @@ pub fn run(command: AuthCommand) -> Result<i32> {
                     settings.model
                 );
             } else {
-                eprintln!(
-                    "not configured: set WIND_PI_API_KEY or run `wind-pi auth login`"
-                );
+                eprintln!("not configured: set WIND_PI_API_KEY or run `wind-pi auth login`");
             }
             Ok(if configured { 0 } else { 1 })
         }
@@ -166,7 +164,10 @@ pub fn run(command: AuthCommand) -> Result<i32> {
                     })
                 );
             } else {
-                println!("provider: {}", settings.provider.as_deref().unwrap_or("auto"));
+                println!(
+                    "provider: {}",
+                    settings.provider.as_deref().unwrap_or("auto")
+                );
                 println!("model: {}", settings.model);
                 println!("base URL: {}", settings.base_url);
                 println!("api key: {masked}");

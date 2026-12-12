@@ -40,7 +40,12 @@ pub struct ProviderPreset {
     pub models: &'static [ModelPreset],
 }
 
-const fn model(id: &'static str, context_window: u32, max_output: u32, reasoning: bool) -> ModelPreset {
+const fn model(
+    id: &'static str,
+    context_window: u32,
+    max_output: u32,
+    reasoning: bool,
+) -> ModelPreset {
     ModelPreset {
         id,
         context_window,

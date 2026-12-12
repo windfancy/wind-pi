@@ -15,6 +15,7 @@ use anyhow::Result;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Engine, Store};
 
+use wind_pi_kern::Extension;
 use wind_pi_kern::ports::budget::{BudgetAction, BudgetPort, BudgetState};
 use wind_pi_kern::ports::command::{CommandOutcome, CommandPort, CommandSpec, RunFuture};
 use wind_pi_kern::ports::compactor::{CompactRequest, CompactorPort, SummarizeFuture};
@@ -23,13 +24,12 @@ use wind_pi_kern::ports::hook::{HookEvent, HookFuture, HookPort, HookVerdict};
 use wind_pi_kern::ports::planner::{Objective, PlanFuture, PlannerPort};
 use wind_pi_kern::ports::reflector::{ReflectorPort, TurnFacts, Verdict};
 use wind_pi_kern::ports::renderer::{RenderTarget, RendererPort, Row, Span, View};
-use wind_pi_kern::ports::tool::{
-    ImageData, RiskFuture, RiskTier, ToolCall, ToolFuture, ToolPort, ToolReply, ToolSpec,
-};
 use wind_pi_kern::ports::store::{
     InstanceRow, SessionData, SessionHeader, SessionSummary, StoreError, StorePort,
 };
-use wind_pi_kern::Extension;
+use wind_pi_kern::ports::tool::{
+    ImageData, RiskFuture, RiskTier, ToolCall, ToolFuture, ToolPort, ToolReply, ToolSpec,
+};
 
 use super::scope::Scope;
 use super::shared::SharedHost;
@@ -73,7 +73,9 @@ macro_rules! bridge_host {
                 _method: String,
                 _payload: String,
             ) -> Result<String, String> {
-                Err(format!("capability `{capability}` is not available to this face"))
+                Err(format!(
+                    "capability `{capability}` is not available to this face"
+                ))
             }
 
             fn emit(&mut self, _topic: String, _payload: String) {}
@@ -166,7 +168,8 @@ macro_rules! instantiate {
 fn read_component(path: &std::path::Path) -> Result<(Engine, Vec<u8>, String)> {
     let engine = Engine::new(&wasmtime::Config::new())
         .map_err(|error| anyhow::anyhow!("could not create the wasm engine: {error}"))?;
-    let bytes = std::fs::read(path).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
     let id = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -184,11 +187,19 @@ struct FaceExtension {
 }
 
 impl Extension for FaceExtension {
-    fn invoke(&self, kind: &str, _handle: u32, method: &str, _payload: &str) -> Result<String, String> {
+    fn invoke(
+        &self,
+        kind: &str,
+        _handle: u32,
+        method: &str,
+        _payload: &str,
+    ) -> Result<String, String> {
         if kind == self.kind && self.methods.contains(&method) {
             return Ok(format!("{} ready", self.id));
         }
-        Err(format!("face {kind} has no method {method} through this carrier"))
+        Err(format!(
+            "face {kind} has no method {method} through this carrier"
+        ))
     }
 }
 
@@ -247,7 +258,9 @@ impl BudgetPort for ComponentBudget {
     fn check(&self, state: &BudgetState) -> BudgetAction {
         let mut guard = self.inner.lock().expect("face lock");
         let BudgetInner { store, plugin } = &mut *guard;
-        use worlds::budget::exports::wind_pi::plugin::budget::{BudgetAction as Wit, BudgetState as WitState};
+        use worlds::budget::exports::wind_pi::plugin::budget::{
+            BudgetAction as Wit, BudgetState as WitState,
+        };
         let wit_state = WitState {
             turns: state.turns,
             max_turns: state.max_turns,
@@ -255,7 +268,10 @@ impl BudgetPort for ComponentBudget {
             budget_tokens: state.budget_tokens,
             wound_down: state.wound_down,
         };
-        match plugin.wind_pi_plugin_budget().call_budget_check(store, 0, wit_state) {
+        match plugin
+            .wind_pi_plugin_budget()
+            .call_budget_check(store, 0, wit_state)
+        {
             Ok(Wit::Continue) => BudgetAction::Continue,
             Ok(Wit::WindDown(note)) => BudgetAction::WindDown(note),
             Ok(Wit::Stop(reason)) => BudgetAction::Stop(reason),
@@ -293,7 +309,10 @@ impl ComponentReflector {
             .map_err(|error| anyhow::anyhow!("{}: init failed: {error}", self.id))?
             .map_err(|error| anyhow::anyhow!("{}: init rejected: {error}", self.id))?;
         if !entries.iter().any(|entry| entry.kind == "reflector") {
-            anyhow::bail!("{}: the component does not register a reflector face", self.id);
+            anyhow::bail!(
+                "{}: the component does not register a reflector face",
+                self.id
+            );
         }
         Ok(())
     }
@@ -307,7 +326,9 @@ impl ReflectorPort for ComponentReflector {
     fn after_turn(&self, turn: &TurnFacts) -> Verdict {
         let mut guard = self.inner.lock().expect("face lock");
         let ReflectorInner { store, plugin } = &mut *guard;
-        use worlds::reflector::exports::wind_pi::plugin::reflector::{TurnFacts as WitFacts, Verdict as WitVerdict};
+        use worlds::reflector::exports::wind_pi::plugin::reflector::{
+            TurnFacts as WitFacts, Verdict as WitVerdict,
+        };
         let facts = WitFacts {
             turn: turn.turn,
             stop_reason: turn.stop_reason.clone(),
@@ -356,7 +377,10 @@ impl ComponentContext {
             .map_err(|error| anyhow::anyhow!("{}: init failed: {error}", self.id))?
             .map_err(|error| anyhow::anyhow!("{}: init rejected: {error}", self.id))?;
         if !entries.iter().any(|entry| entry.kind == "context") {
-            anyhow::bail!("{}: the component does not register a context face", self.id);
+            anyhow::bail!(
+                "{}: the component does not register a context face",
+                self.id
+            );
         }
         Ok(())
     }
@@ -387,6 +411,10 @@ impl ContextPort for ComponentContext {
                     content: section.content,
                     priority: section.priority,
                     tag: section.tag,
+                    // A component cannot reserve budget: its sections are
+                    // optional by definition, and a plugin that could not be
+                    // dropped could crowd out the memory section.
+                    reserved: false,
                 })
                 .collect(),
             Err(error) => {
@@ -426,7 +454,10 @@ impl ComponentCommand {
             .map_err(|error| anyhow::anyhow!("{}: init failed: {error}", self.id))?
             .map_err(|error| anyhow::anyhow!("{}: init rejected: {error}", self.id))?;
         if !entries.iter().any(|entry| entry.kind == "command") {
-            anyhow::bail!("{}: the component does not register a command face", self.id);
+            anyhow::bail!(
+                "{}: the component does not register a command face",
+                self.id
+            );
         }
         Ok(())
     }
@@ -467,13 +498,15 @@ impl CommandPort for ComponentCommand {
                     .call_command_run(store, 0, name, args)
             };
             match outcome {
-                Ok(worlds::command::exports::wind_pi::plugin::command::CommandOutcome::Done(text)) => {
-                    CommandOutcome::Done(text)
+                Ok(worlds::command::exports::wind_pi::plugin::command::CommandOutcome::Done(
+                    text,
+                )) => CommandOutcome::Done(text),
+                Ok(worlds::command::exports::wind_pi::plugin::command::CommandOutcome::Error(
+                    text,
+                )) => CommandOutcome::Error(text),
+                Err(error) => {
+                    CommandOutcome::Error(format!("{}: command face trapped: {error}", self.id))
                 }
-                Ok(worlds::command::exports::wind_pi::plugin::command::CommandOutcome::Error(text)) => {
-                    CommandOutcome::Error(text)
-                }
-                Err(error) => CommandOutcome::Error(format!("{}: command face trapped: {error}", self.id)),
             }
         })
     }
@@ -522,7 +555,10 @@ impl HookPort for ComponentHook {
     fn priority(&self) -> u32 {
         let mut guard = self.inner.lock().expect("face lock");
         let HookInner { store, plugin } = &mut *guard;
-        plugin.wind_pi_plugin_hook().call_hook_priority(store, 0).unwrap_or(0)
+        plugin
+            .wind_pi_plugin_hook()
+            .call_hook_priority(store, 0)
+            .unwrap_or(0)
     }
 
     fn on_event<'a>(&'a self, event: &'a HookEvent) -> HookFuture<'a> {
@@ -532,16 +568,22 @@ impl HookPort for ComponentHook {
                     worlds::hook::exports::wind_pi::plugin::hook::HookEvent::ToolCall(text.clone())
                 }
                 HookEvent::ToolResult(text) => {
-                    worlds::hook::exports::wind_pi::plugin::hook::HookEvent::ToolResult(text.clone())
+                    worlds::hook::exports::wind_pi::plugin::hook::HookEvent::ToolResult(
+                        text.clone(),
+                    )
                 }
-                HookEvent::BeforeRequest(text) => worlds::hook::exports::wind_pi::plugin::hook::HookEvent::BeforeRequest(
-                    text.clone(),
-                ),
+                HookEvent::BeforeRequest(text) => {
+                    worlds::hook::exports::wind_pi::plugin::hook::HookEvent::BeforeRequest(
+                        text.clone(),
+                    )
+                }
                 HookEvent::AfterTurn(text) => {
                     worlds::hook::exports::wind_pi::plugin::hook::HookEvent::AfterTurn(text.clone())
                 }
                 HookEvent::BeforeCompact(text) => {
-                    worlds::hook::exports::wind_pi::plugin::hook::HookEvent::BeforeCompact(text.clone())
+                    worlds::hook::exports::wind_pi::plugin::hook::HookEvent::BeforeCompact(
+                        text.clone(),
+                    )
                 }
             };
             let outcome = {
@@ -552,7 +594,9 @@ impl HookPort for ComponentHook {
                     .call_hook_on_event(store, 0, &wit_event)
             };
             match outcome {
-                Ok(worlds::hook::exports::wind_pi::plugin::hook::HookVerdict::Allow) => HookVerdict::Allow,
+                Ok(worlds::hook::exports::wind_pi::plugin::hook::HookVerdict::Allow) => {
+                    HookVerdict::Allow
+                }
                 Ok(worlds::hook::exports::wind_pi::plugin::hook::HookVerdict::Modify(text)) => {
                     HookVerdict::Modify(text)
                 }
@@ -594,7 +638,10 @@ impl ComponentCompactor {
             .map_err(|error| anyhow::anyhow!("{}: init failed: {error}", self.id))?
             .map_err(|error| anyhow::anyhow!("{}: init rejected: {error}", self.id))?;
         if !entries.iter().any(|entry| entry.kind == "compactor") {
-            anyhow::bail!("{}: the component does not register a compactor face", self.id);
+            anyhow::bail!(
+                "{}: the component does not register a compactor face",
+                self.id
+            );
         }
         Ok(())
     }
@@ -629,10 +676,12 @@ impl CompactorPort for ComponentCompactor {
     fn retain(&self, messages: &[String], keep_recent: u64) -> Vec<String> {
         let mut guard = self.inner.lock().expect("face lock");
         let CompactorInner { store, plugin } = &mut *guard;
-        match plugin
-            .wind_pi_plugin_compactor()
-            .call_compactor_retain(store, 0, messages, keep_recent)
-        {
+        match plugin.wind_pi_plugin_compactor().call_compactor_retain(
+            store,
+            0,
+            messages,
+            keep_recent,
+        ) {
             Ok(kept) => kept,
             Err(error) => {
                 eprintln!("wind-pi: {} compactor face trapped: {error}", self.id);
@@ -671,7 +720,10 @@ impl ComponentPlanner {
             .map_err(|error| anyhow::anyhow!("{}: init failed: {error}", self.id))?
             .map_err(|error| anyhow::anyhow!("{}: init rejected: {error}", self.id))?;
         if !entries.iter().any(|entry| entry.kind == "planner") {
-            anyhow::bail!("{}: the component does not register a planner face", self.id);
+            anyhow::bail!(
+                "{}: the component does not register a planner face",
+                self.id
+            );
         }
         Ok(())
     }
@@ -691,7 +743,9 @@ impl PlannerPort for ComponentPlanner {
                 let wit = WitObjective {
                     text: objective.text.clone(),
                 };
-                plugin.wind_pi_plugin_planner().call_planner_plan(store, 0, &wit)
+                plugin
+                    .wind_pi_plugin_planner()
+                    .call_planner_plan(store, 0, &wit)
             };
             match outcome {
                 Ok(inner) => inner.map_err(|error| format!("{}: planner face: {error}", self.id)),
@@ -788,9 +842,11 @@ impl StorePort for ComponentStore {
             cwd: header.cwd.clone(),
             parent_session: header.parent_session.clone(),
         };
-        let outcome = store_call!(plugin
-            .wind_pi_plugin_store()
-            .call_store_create(store, 0, &wit));
+        let outcome = store_call!(
+            plugin
+                .wind_pi_plugin_store()
+                .call_store_create(store, 0, &wit)
+        );
         outcome.map_err(store_error)
     }
 
@@ -828,7 +884,12 @@ impl StorePort for ComponentStore {
         outcome.map_err(store_error)
     }
 
-    fn set_leaf(&self, id: &str, leaf: Option<&str>, expect_version: u64) -> Result<u64, StoreError> {
+    fn set_leaf(
+        &self,
+        id: &str,
+        leaf: Option<&str>,
+        expect_version: u64,
+    ) -> Result<u64, StoreError> {
         let mut guard = self.inner.lock().expect("face lock");
         let StoreInner { store, plugin } = &mut *guard;
         let outcome = store_call!(plugin.wind_pi_plugin_store().call_store_set_leaf(
@@ -863,7 +924,11 @@ impl StorePort for ComponentStore {
     fn delete(&self, id: &str) -> Result<(), StoreError> {
         let mut guard = self.inner.lock().expect("face lock");
         let StoreInner { store, plugin } = &mut *guard;
-        let outcome = store_call!(plugin.wind_pi_plugin_store().call_store_delete(store, 0, id));
+        let outcome = store_call!(
+            plugin
+                .wind_pi_plugin_store()
+                .call_store_delete(store, 0, id)
+        );
         outcome.map_err(store_error)
     }
 
@@ -913,7 +978,10 @@ impl ComponentRenderer {
             .map_err(|error| anyhow::anyhow!("{}: init failed: {error}", self.id))?
             .map_err(|error| anyhow::anyhow!("{}: init rejected: {error}", self.id))?;
         if !entries.iter().any(|entry| entry.kind == "renderer") {
-            anyhow::bail!("{}: the component does not register a renderer face", self.id);
+            anyhow::bail!(
+                "{}: the component does not register a renderer face",
+                self.id
+            );
         }
         Ok(())
     }
@@ -1166,20 +1234,18 @@ macro_rules! loader {
             // Erase to the trait type: `with_typed` keys on `TypeId`, and
             // `Typed<ComponentReflector>` would not match `Typed<dyn ReflectorPort>`.
             let component: Arc<$trait> = Arc::new($load(&engine, &bytes, &id)?);
-            Ok(
-                wind_pi_kern::Slot::new(
-                    $face,
-                    &id,
-                    priority,
-                    0,
-                    Arc::new(FaceExtension {
-                        id: id.clone(),
-                        kind: $face,
-                        methods: $methods,
-                    }),
-                )
-                .with_typed(component),
+            Ok(wind_pi_kern::Slot::new(
+                $face,
+                &id,
+                priority,
+                0,
+                Arc::new(FaceExtension {
+                    id: id.clone(),
+                    kind: $face,
+                    methods: $methods,
+                }),
             )
+            .with_typed(component))
         }
     };
 }
@@ -1303,7 +1369,8 @@ mod tests {
     #[test]
     fn a_component_answers_the_reflector_face() {
         let bytes = std::fs::read(sample("reflector-plugin")).expect("sample built");
-        let face = ComponentReflector::load(&engine(), &bytes, "wt.reflector-plugin").expect("load");
+        let face =
+            ComponentReflector::load(&engine(), &bytes, "wt.reflector-plugin").expect("load");
         let port: &dyn ReflectorPort = &face;
         let facts = TurnFacts {
             turn: 1,
@@ -1312,7 +1379,10 @@ mod tests {
             tool_calls: 0,
             tried: Vec::new(),
         };
-        assert_eq!(port.after_turn(&facts), Verdict::Retry("continue".to_string()));
+        assert_eq!(
+            port.after_turn(&facts),
+            Verdict::Retry("continue".to_string())
+        );
         let mut tried = facts;
         tried.tried.push("continue".to_string());
         assert_eq!(port.after_turn(&tried), Verdict::Accept);
@@ -1337,7 +1407,10 @@ mod tests {
         let bytes = std::fs::read(sample("command-plugin")).expect("sample built");
         let face = ComponentCommand::load(&engine(), &bytes, "wt.command-plugin").expect("load");
         assert_eq!(face.list()[0].name, "hello");
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
         let outcome = runtime.block_on(face.run("hello", "world"));
         assert_eq!(outcome, CommandOutcome::Done("hello, world".to_string()));
     }
@@ -1345,7 +1418,8 @@ mod tests {
     #[test]
     fn a_component_answers_the_compactor_face() {
         let bytes = std::fs::read(sample("compactor-plugin")).expect("sample built");
-        let face = ComponentCompactor::load(&engine(), &bytes, "wt.compactor-plugin").expect("load");
+        let face =
+            ComponentCompactor::load(&engine(), &bytes, "wt.compactor-plugin").expect("load");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1396,7 +1470,8 @@ mod tests {
             .expect("create");
         assert_eq!(id, "s1");
         assert_eq!(
-            face.append("s1", "{\"type\":\"message\"}", 0).expect("append"),
+            face.append("s1", "{\"type\":\"message\"}", 0)
+                .expect("append"),
             1
         );
         let loaded = face.load("s1").expect("load");
@@ -1490,15 +1565,16 @@ mod tests {
         let bytes = std::fs::read(sample("hook-plugin")).expect("sample built");
         let face = ComponentHook::load(&engine(), &bytes, "wt.hook-plugin").expect("load");
         assert_eq!(face.priority(), 100);
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
         assert_eq!(
             runtime.block_on(face.on_event(&HookEvent::BeforeRequest("{}".to_string()))),
             HookVerdict::Allow
         );
         assert!(matches!(
-            runtime.block_on(face.on_event(&HookEvent::BeforeRequest(
-                "DENY-ME".to_string()
-            ))),
+            runtime.block_on(face.on_event(&HookEvent::BeforeRequest("DENY-ME".to_string()))),
             HookVerdict::Deny(_)
         ));
     }

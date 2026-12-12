@@ -69,7 +69,12 @@ fn interface_block(face: &str) -> String {
 
 /// The Rust source owning one face's trait.
 fn port_source(file: &str) -> String {
-    let path = repository().join("crates").join("kern").join("src").join("ports").join(file);
+    let path = repository()
+        .join("crates")
+        .join("kern")
+        .join("src")
+        .join("ports")
+        .join(file);
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
@@ -176,7 +181,8 @@ fn every_face_has_a_wit_interface_and_a_port_file() {
     let mut expected: BTreeSet<&str> = FACES.iter().map(|(face, _)| *face).collect();
     expected.extend(["types", "host", "init"]);
     assert_eq!(
-        interfaces, expected.into_iter().map(str::to_string).collect(),
+        interfaces,
+        expected.into_iter().map(str::to_string).collect(),
         "wit/plugin declares an interface no port or loader owns"
     );
     for (face, _) in FACES {
@@ -204,12 +210,17 @@ fn wit_methods_match_port_traits() {
 #[test]
 fn provider_stream_resource_matches_chunk_stream() {
     let body = interface_block("provider");
-    let start = body.find("resource chunk-stream {").expect("resource stream");
+    let start = body
+        .find("resource chunk-stream {")
+        .expect("resource stream");
     let rest = &body[start..];
     let end = rest.find("\n  }").expect("resource closes");
     let wit = resource_methods(&rest[..end]);
     let rust = rust_trait_methods(&port_source("provider.rs"), "ChunkStream");
-    assert_eq!(wit, rust, "provider stream resource diverges from ChunkStream");
+    assert_eq!(
+        wit, rust,
+        "provider stream resource diverges from ChunkStream"
+    );
 }
 
 #[test]
@@ -228,7 +239,11 @@ fn host_and_init_interfaces_stay_minimal() {
 
 #[test]
 fn repository_paths_are_what_the_guards_read() {
-    let ports = repository().join("crates").join("kern").join("src").join("ports");
+    let ports = repository()
+        .join("crates")
+        .join("kern")
+        .join("src")
+        .join("ports");
     assert!(ports.is_dir(), "{} is not a directory", ports.display());
     assert!(
         Path::new(&repository()).join("wit").join("plugin").is_dir(),

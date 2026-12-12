@@ -32,7 +32,11 @@ fn spawn_server() -> u16 {
                 .find(|line| line.to_ascii_lowercase().starts_with("host:"))
                 .unwrap_or("");
             let (status, body) = if path.starts_with("/search") {
-                if path.contains("q=secret") { (200, "found") } else { (404, "nope") }
+                if path.contains("q=secret") {
+                    (200, "found")
+                } else {
+                    (404, "nope")
+                }
             } else if path == "/admin" {
                 (200, "admin panel")
             } else if path == "/" && host.contains("admin.example.com") {
@@ -78,7 +82,9 @@ fn copy_component() -> Option<std::path::PathBuf> {
 
 #[tokio::test]
 async fn enum_tools_find_mock_hits() {
-    let Some(components) = copy_component() else { return };
+    let Some(components) = copy_component() else {
+        return;
+    };
     let port = spawn_server();
     let registry = registry(&components);
     let context = ToolContext::new(".");
@@ -176,13 +182,11 @@ fn spawn_dns() -> u16 {
             response.extend_from_slice(&0u16.to_be_bytes());
             response.extend_from_slice(&query[12..]);
             if hit {
-                response.extend_from_slice(&[
-                    0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
-                ]);
+                response
+                    .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
             }
             let _ = socket.send_to(&response, peer);
         }
     });
     port
 }
-

@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::types::Model;
 use crate::compaction::CompactionSettings;
 use crate::profiles::{DEFAULT_PROFILE_NAME, ModelProfile};
+use crate::types::Model;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
@@ -36,10 +36,39 @@ pub fn split_list(text: &str) -> Vec<String> {
 pub struct MemorySettings {
     /// Inject remembered facts into the system prompt.
     pub enabled: bool,
-    /// Character budget of the `<memory>` section.
+    /// Character budget of the `<memory>` section. Kept for old config files:
+    /// it is converted to tokens at [`CHARS_PER_TOKEN`] and `inject_tokens`
+    /// wins when it is set.
     pub inject_chars: usize,
-    /// Ask the model for candidates after a compaction or when a session ends.
-    pub extract: bool,
+    /// Token budget of the `<memory>` section.
+    pub inject_tokens: Option<usize>,
+    /// When to run the layered evaluator: `off`, `task` (default) or `turn`.
+    /// This is the only switch: compaction, an ended session and a finished
+    /// one-shot run all go through it, so there is no separate "extract" verb.
+    #[serde(default = "default_eval_mode")]
+    pub eval_mode: String,
+    /// Turn interval when `eval_mode` is `turn`.
+    #[serde(default = "default_eval_every_turns")]
+    pub eval_every_turns: usize,
+    /// Token cap for the long-term `<memory>` section.
+    #[serde(default = "default_long_term_tokens")]
+    pub long_term_tokens: Option<usize>,
+    /// Token cap for the L1 session-memory section.
+    #[serde(default = "default_session_tokens")]
+    pub session_tokens: usize,
+    /// Token cap for the L2 daily-memory section.
+    #[serde(default = "default_daily_tokens")]
+    pub daily_tokens: usize,
+    /// How many recent days to inject when daily memory is requested.
+    #[serde(default = "default_days_to_inject")]
+    pub days_to_inject: usize,
+    /// Whether L1/L2 are written automatically after a finished task.
+    #[serde(default = "default_true")]
+    pub auto_write_session_daily: bool,
+    /// Whether the L2 day summary may be injected at all. L2 is only injected
+    /// on an explicit recall, so this is a kill switch, not a schedule.
+    #[serde(default = "default_true")]
+    pub inject_daily: bool,
 }
 
 impl Default for MemorySettings {
@@ -47,13 +76,72 @@ impl Default for MemorySettings {
         Self {
             enabled: false,
             inject_chars: DEFAULT_INJECT_CHARS,
-            extract: true,
+            inject_tokens: None,
+            eval_mode: default_eval_mode(),
+            eval_every_turns: default_eval_every_turns(),
+            long_term_tokens: None,
+            session_tokens: default_session_tokens(),
+            daily_tokens: default_daily_tokens(),
+            days_to_inject: default_days_to_inject(),
+            auto_write_session_daily: default_true(),
+            inject_daily: default_true(),
         }
+    }
+}
+
+fn default_eval_mode() -> String {
+    "task".to_string()
+}
+fn default_eval_every_turns() -> usize {
+    3
+}
+fn default_long_term_tokens() -> Option<usize> {
+    None
+}
+fn default_session_tokens() -> usize {
+    600
+}
+fn default_daily_tokens() -> usize {
+    500
+}
+fn default_days_to_inject() -> usize {
+    3
+}
+fn default_true() -> bool {
+    true
+}
+
+impl MemorySettings {
+    /// The `<memory>` budget in tokens.
+    ///
+    /// A character budget cannot be honoured for a Chinese store: one CJK
+    /// character is about one token, so 4000 "characters" is 4000 tokens and
+    /// four times the context the budget promised. The section is measured in
+    /// tokens, and the old field is converted instead of trusted.
+    pub fn budget_tokens(&self) -> usize {
+        self.long_term_tokens
+            .or(self.inject_tokens)
+            .unwrap_or_else(|| (self.inject_chars / CHARS_PER_TOKEN).max(64))
+    }
+
+    /// The L3 budget as one setting: `long_term_tokens` is canonical and
+    /// `inject_tokens` is the older name for the same number.
+    pub fn long_term_setting(&self) -> Option<usize> {
+        self.long_term_tokens.or(self.inject_tokens)
+    }
+
+    /// Writes both names so an older binary reads the same budget.
+    pub fn set_long_term_setting(&mut self, value: Option<usize>) {
+        self.long_term_tokens = value;
+        self.inject_tokens = value;
     }
 }
 
 /// Default character budget of the `<memory>` prompt section.
 pub const DEFAULT_INJECT_CHARS: usize = 4_000;
+
+/// Characters per token for the legacy `inject_chars` conversion.
+pub const CHARS_PER_TOKEN: usize = 4;
 
 /// Everything the agent needs to talk to a provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -316,7 +404,8 @@ impl Settings {
 
         #[cfg(not(unix))]
         {
-            std::fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+            std::fs::write(path, text)
+                .with_context(|| format!("could not write {}", path.display()))
         }
     }
 
@@ -352,18 +441,16 @@ impl Settings {
         if let Some(value) = env_value(&["WIND_PI_THINKING"]) {
             self.thinking = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_FONT_SIZE"])
-            .and_then(|value| value.parse().ok())
+        if let Some(value) = env_value(&["WIND_PI_FONT_SIZE"]).and_then(|value| value.parse().ok())
         {
             self.font_size = Some(value);
         }
-        if let Some(value) = env_value(&["WIND_PI_MAX_TURNS"])
-            .and_then(|value| value.parse().ok())
+        if let Some(value) = env_value(&["WIND_PI_MAX_TURNS"]).and_then(|value| value.parse().ok())
         {
             self.max_turns = value;
         }
-        if let Some(value) = env_value(&["WIND_PI_CONTEXT_TOKENS"])
-            .and_then(|value| value.parse().ok())
+        if let Some(value) =
+            env_value(&["WIND_PI_CONTEXT_TOKENS"]).and_then(|value| value.parse().ok())
         {
             self.context_tokens = Some(value);
         }
@@ -613,11 +700,12 @@ impl Settings {
             self.model_profile = None;
             return;
         }
-        if self
-            .model_profile
-            .as_deref()
-            .is_some_and(|name| !self.profile_names().iter().any(|known| known.eq_ignore_ascii_case(name)))
-        {
+        if self.model_profile.as_deref().is_some_and(|name| {
+            !self
+                .profile_names()
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(name))
+        }) {
             self.model_profile = None;
         }
     }
@@ -649,7 +737,10 @@ pub struct SettingsDraft {
 impl From<&Settings> for SettingsDraft {
     fn from(settings: &Settings) -> Self {
         Self {
-            values: SettingKey::ALL.iter().map(|key| key.get(settings)).collect(),
+            values: SettingKey::ALL
+                .iter()
+                .map(|key| key.get(settings))
+                .collect(),
             base: settings.clone(),
         }
     }
@@ -801,11 +892,19 @@ mod tests {
 
     #[test]
     fn cargo_build_directories_are_not_adopted() {
-        assert!(crate::paths::is_cargo_build_dir(Path::new("/p/target/debug")));
-        assert!(crate::paths::is_cargo_build_dir(Path::new("/p/target/release")));
-        assert!(crate::paths::is_cargo_build_dir(Path::new("/p/target/debug/deps")));
+        assert!(crate::paths::is_cargo_build_dir(Path::new(
+            "/p/target/debug"
+        )));
+        assert!(crate::paths::is_cargo_build_dir(Path::new(
+            "/p/target/release"
+        )));
+        assert!(crate::paths::is_cargo_build_dir(Path::new(
+            "/p/target/debug/deps"
+        )));
         assert!(!crate::paths::is_cargo_build_dir(Path::new("/p/wind-pi")));
-        assert!(!crate::paths::is_cargo_build_dir(Path::new("/p/target/thing/debug")));
+        assert!(!crate::paths::is_cargo_build_dir(Path::new(
+            "/p/target/thing/debug"
+        )));
         // `debug` on its own is an ordinary directory name.
         assert!(!crate::paths::is_cargo_build_dir(Path::new("/p/debug")));
     }
@@ -904,12 +1003,15 @@ mod tests {
         );
 
         // 切到第二条：端点、Key、窗口整套跟着换。
-        let cloud = crate::profiles::ModelProfile::from_settings("deepseek", &Settings {
-            model: "deepseek-chat".to_string(),
-            base_url: "https://api.deepseek.com/v1".to_string(),
-            api_key: "sk-deepseek".to_string(),
-            ..Settings::default()
-        });
+        let cloud = crate::profiles::ModelProfile::from_settings(
+            "deepseek",
+            &Settings {
+                model: "deepseek-chat".to_string(),
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                api_key: "sk-deepseek".to_string(),
+                ..Settings::default()
+            },
+        );
         settings.upsert_profile(cloud, false);
         assert!(settings.select_profile("deepseek"));
         assert_eq!(settings.base_url, "https://api.deepseek.com/v1");
@@ -1005,13 +1107,21 @@ mod tests {
         };
         let cloud = crate::profiles::ModelProfile::from_settings("deepseek", &settings);
         settings.upsert_profile(cloud, true);
-        SettingKey::ModelProfile.set(&mut settings, "local").unwrap();
+        SettingKey::ModelProfile
+            .set(&mut settings, "local")
+            .unwrap();
         assert_eq!(settings.model_profile.as_deref(), Some("local"));
         assert_eq!(settings.model_profiles.len(), 2);
         assert_eq!(settings.model, "deepseek-chat");
-        SettingKey::ModelProfile.set(&mut settings, "deepseek").unwrap();
+        SettingKey::ModelProfile
+            .set(&mut settings, "deepseek")
+            .unwrap();
         assert_eq!(settings.model_profile.as_deref(), Some("deepseek"));
-        assert!(SettingKey::ModelProfile.set(&mut settings, "two words").is_err());
+        assert!(
+            SettingKey::ModelProfile
+                .set(&mut settings, "two words")
+                .is_err()
+        );
         SettingKey::ModelProfile.set(&mut settings, "").unwrap();
         assert!(settings.model_profile.is_none());
     }
@@ -1114,16 +1224,21 @@ mod tests {
         let preset = crate::providers::default_preset();
         assert_eq!(DEFAULT_BASE_URL, preset.base_url);
         assert_eq!(DEFAULT_MODEL, crate::providers::default_model(preset));
-        assert!(crate::models::ModelCatalog::from_models(crate::providers::catalog())
-            .find(DEFAULT_MODEL)
-            .is_some());
+        assert!(
+            crate::models::ModelCatalog::from_models(crate::providers::catalog())
+                .find(DEFAULT_MODEL)
+                .is_some()
+        );
     }
 
     #[test]
     fn draft_maps_provider_aliases_to_preset_ids() {
         let draft = draft_with(&[
             (SettingKey::Model, "qwen-plus"),
-            (SettingKey::BaseUrl, "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            (
+                SettingKey::BaseUrl,
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            ),
             (SettingKey::Provider, "qwen"),
             (SettingKey::Workdir, "D:////src"),
         ]);

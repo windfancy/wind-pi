@@ -56,8 +56,9 @@ impl Provider for AnthropicProvider {
         &self,
         model: &Model,
         request: ChatRequest<'_>,
-    ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>> + Send + 'static
-    {
+    ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>>
+    + Send
+    + 'static {
         let body = build_request_body(model, &request);
         let client = self.client.clone();
         let url = format!("{}/messages", model.base_url.trim_end_matches('/'));
@@ -164,9 +165,7 @@ fn without_cache_markers(mut body: Value) -> Value {
         return body;
     };
     let single_text = blocks.len() == 1 && blocks[0].get("type") == Some(&json!("text"));
-    if single_text
-        && let Some(text) = blocks[0].get("text").cloned()
-    {
+    if single_text && let Some(text) = blocks[0].get("text").cloned() {
         body["system"] = text;
         return body;
     }
@@ -314,7 +313,9 @@ fn build_request_body(model: &Model, request: &ChatRequest<'_>) -> Value {
             });
         if let Some(budget) = budget {
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
-            let max_tokens = body["max_tokens"].as_u64().unwrap_or(DEFAULT_MAX_TOKENS as u64);
+            let max_tokens = body["max_tokens"]
+                .as_u64()
+                .unwrap_or(DEFAULT_MAX_TOKENS as u64);
             body["max_tokens"] = json!(max_tokens.max(u64::from(budget) + 1_024));
             // Extended thinking requires the provider default temperature.
             if let Some(object) = body.as_object_mut() {
@@ -338,9 +339,7 @@ struct AnthropicDecoder {
 enum PendingBlock {
     Text,
     Thinking,
-    ToolUse {
-        arguments: String,
-    },
+    ToolUse { arguments: String },
 }
 
 impl AnthropicDecoder {
@@ -420,7 +419,11 @@ impl AnthropicDecoder {
             "content_block_start" => {
                 let index = index_of(value);
                 let block = value.get("content_block").cloned().unwrap_or(Value::Null);
-                match block.get("type").and_then(Value::as_str).unwrap_or_default() {
+                match block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                {
                     "text" => {
                         self.blocks.insert(index, PendingBlock::Text);
                     }
@@ -434,9 +437,7 @@ impl AnthropicDecoder {
                             .get("input")
                             .filter(|input| {
                                 !input.is_null()
-                                    && input
-                                        .as_object()
-                                        .is_some_and(|object| !object.is_empty())
+                                    && input.as_object().is_some_and(|object| !object.is_empty())
                             })
                             .map(Value::to_string)
                             .unwrap_or_default();
@@ -450,22 +451,28 @@ impl AnthropicDecoder {
             "content_block_delta" => {
                 let index = index_of(value);
                 let delta = value.get("delta").cloned().unwrap_or(Value::Null);
-                match delta.get("type").and_then(Value::as_str).unwrap_or_default() {
+                match delta
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                {
                     "text_delta" => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str)
-                            && !text.is_empty() {
-                                events.push(AssistantEvent::TextDelta {
-                                    delta: text.to_string(),
-                                });
-                            }
+                            && !text.is_empty()
+                        {
+                            events.push(AssistantEvent::TextDelta {
+                                delta: text.to_string(),
+                            });
+                        }
                     }
                     "thinking_delta" => {
                         if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
-                            && !thinking.is_empty() {
-                                events.push(AssistantEvent::ThinkingDelta {
-                                    delta: thinking.to_string(),
-                                });
-                            }
+                            && !thinking.is_empty()
+                        {
+                            events.push(AssistantEvent::ThinkingDelta {
+                                delta: thinking.to_string(),
+                            });
+                        }
                     }
                     "input_json_delta" => {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
@@ -497,10 +504,7 @@ impl AnthropicDecoder {
                 }
             }
             "message_delta" => {
-                if let Some(reason) = value
-                    .pointer("/delta/stop_reason")
-                    .and_then(Value::as_str)
-                {
+                if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     self.stop_reason = Some(map_stop_reason(reason));
                 }
                 if let Some(usage) = value.get("usage") {
@@ -530,7 +534,10 @@ impl AnthropicDecoder {
 }
 
 fn index_of(value: &Value) -> usize {
-    value.get("index").and_then(Value::as_u64).unwrap_or_default() as usize
+    value
+        .get("index")
+        .and_then(Value::as_u64)
+        .unwrap_or_default() as usize
 }
 
 fn string_of(value: &Value, name: &str) -> String {
@@ -542,12 +549,7 @@ fn string_of(value: &Value, name: &str) -> String {
 }
 
 fn parse_usage(value: &Value) -> Usage {
-    let count = |name: &str| {
-        value
-            .get(name)
-            .and_then(Value::as_u64)
-            .unwrap_or_default()
-    };
+    let count = |name: &str| value.get(name).and_then(Value::as_u64).unwrap_or_default();
     Usage {
         input: count("input_tokens"),
         output: count("output_tokens"),

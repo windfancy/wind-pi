@@ -177,13 +177,16 @@ mod tests {
 
     impl Approval for CountingPanel {
         fn ask(&self, _request: &ApprovalRequest<'_>) -> Decision {
-            self.calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.decision
         }
     }
 
-    fn gate<'a>(policy: &'a Ceiling, grants: &'a dyn Grants, approval: Option<&'a dyn Approval>) -> Gate<'a> {
+    fn gate<'a>(
+        policy: &'a Ceiling,
+        grants: &'a dyn Grants,
+        approval: Option<&'a dyn Approval>,
+    ) -> Gate<'a> {
         Gate::new(policy, grants, approval)
     }
 

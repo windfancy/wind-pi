@@ -239,8 +239,14 @@ mod tests {
         assert!(loaded.failed.is_empty());
         assert_eq!(registry.resolve("tool").unwrap().id, "git-guard");
         let calls = recorder.calls.lock().expect("calls").clone();
-        assert!(calls.contains(&"tool/tool-summary".to_string()), "{calls:?}");
-        assert!(calls.contains(&"hook/hook-priority".to_string()), "{calls:?}");
+        assert!(
+            calls.contains(&"tool/tool-summary".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&"hook/hook-priority".to_string()),
+            "{calls:?}"
+        );
     }
 
     #[test]
@@ -279,7 +285,10 @@ mod tests {
             &mut registry,
             "broken",
             recorder,
-            vec![registration("tool", "1.0.0"), registration("store", "1.0.0")],
+            vec![
+                registration("tool", "1.0.0"),
+                registration("store", "1.0.0"),
+            ],
         )
         .expect("load");
         assert_eq!(

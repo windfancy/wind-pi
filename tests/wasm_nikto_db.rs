@@ -65,12 +65,8 @@ async fn nikto_db_matches_code_and_body() {
         read_roots: vec![db.clone()],
         ..Scope::default()
     };
-    let registry = ToolRegistry::new(load_components(
-        &components,
-        work_dir(),
-        &scope,
-    ))
-    .with_risk_limit(RiskLevel::High);
+    let registry = ToolRegistry::new(load_components(&components, work_dir(), &scope))
+        .with_risk_limit(RiskLevel::High);
     let port = spawn_server();
     let context = ToolContext::new(".");
     let target = format!("http://127.0.0.1:{port}/");
@@ -91,7 +87,10 @@ async fn nikto_db_matches_code_and_body() {
     assert!(!first.is_error, "{}", first.text);
     let first_details = first.details.as_ref().expect("job details");
     let job_id = find_job_id(first_details).expect("job id");
-    assert!(first_details.to_string().contains("mock admin entry") || first_details.to_string().contains("running"));
+    assert!(
+        first_details.to_string().contains("mock admin entry")
+            || first_details.to_string().contains("running")
+    );
 
     let resumed = registry
         .execute(

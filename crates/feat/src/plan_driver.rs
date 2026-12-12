@@ -52,8 +52,14 @@ impl DelegatePlanDriver {
     pub fn new(
         snapshot_fn: impl Fn() -> Option<Result<Plan, String>> + Send + Sync + 'static,
         record_fn: impl Fn(&Plan, &str) -> Result<(), String> + Send + Sync + 'static,
-        verdict_fn: impl Fn(&wind_pi_base::plan::PlanVerdict) -> Result<(), String> + Send + Sync + 'static,
-        outcome_fn: impl Fn(&wind_pi_base::plan::GoalOutcome) -> Result<(), String> + Send + Sync + 'static,
+        verdict_fn: impl Fn(&wind_pi_base::plan::PlanVerdict) -> Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+        outcome_fn: impl Fn(&wind_pi_base::plan::GoalOutcome) -> Result<(), String>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self {
             snapshot_fn: Box::new(snapshot_fn),
@@ -96,9 +102,15 @@ pub enum DriverDecision {
     /// Keep running turns; the plan has more ready nodes.
     Continue,
     /// Every node settled; the caller may now ask the goal loop to judge.
-    AllDone { verdict: wind_pi_base::plan::PlanVerdict },
+    AllDone {
+        verdict: wind_pi_base::plan::PlanVerdict,
+    },
     /// A high-risk step needs a human decision before continuing.
-    NeedApproval { node_id: String, tool: String, risk: String },
+    NeedApproval {
+        node_id: String,
+        tool: String,
+        risk: String,
+    },
 }
 
 /// Drives plan nodes from turn boundaries without depending on session,
@@ -112,10 +124,7 @@ pub struct PlanDriver {
 }
 
 impl PlanDriver {
-    pub fn new(
-        port: Arc<dyn PlanDriverPort>,
-        verifier: Arc<dyn VerifierPort>,
-    ) -> Self {
+    pub fn new(port: Arc<dyn PlanDriverPort>, verifier: Arc<dyn VerifierPort>) -> Self {
         let plan = match port.snapshot() {
             Some(Ok(plan)) => Some(plan),
             Some(Err(error)) => {
@@ -154,7 +163,9 @@ impl PlanDriver {
             .map(|hint| format!(" Suggested tool: {hint}."))
             .unwrap_or_default();
         let proof = match &node.acceptance {
-            Some(_) => " This step is verified objectively; a claim alone is not enough.".to_string(),
+            Some(_) => {
+                " This step is verified objectively; a claim alone is not enough.".to_string()
+            }
             None => String::new(),
         };
         format!(
@@ -176,7 +187,10 @@ impl PlanDriver {
             .map(|node| node.id.clone());
 
         if let Some(id) = running {
-            let kind = plan.node(&id).map(|node| node.kind).unwrap_or(NodeKind::Step);
+            let kind = plan
+                .node(&id)
+                .map(|node| node.kind)
+                .unwrap_or(NodeKind::Step);
             if kind == NodeKind::Check {
                 let acceptance = plan
                     .node(&id)
@@ -195,7 +209,9 @@ impl PlanDriver {
                 } else {
                     plan.fail(&id, format!("check failed: {}", evidence.detail));
                 }
-            } else if outcome.tool_errors > 0 || matches!(outcome.stop_reason, StopReason::Error | StopReason::Aborted) {
+            } else if outcome.tool_errors > 0
+                || matches!(outcome.stop_reason, StopReason::Error | StopReason::Aborted)
+            {
                 plan.fail(&id, format!("step failed: {}", outcome.assistant_text));
             } else {
                 plan.complete(&id, summary(outcome.assistant_text));
@@ -203,7 +219,11 @@ impl PlanDriver {
             let _ = self.port.record(plan, &id);
         }
 
-        if plan.nodes.iter().any(|node| node.status == NodeStatus::Blocked) {
+        if plan
+            .nodes
+            .iter()
+            .any(|node| node.status == NodeStatus::Blocked)
+        {
             // A blocked node is expressed by the caller through the approval
             // channel; the driver surfaces the first one for the loop to gate.
             if let Some(node) = plan.nodes.iter().find(|n| n.status == NodeStatus::Blocked) {
@@ -328,7 +348,10 @@ mod tests {
         fn record_verdict(&self, _verdict: &wind_pi_base::plan::PlanVerdict) -> Result<(), String> {
             Ok(())
         }
-        fn record_goal_outcome(&self, _outcome: &wind_pi_base::plan::GoalOutcome) -> Result<(), String> {
+        fn record_goal_outcome(
+            &self,
+            _outcome: &wind_pi_base::plan::GoalOutcome,
+        ) -> Result<(), String> {
             Ok(())
         }
     }
@@ -374,13 +397,20 @@ mod tests {
             DriverDecision::AllDone { verdict } => assert_eq!(verdict.total, 1),
             other => panic!("expected AllDone, got {other:?}"),
         }
-        assert_eq!(port.records.lock().unwrap().len(), 2, "start and complete recorded");
+        assert_eq!(
+            port.records.lock().unwrap().len(),
+            2,
+            "start and complete recorded"
+        );
     }
 
     #[tokio::test]
     async fn a_check_uses_objective_evidence() {
         let mut check = node("c", NodeKind::Check);
-        check.acceptance = Some(Acceptance::Artifact { path: "x".into(), min_bytes: None });
+        check.acceptance = Some(Acceptance::Artifact {
+            path: "x".into(),
+            min_bytes: None,
+        });
         let plan = Plan::new("o", vec![check]);
         let port = Arc::new(FakePort {
             plan: Mutex::new(Some(plan)),
@@ -390,6 +420,9 @@ mod tests {
         driver.begin_turn();
         let _ = driver.end_turn(outcome(StopReason::Stop, 0)).await.unwrap();
         assert!(driver.plan().unwrap().node("c").unwrap().verdict.is_some());
-        assert_eq!(driver.plan().unwrap().node("c").unwrap().status, NodeStatus::Done);
+        assert_eq!(
+            driver.plan().unwrap().node("c").unwrap().status,
+            NodeStatus::Done
+        );
     }
 }

@@ -10,11 +10,11 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use crate::ai::ChatRequest;
 use crate::ai::Provider;
+use crate::ai::event::AssistantEvent;
 use crate::ai::retry;
 use crate::ai::sse;
-use crate::ai::ChatRequest;
-use crate::ai::event::AssistantEvent;
 use crate::ai::types::{Content, Message, Model, StopReason, Usage};
 
 /// A stream that produces no bytes for this long is treated as dead.
@@ -56,8 +56,9 @@ impl Provider for OpenAiProvider {
         &self,
         model: &Model,
         request: ChatRequest<'_>,
-    ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>> + Send + 'static
-    {
+    ) -> impl Future<Output = Result<tokio::sync::mpsc::UnboundedReceiver<AssistantEvent>>>
+    + Send
+    + 'static {
         // Build the wire body while the transcript is borrowed; the task below
         // then owns only plain data.
         let body = build_request_body(model, &request);
@@ -138,19 +139,20 @@ async fn send_request_once(
     let mut compatibility_retry = false;
     let mut attempt = 0u32;
     loop {
-        let response = match retry::send_once(|| client.post(url).bearer_auth(api_key).json(&body)).await {
-            Ok(response) => response,
-            Err(error) => {
-                // A connection failure or a silent endpoint is worth another
-                // attempt; the body (if any) never arrived, so nothing is lost.
-                if attempt + 1 < retry::MAX_ATTEMPTS {
-                    tokio::time::sleep(retry::delay(attempt, None)).await;
-                    attempt += 1;
-                    continue;
+        let response =
+            match retry::send_once(|| client.post(url).bearer_auth(api_key).json(&body)).await {
+                Ok(response) => response,
+                Err(error) => {
+                    // A connection failure or a silent endpoint is worth another
+                    // attempt; the body (if any) never arrived, so nothing is lost.
+                    if attempt + 1 < retry::MAX_ATTEMPTS {
+                        tokio::time::sleep(retry::delay(attempt, None)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -386,9 +388,10 @@ fn compatibility_body(body: &Value) -> Value {
 /// Shows the provider's error message instead of the whole JSON envelope.
 pub(crate) fn format_error_body(body: &str) -> String {
     if let Ok(value) = serde_json::from_str::<Value>(body)
-        && let Some(message) = value.pointer("/error/message").and_then(Value::as_str) {
-            return clamp_text(message, 2000);
-        }
+        && let Some(message) = value.pointer("/error/message").and_then(Value::as_str)
+    {
+        return clamp_text(message, 2000);
+    }
     clamp_text(body, 2000)
 }
 
@@ -524,28 +527,34 @@ impl StreamDecoder {
         };
 
         if let Some(text) = delta.get("content").and_then(Value::as_str)
-            && !text.is_empty() {
-                events.push(AssistantEvent::TextDelta {
-                    delta: text.to_string(),
-                });
-            }
+            && !text.is_empty()
+        {
+            events.push(AssistantEvent::TextDelta {
+                delta: text.to_string(),
+            });
+        }
         if let Some(thinking) = delta.get("reasoning_content").and_then(Value::as_str)
-            && !thinking.is_empty() {
-                events.push(AssistantEvent::ThinkingDelta {
-                    delta: thinking.to_string(),
-                });
-            }
+            && !thinking.is_empty()
+        {
+            events.push(AssistantEvent::ThinkingDelta {
+                delta: thinking.to_string(),
+            });
+        }
 
         let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) else {
             return events;
         };
         for call in calls {
-            let index = call.get("index").and_then(Value::as_u64).unwrap_or_default() as usize;
+            let index = call
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or_default() as usize;
             let pending = self.tool_calls.entry(index).or_default();
             if let Some(id) = call.get("id").and_then(Value::as_str)
-                && !id.is_empty() {
-                    pending.id = id.to_string();
-                }
+                && !id.is_empty()
+            {
+                pending.id = id.to_string();
+            }
             let mut argument_delta = None;
             if let Some(function) = call.get("function") {
                 if let Some(name) = function.get("name").and_then(Value::as_str) {
@@ -745,7 +754,10 @@ mod tests {
             messages: &messages,
             tools: &tools,
         };
-        let body = build_request_body(&test_model("https://api.openai.com/v1", "gpt-4o-mini"), &request);
+        let body = build_request_body(
+            &test_model("https://api.openai.com/v1", "gpt-4o-mini"),
+            &request,
+        );
         let wire = body["messages"].as_array().unwrap();
         assert_eq!(wire.len(), 4);
         assert_eq!(wire[0]["role"], "system");
@@ -778,7 +790,10 @@ mod tests {
             messages: &messages,
             tools: &tools,
         };
-        let body = build_request_body(&test_model("https://api.deepseek.com/v1", "deepseek-reasoner"), &request);
+        let body = build_request_body(
+            &test_model("https://api.deepseek.com/v1", "deepseek-reasoner"),
+            &request,
+        );
         assert_eq!(body["messages"][1]["reasoning_content"], "plan");
     }
 

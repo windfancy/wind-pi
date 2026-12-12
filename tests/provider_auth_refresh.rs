@@ -51,7 +51,13 @@ fn authorization_header(request: &str) -> String {
     request
         .lines()
         .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
-        .map(|line| line.split_once(':').expect("a header has a colon").1.trim().to_string())
+        .map(|line| {
+            line.split_once(':')
+                .expect("a header has a colon")
+                .1
+                .trim()
+                .to_string()
+        })
         .unwrap_or_default()
 }
 

@@ -81,14 +81,20 @@ fn assert_no_imports(dir: &Path, forbidden: &[&str]) {
 /// way around.
 #[test]
 fn the_store_layer_does_not_reference_the_interface() {
-    assert_no_imports(&manifest_dir().join("crates/base/src/session"), &["tui", "cli"]);
+    assert_no_imports(
+        &manifest_dir().join("crates/base/src/session"),
+        &["tui", "cli"],
+    );
 }
 
 /// Tools are what the interface and the loop run; neither may be a dependency
 /// of a tool implementation.
 #[test]
 fn tools_do_not_reference_the_interface() {
-    assert_no_imports(&manifest_dir().join("crates/base/src/tools"), &["tui", "cli"]);
+    assert_no_imports(
+        &manifest_dir().join("crates/base/src/tools"),
+        &["tui", "cli"],
+    );
 }
 
 /// The agent loop may know the tool contract, not the tool implementations.
@@ -118,9 +124,7 @@ fn the_agent_loop_depends_only_on_tool_contracts() {
             };
             let rest = rest.trim_start_matches('{').trim();
             for name in rest.split(',').map(str::trim) {
-                let name = name
-                    .trim_end_matches(['}', ';'])
-                    .trim();
+                let name = name.trim_end_matches(['}', ';']).trim();
                 if name.is_empty() {
                     continue;
                 }
@@ -180,8 +184,10 @@ fn the_kernel_crate_has_no_io_and_no_business_modules() {
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
-            .join("
-");
+            .join(
+                "
+",
+            );
         for forbidden in [
             "std::fs",
             "std::process",
@@ -216,7 +222,11 @@ fn the_kernel_crate_has_no_io_and_no_business_modules() {
 /// let the two drift while the snapshot test still passes.
 #[test]
 fn the_ports_live_in_the_kernel_crate() {
-    assert!(manifest_dir().join("crates/kern/src/ports/mod.rs").is_file());
+    assert!(
+        manifest_dir()
+            .join("crates/kern/src/ports/mod.rs")
+            .is_file()
+    );
     assert!(!manifest_dir().join("src/ports").exists());
     let lib = read(&manifest_dir().join("src/lib.rs"));
     assert!(

@@ -8,9 +8,9 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use wind_pi_kern::ports::renderer::View;
 use crate::renderers::default_renderers;
 use crate::tui::theme::Theme;
+use wind_pi_kern::ports::renderer::View;
 
 /// Renders Markdown as styled lines through the active renderer set.
 pub fn render(text: &str, theme: &Theme) -> Vec<Line<'static>> {
@@ -95,7 +95,11 @@ mod tests {
         );
         let added = lines
             .iter()
-            .find(|line| line.spans.iter().any(|span| span.content.contains("+added")))
+            .find(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.content.contains("+added"))
+            })
             .expect("added diff line");
         assert_eq!(added.spans[0].style.fg, Some(theme.diff_add));
     }

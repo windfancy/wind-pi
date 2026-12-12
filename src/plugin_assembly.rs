@@ -6,10 +6,11 @@
 
 use std::sync::Arc;
 
-use wind_pi_base::session::{SessionHeader as BaseHeader, SessionStore};
 use wind_pi_base::session::store::InstanceRow;
+use wind_pi_base::session::{SessionHeader as BaseHeader, SessionStore};
 use wind_pi_feat::budget;
-use wind_pi_feat::reflect::{self, Reflect, Reflector, ReflectPolicy, Tried};
+use wind_pi_feat::reflect::{self, Reflect, ReflectPolicy, Reflector, Tried};
+use wind_pi_kern::assembly::{ComponentSpec, Manifest};
 use wind_pi_kern::ports::budget::{BudgetAction, BudgetPort, BudgetState};
 use wind_pi_kern::ports::reflector::{ReflectorPort, TurnFacts, Verdict};
 use wind_pi_kern::ports::store::{
@@ -17,7 +18,6 @@ use wind_pi_kern::ports::store::{
     StorePort,
 };
 use wind_pi_kern::{Extension, Registry, Slot};
-use wind_pi_kern::assembly::{ComponentSpec, Manifest};
 
 use crate::settings::Settings;
 
@@ -34,7 +34,9 @@ impl Extension for BuiltinExtension {
         payload: &str,
     ) -> Result<String, String> {
         let _ = (handle, method, payload);
-        Err(format!("builtin face {kind} is reached through its typed port"))
+        Err(format!(
+            "builtin face {kind} is reached through its typed port"
+        ))
     }
 }
 
@@ -107,13 +109,21 @@ impl StorePort for BuiltinStore {
             .map_err(to_store_error)
     }
 
-    fn set_leaf(&self, id: &str, leaf: Option<&str>, expect_version: u64) -> Result<u64, StoreError> {
+    fn set_leaf(
+        &self,
+        id: &str,
+        leaf: Option<&str>,
+        expect_version: u64,
+    ) -> Result<u64, StoreError> {
         self.inner
             .set_leaf(&id.to_string(), leaf, expect_version)
             .map_err(to_store_error)
     }
 
-    fn list(&self, cwd: &str) -> Result<Vec<wind_pi_kern::ports::store::SessionSummary>, StoreError> {
+    fn list(
+        &self,
+        cwd: &str,
+    ) -> Result<Vec<wind_pi_kern::ports::store::SessionSummary>, StoreError> {
         Ok(self
             .inner
             .list(cwd)
@@ -216,7 +226,12 @@ use wind_pi_kern::ports::compactor::{CompactRequest, CompactorPort, SummarizeFut
 use wind_pi_kern::ports::planner::{Objective, PlanFuture, PlannerPort};
 
 /// One-shot text answer from a provider, used by both async faces.
-async fn ask<P: Provider>(provider: &P, model: &AiModel, system: &'static str, prompt: String) -> Result<String, String> {
+async fn ask<P: Provider>(
+    provider: &P,
+    model: &AiModel,
+    system: &'static str,
+    prompt: String,
+) -> Result<String, String> {
     let messages = vec![AiMessage::User {
         content: prompt,
         images: Vec::new(),
@@ -224,7 +239,14 @@ async fn ask<P: Provider>(provider: &P, model: &AiModel, system: &'static str, p
     }];
     let tools = Vec::new();
     let mut events = provider
-        .stream(model, ChatRequest { system_prompt: system, messages: &messages, tools: &tools })
+        .stream(
+            model,
+            ChatRequest {
+                system_prompt: system,
+                messages: &messages,
+                tools: &tools,
+            },
+        )
         .await
         .map_err(|error| format!("{error:#}"))?;
     let mut text = String::new();
@@ -311,15 +333,17 @@ impl PlannerPort for BuiltinPlanner {
 
 // ------------------------------------------------------------------ hook/command
 
-use wind_pi_kern::ports::hook::{HookEvent, HookFuture, HookPort, HookVerdict};
 use wind_pi_kern::ports::command::{CommandOutcome, CommandPort, CommandSpec, RunFuture};
+use wind_pi_kern::ports::hook::{HookEvent, HookFuture, HookPort, HookVerdict};
 
 /// The default hook: allows everything. Installed so a face always resolves;
 /// external hooks with higher priority run in front of it.
 pub struct AllowAllHook;
 
 impl HookPort for AllowAllHook {
-    fn priority(&self) -> u32 { 0 }
+    fn priority(&self) -> u32 {
+        0
+    }
     fn on_event<'a>(&'a self, _event: &'a HookEvent) -> HookFuture<'a> {
         Box::pin(async { HookVerdict::Allow })
     }
@@ -327,10 +351,7 @@ impl HookPort for AllowAllHook {
 
 /// Runs installed hook faces by priority and applies the first deciding
 /// verdict. `Modify` returns the rewritten payload for the caller to use.
-pub async fn run_hooks(
-    faces: &wind_pi_kern::Registry,
-    event: HookEvent,
-) -> Result<String, String> {
+pub async fn run_hooks(faces: &wind_pi_kern::Registry, event: HookEvent) -> Result<String, String> {
     let mut payload = match &event {
         HookEvent::ToolCall(text)
         | HookEvent::ToolResult(text)
@@ -360,8 +381,23 @@ pub struct BuiltinCommands {
 impl BuiltinCommands {
     pub fn bindable() -> Self {
         let names = [
-            "help", "plan", "instances", "tree", "tools", "components", "memory", "skills",
-            "compact", "new", "resume", "reload", "fork", "clone", "share", "trust", "hotkeys",
+            "help",
+            "plan",
+            "instances",
+            "tree",
+            "tools",
+            "components",
+            "memory",
+            "skills",
+            "compact",
+            "new",
+            "resume",
+            "reload",
+            "fork",
+            "clone",
+            "share",
+            "trust",
+            "hotkeys",
             "quit",
         ];
         Self {
@@ -377,7 +413,9 @@ impl BuiltinCommands {
 }
 
 impl CommandPort for BuiltinCommands {
-    fn list(&self) -> Vec<CommandSpec> { self.specs.clone() }
+    fn list(&self) -> Vec<CommandSpec> {
+        self.specs.clone()
+    }
     fn run<'a>(&'a self, name: &'a str, _args: &'a str) -> RunFuture<'a> {
         Box::pin(async move {
             if self.specs.iter().any(|spec| spec.name == name) {
@@ -534,7 +572,8 @@ pub fn build_registry_with(
     // compactor
     let compactor_id = chosen("compactor");
     if compactor_id == "builtin.compactor" {
-        let port: Arc<dyn CompactorPort> = Arc::new(BuiltinCompactor::new(provider.clone(), model.clone()));
+        let port: Arc<dyn CompactorPort> =
+            Arc::new(BuiltinCompactor::new(provider.clone(), model.clone()));
         install_typed(&mut registry, "compactor", &compactor_id, port);
     } else if let Some(path) = compactor_id.strip_prefix("wasm:") {
         match wind_pi_host::wasm::faces::load_compactor_slot(std::path::Path::new(path), 10) {
@@ -597,7 +636,12 @@ pub async fn plan_via_face(
     objective: &str,
 ) -> Option<Result<String, String>> {
     let port = faces.resolve_typed_arc::<dyn PlannerPort>("planner")?;
-    Some(port.plan(&Objective { text: objective.to_string() }).await)
+    Some(
+        port.plan(&Objective {
+            text: objective.to_string(),
+        })
+        .await,
+    )
 }
 
 /// Generates a compaction summary through the compactor face when installed.
@@ -606,7 +650,12 @@ pub async fn summarize_via_face(
     transcript: &str,
 ) -> Option<Result<String, String>> {
     let port = faces.resolve_typed_arc::<dyn CompactorPort>("compactor")?;
-    Some(port.summarize(&CompactRequest { summary: transcript.to_string() }).await)
+    Some(
+        port.summarize(&CompactRequest {
+            summary: transcript.to_string(),
+        })
+        .await,
+    )
 }
 
 /// Converts the generic `faces` setting into the kernel manifest. The kernel
@@ -656,7 +705,10 @@ mod tests {
             budget_tokens: 0,
             wound_down: false,
         };
-        assert_eq!(port.check(&base), BudgetAction::WindDown(budget::WIND_DOWN_NOTE.to_string()));
+        assert_eq!(
+            port.check(&base),
+            BudgetAction::WindDown(budget::WIND_DOWN_NOTE.to_string())
+        );
         let mut wound = base;
         wound.wound_down = true;
         assert!(matches!(port.check(&wound), BudgetAction::Stop(_)));
@@ -694,13 +746,17 @@ mod tests {
         install_typed(&mut registry, "command", "builtin.command", command);
 
         let rt = Runtime::new().unwrap();
-        let payload = rt.block_on(run_hooks(
-            &registry,
-            HookEvent::BeforeRequest("{}".to_string()),
-        )).unwrap();
+        let payload = rt
+            .block_on(run_hooks(
+                &registry,
+                HookEvent::BeforeRequest("{}".to_string()),
+            ))
+            .unwrap();
         assert_eq!(payload, "{}");
 
-        let cmd = registry.resolve_typed::<dyn CommandPort>("command").unwrap();
+        let cmd = registry
+            .resolve_typed::<dyn CommandPort>("command")
+            .unwrap();
         assert!(cmd.list().iter().any(|spec| spec.name == "plan"));
         assert!(matches!(
             rt.block_on(cmd.run("nope", "")),
@@ -710,7 +766,13 @@ mod tests {
 
     struct ExternalBudget(u32);
     impl Extension for ExternalBudget {
-        fn invoke(&self, _kind: &str, _handle: u32, _method: &str, _payload: &str) -> Result<String, String> {
+        fn invoke(
+            &self,
+            _kind: &str,
+            _handle: u32,
+            _method: &str,
+            _payload: &str,
+        ) -> Result<String, String> {
             Ok("external".to_string())
         }
     }
@@ -764,8 +826,7 @@ mod tests {
         let asset = |name: &str| {
             format!(
                 "wasm:{}",
-                concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/")
-                    .to_string()
+                concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/").to_string()
                     + "wt."
                     + name
                     + ".wasm"
@@ -802,7 +863,10 @@ mod tests {
             tool_calls: 0,
             tried: Vec::new(),
         };
-        assert_eq!(reflector.after_turn(&facts), Verdict::Retry("continue".to_string()));
+        assert_eq!(
+            reflector.after_turn(&facts),
+            Verdict::Retry("continue".to_string())
+        );
 
         let context = built
             .registry
@@ -826,19 +890,25 @@ mod tests {
             .resolve_typed::<dyn HookPort>("hook")
             .expect("hook face");
         let outcome = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(hook.on_event(&wind_pi_kern::ports::hook::HookEvent::BeforeRequest(
-                        "DENY-ME".to_string(),
-                    )))
-            })
-            .join()
-            .unwrap()
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(hook.on_event(
+                            &wind_pi_kern::ports::hook::HookEvent::BeforeRequest(
+                                "DENY-ME".to_string(),
+                            ),
+                        ))
+                })
+                .join()
+                .unwrap()
         });
-        assert!(matches!(outcome, wind_pi_kern::ports::hook::HookVerdict::Deny(_)));
+        assert!(matches!(
+            outcome,
+            wind_pi_kern::ports::hook::HookVerdict::Deny(_)
+        ));
     }
 
     #[test]
@@ -971,8 +1041,7 @@ mod tests {
         use wind_pi_base::settings::Settings;
         let path = format!(
             "wasm:{}",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/").to_string()
-                + "wt.store-plugin.wasm"
+            concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/").to_string() + "wt.store-plugin.wasm"
         );
         let settings = Settings {
             faces: Some([("store".to_string(), path.clone())].into_iter().collect()),
@@ -1000,7 +1069,9 @@ mod tests {
             leaf_id: None,
         };
         use wind_pi_base::session::store::SessionStore as _;
-        sessions.create(&header).expect("create through the session path");
+        sessions
+            .create(&header)
+            .expect("create through the session path");
 
         // The registry answers from the same instance, so it sees the session.
         let face = built
@@ -1062,7 +1133,12 @@ mod tests {
         ) -> anyhow::Result<u64> {
             Ok(0)
         }
-        fn set_leaf(&self, _id: &String, _leaf: Option<&str>, _expect_version: u64) -> anyhow::Result<u64> {
+        fn set_leaf(
+            &self,
+            _id: &String,
+            _leaf: Option<&str>,
+            _expect_version: u64,
+        ) -> anyhow::Result<u64> {
             Ok(0)
         }
         fn list(&self, _cwd: &str) -> anyhow::Result<Vec<wind_pi_base::session::SessionSummary>> {
@@ -1104,7 +1180,10 @@ mod tests {
             budget_tokens: 0,
             wound_down: false,
         };
-        assert_eq!(port.check(&state), BudgetAction::Stop("external 7".to_string()));
+        assert_eq!(
+            port.check(&state),
+            BudgetAction::Stop("external 7".to_string())
+        );
 
         registry.fail_face("budget", "wt.policy", "probe failed");
         let fallback = registry.resolve_typed::<dyn BudgetPort>("budget").unwrap();
@@ -1128,6 +1207,10 @@ mod tests {
             wound_down: false,
         };
         assert_eq!(port.check(&state), BudgetAction::Continue);
-        assert!(registry.resolve_typed::<dyn ReflectorPort>("budget").is_none());
+        assert!(
+            registry
+                .resolve_typed::<dyn ReflectorPort>("budget")
+                .is_none()
+        );
     }
 }

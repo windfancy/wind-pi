@@ -41,7 +41,8 @@ fn entry(id: &str) -> SessionEntry {
 fn temp_dir(name: &str) -> PathBuf {
     // Cargo gives integration tests a writable directory inside `target/`;
     // the ambient TMP may be unwritable or on another volume.
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("wind-pi-{name}-{}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("wind-pi-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -105,7 +106,12 @@ fn child_writes_are_not_lost_across_eight_processes() {
         let binary = binary.clone();
         running.push(std::thread::spawn(move || {
             let output = Command::new(&binary)
-                .args(["--exact", "child_appends", "--nocapture", "--test-threads=1"])
+                .args([
+                    "--exact",
+                    "child_appends",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
                 .env(CHILD_ENV, spec)
                 .output()
                 .expect("could not start the child");
@@ -124,8 +130,11 @@ fn child_writes_are_not_lost_across_eight_processes() {
     let loaded = SqliteStore::open(&db).unwrap().load(&id).unwrap();
     assert_eq!(loaded.entries.len(), children * per_child);
     assert_eq!(loaded.version, (children * per_child) as u64);
-    let unique: std::collections::HashSet<&str> =
-        loaded.entries.iter().map(|entry| entry.id.as_str()).collect();
+    let unique: std::collections::HashSet<&str> = loaded
+        .entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
     assert_eq!(unique.len(), children * per_child);
     let _ = std::fs::remove_dir_all(&dir);
 }

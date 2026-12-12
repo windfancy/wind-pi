@@ -206,9 +206,13 @@ impl SessionStore for JsonlStore {
             if header.cwd != cwd {
                 continue;
             }
-            let branch = branch_of(&entries, header.leaf_id.as_deref().or_else(|| {
-                entries.last().map(|entry| entry.id.as_str())
-            }));
+            let branch = branch_of(
+                &entries,
+                header
+                    .leaf_id
+                    .as_deref()
+                    .or_else(|| entries.last().map(|entry| entry.id.as_str())),
+            );
             let label = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -266,16 +270,15 @@ impl SessionStore for JsonlStore {
 
     fn export_jsonl(&self, id: &SessionId) -> Result<String> {
         let path = self.resolve(id)?;
-        std::fs::read_to_string(&path)
-            .with_context(|| format!("could not read {}", path.display()))
+        std::fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{EntryData, SESSION_VERSION};
     use crate::session::store::StoreError;
+    use crate::session::{EntryData, SESSION_VERSION};
 
     fn header(id: &str, cwd: &str) -> SessionHeader {
         SessionHeader {
@@ -346,7 +349,10 @@ mod tests {
             Some("e1".to_string())
         );
         store.set_leaf(&id, None, 0).unwrap();
-        assert_eq!(JsonlStore::new(&dir).load(&id).unwrap().header.leaf_id, None);
+        assert_eq!(
+            JsonlStore::new(&dir).load(&id).unwrap().header.leaf_id,
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -372,7 +378,10 @@ mod tests {
         assert_eq!(store.find("/work", &stem[..10]).unwrap(), id);
         // Pickers hand back the full path; `load` only resolves ids, so `find`
         // is the one place a path can be turned into an id.
-        assert_eq!(store.find("/work", file_name.to_str().unwrap()).unwrap(), id);
+        assert_eq!(
+            store.find("/work", file_name.to_str().unwrap()).unwrap(),
+            id
+        );
         assert!(store.find("/work", "nope").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -14,11 +14,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::types::ToolSpec;
 use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_tail,
 };
 use crate::tools::{Tool, ToolContext, ToolFuture, ToolOutput, parse_arguments};
+use crate::types::ToolSpec;
 
 /// Larger timeouts overflow `Duration` and are almost certainly a mistake.
 const MAX_TIMEOUT_SECONDS: f64 = 86_400.0;
@@ -85,7 +85,11 @@ impl Tool for BashTool {
 }
 
 #[cfg(test)]
-async fn run_bash(shell: &Shell, args: &BashArguments, context: &ToolContext) -> Result<ToolOutput> {
+async fn run_bash(
+    shell: &Shell,
+    args: &BashArguments,
+    context: &ToolContext,
+) -> Result<ToolOutput> {
     run_shell(shell, &args.command, args.timeout, context).await
 }
 
@@ -100,9 +104,10 @@ pub(crate) async fn run_shell(
         bail!("command must not be empty");
     }
     if let Some(timeout) = timeout
-        && !(timeout > 0.0 && timeout <= MAX_TIMEOUT_SECONDS) {
-            bail!("timeout must be between 0 and {MAX_TIMEOUT_SECONDS} seconds");
-        }
+        && !(timeout > 0.0 && timeout <= MAX_TIMEOUT_SECONDS)
+    {
+        bail!("timeout must be between 0 and {MAX_TIMEOUT_SECONDS} seconds");
+    }
 
     let mut command = Command::new(&shell.program);
     command
@@ -134,22 +139,27 @@ pub(crate) async fn run_shell(
     };
 
     let status = match timeout {
-        Some(seconds) => match tokio::time::timeout(Duration::from_secs_f64(seconds), execution).await {
-            Ok(status) => status?,
-            Err(_) => {
-                guard.kill();
-                let output = collect(&stdout_buffer, &stderr_buffer).await;
-                let (content, truncated) = format_output(&output);
-                let message = append_status(
-                    &content,
-                    &format!("Command timed out after {} seconds", format_seconds(seconds)),
-                );
-                return Ok(ToolOutput::error(message).with_details(json!({
-                    "timed_out": true,
-                    "truncated": truncated,
-                })));
+        Some(seconds) => {
+            match tokio::time::timeout(Duration::from_secs_f64(seconds), execution).await {
+                Ok(status) => status?,
+                Err(_) => {
+                    guard.kill();
+                    let output = collect(&stdout_buffer, &stderr_buffer).await;
+                    let (content, truncated) = format_output(&output);
+                    let message = append_status(
+                        &content,
+                        &format!(
+                            "Command timed out after {} seconds",
+                            format_seconds(seconds)
+                        ),
+                    );
+                    return Ok(ToolOutput::error(message).with_details(json!({
+                        "timed_out": true,
+                        "truncated": truncated,
+                    })));
+                }
             }
-        },
+        }
         None => execution.await?,
     };
 
@@ -161,10 +171,12 @@ pub(crate) async fn run_shell(
             Some(code) => format!("Command exited with code {code}"),
             None => "Command terminated by a signal".to_string(),
         };
-        return Ok(ToolOutput::error(append_status(&content, &status_text)).with_details(json!({
-            "exit_code": exit_code,
-            "truncated": truncated,
-        })));
+        return Ok(
+            ToolOutput::error(append_status(&content, &status_text)).with_details(json!({
+                "exit_code": exit_code,
+                "truncated": truncated,
+            })),
+        );
     }
     Ok(ToolOutput::ok(content).with_details(json!({
         "exit_code": exit_code,
@@ -246,10 +258,7 @@ fn format_output(output: &str) -> (String, bool) {
         "[Showing last {} of {} lines{size_note}.]",
         truncation.output_lines, truncation.total_lines
     );
-    (
-        append_status(&truncation.content, &notice),
-        true,
-    )
+    (append_status(&truncation.content, &notice), true)
 }
 
 fn append_status(text: &str, status: &str) -> String {
@@ -390,7 +399,8 @@ fn detect_shell() -> Shell {
                 .filter(|value| !value.trim().is_empty())
             {
                 return shell_for(&program);
-            }            #[cfg(windows)]
+            }
+            #[cfg(windows)]
             {
                 if let Some(bash) = find_bash().filter(|bash| bash_usable(bash)) {
                     return shell_for(&bash);

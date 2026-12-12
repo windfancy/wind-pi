@@ -19,8 +19,7 @@ fn criterion_spec_json_parses() {
 #[test]
 fn analysis_with_criteria_parses() {
     let json = r#"{"restated":"x","constraints":[],"definition_of_done":["tests pass"],"risks":[],"criteria":[{"text":"tests pass","acceptance":{"kind":"artifact","path":"out"}}]}"#;
-    let analysis: ObjectiveAnalysis =
-        serde_json::from_str(json).expect("analysis parses");
+    let analysis: ObjectiveAnalysis = serde_json::from_str(json).expect("analysis parses");
     assert_eq!(analysis.criteria.len(), 1);
     assert!(analysis.criteria[0].acceptance.is_some());
 }
@@ -29,7 +28,8 @@ fn analysis_with_criteria_parses() {
 fn analysis_without_criteria_still_parses() {
     // An analyzer that only gives prose must not break deserialization; those
     // criteria become Deferred and can never self-certify.
-    let json = r#"{"restated":"x","constraints":[],"definition_of_done":["tests pass"],"risks":[]}"#;
+    let json =
+        r#"{"restated":"x","constraints":[],"definition_of_done":["tests pass"],"risks":[]}"#;
     let analysis: ObjectiveAnalysis = serde_json::from_str(json).expect("prose-only parses");
     assert!(analysis.criteria.is_empty());
     assert_eq!(analysis.definition_of_done.len(), 1);

@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::wasm::Scope;
 use crate::wasm::bindings::wt::windtoolkit::wt::host_types::HostError;
@@ -185,7 +185,8 @@ impl HostState {
         self.check_host(&host)?;
         if value.get("tls").and_then(Value::as_bool).unwrap_or(false) {
             return Err(HostError::Runtime(
-                "tcp tls is not implemented for the one-shot probe; use tcp_open with tls=true".into(),
+                "tcp tls is not implemented for the one-shot probe; use tcp_open with tls=true"
+                    .into(),
             ));
         }
         let payload = value
@@ -336,7 +337,9 @@ impl HostState {
                 .streams
                 .lock()
                 .map_err(|_| HostError::Runtime("tcp stream table poisoned".into()))?;
-            table.get(&handle, &self.component_id).map_err(HostError::Network)?
+            table
+                .get(&handle, &self.component_id)
+                .map_err(HostError::Network)?
         };
         let mut guard = entry
             .lock()
@@ -356,7 +359,11 @@ impl HostState {
                 .map_err(|error| HostError::Network(format!("write failed: {error}")))?;
             let _ = guard.stream.flush();
         }
-        if value.get("no_read").and_then(Value::as_bool).unwrap_or(false) {
+        if value
+            .get("no_read")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             return Ok(json!({
                 "data_b64": "",
                 "bytes": 0,
@@ -405,7 +412,8 @@ impl HostState {
             let host = target.get("host").and_then(Value::as_str).unwrap_or("");
             let port = target.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
             if host.is_empty() || port == 0 {
-                results.push(json!({ "open": false, "elapsed_ms": 0, "error": "invalid host/port" }));
+                results
+                    .push(json!({ "open": false, "elapsed_ms": 0, "error": "invalid host/port" }));
                 continue;
             }
             if let Err(error) = self.check_host(host) {
@@ -417,13 +425,9 @@ impl HostState {
                 continue;
             }
             let start = Instant::now();
-            let open = proxy::connect_via(
-                host,
-                port,
-                Duration::from_millis(1500),
-                self.shared.proxy(),
-            )
-            .is_ok();
+            let open =
+                proxy::connect_via(host, port, Duration::from_millis(1500), self.shared.proxy())
+                    .is_ok();
             results.push(json!({
                 "open": open,
                 "banner_b64": "",
@@ -573,8 +577,9 @@ impl HostState {
                         GeneralName::IPAddress(bytes) => Some(format!(
                             "IP:{}",
                             match bytes.len() {
-                                4 => std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])
-                                    .to_string(),
+                                4 =>
+                                    std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])
+                                        .to_string(),
                                 16 => {
                                     let mut octets = [0u8; 16];
                                     octets.copy_from_slice(bytes);
@@ -632,10 +637,7 @@ fn tls_connect(
         .map_err(|error| HostError::Network(format!("TLS handshake: {error}")))
 }
 
-fn read_loop<R: Read>(
-    stream: &mut R,
-    expect: usize,
-) -> Result<(Vec<u8>, bool), HostError> {
+fn read_loop<R: Read>(stream: &mut R, expect: usize) -> Result<(Vec<u8>, bool), HostError> {
     let mut buffer = vec![0u8; expect];
     let mut total = 0usize;
     let mut closed = false;
@@ -742,9 +744,9 @@ pub fn probe_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wasm::Scope;
     use crate::wasm::shared::SharedHost;
     use crate::wasm::state::HostState;
-    use crate::wasm::Scope;
     use std::collections::{HashMap, HashSet};
     use std::net::TcpListener;
     use std::sync::Arc;

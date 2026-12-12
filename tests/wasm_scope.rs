@@ -44,11 +44,7 @@ fn component_dir() -> Option<std::path::PathBuf> {
 }
 
 fn registry(components: &Path, scope: Scope) -> ToolRegistry {
-    ToolRegistry::new(load_components(
-        components,
-        data_dir(),
-        &scope,
-    ))
+    ToolRegistry::new(load_components(components, data_dir(), &scope))
 }
 
 fn evidence(output: &wind_pi::tools::ToolOutput) -> String {
